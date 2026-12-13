@@ -13,6 +13,21 @@ enum HomeSessionLifecycle {
     viewIsVisible && navigationIsAtRoot && initialLoadIsAllowed
   }
 }
+
+private enum FeedSettingsSection: String, CaseIterable, Identifiable {
+  case crew = "Crew"
+  case verse = "My Verse"
+
+  var id: String { rawValue }
+}
+
+private struct CrewResolutionRequest: Hashable {
+  let ownerPublicKey: String
+  let reach: CrewReach
+  let directFollowing: [String]
+  let relayAddresses: [String]
+  let allowsNetwork: Bool
+}
 // MARK: - Home View
 
 struct HomeView: View {
@@ -51,18 +66,29 @@ struct HomeView: View {
   @State private var welcomeFlowMode: WelcomeFlowMode?
   @State private var onboardingPreviewInterests = Set<String>()
   @State private var showKeyGenerator = false
-  @State private var showVerseInterestsEditor = false
+  @State private var showFeedSettings = false
+  @State private var feedSettingsSection: FeedSettingsSection = .crew
+  @State private var crewReach: CrewReach = .following
+  @State private var crewResolution: CrewGraphResolution?
+  @State private var resolvedCrewRequest: CrewResolutionRequest?
+  @State private var isResolvingCrew = false
   @State private var didBootstrapRelays = false
   @State private var isToolbarCollapsed = false
   @StateObject private var pullRefresh = FeedPullRefresh()
   @State private var feedScrollState = FeedScrollState(offset: 0)
   @State private var scrollToTopRequestID = 0
+  /// A sideways swipe between sections, read only by the selector.
+  @State private var sectionSwipe = FeedSectionSwipe()
   @State private var isLoadingNewPosts = false
   @StateObject private var eventPresenter = FeedEventPresenter()
   @EnvironmentObject private var mediaPresenter: EventMediaPresenter
 
-  @Query var contactLists: [RContactList]
+  /// The selected account's own follow list (`observingFollowing`).
+  @State private var viewerFollowing: AccountFollowing?
   @Query var verseWatchers: [VerseWatcher]
+
+  /// The sections in the order the selector shows them and a swipe moves through.
+  static let feedSectionOrder: [TextNotesFilter] = [.global, .crew, .verse]
 
   /// Text Notes Filter
   enum TextNotesFilter: String {
@@ -80,7 +106,11 @@ struct HomeView: View {
   }
 
   var textNotes: [FeedItem] {
-    feedController.visibleItems.filter { item in
+    visibleFeedItems(in: feedController.visibleItems)
+  }
+
+  private func visibleFeedItems(in items: [FeedItem]) -> [FeedItem] {
+    items.filter { item in
       !contentSafety.shouldHide(
         eventID: item.eventId,
         authorPublicKey: item.pubkey,
@@ -160,13 +190,63 @@ struct HomeView: View {
     currentUserPublicKey ?? PublicKeyIdentity.publicKeyHex(from: keyManager.pendingPublicKey)
   }
 
-  private var currentUserContactList: RContactList? {
-    guard let currentUserPublicKey else { return nil }
-    return contactLists.first { $0.publicKey == currentUserPublicKey }
+  /// The selected account's own follow list, never another account's: right
+  /// after a key switch it is empty until the new account's list is read.
+  private var currentViewerFollowing: AccountFollowing? {
+    guard let currentUserPublicKey, viewerFollowing?.ownerPublicKey == currentUserPublicKey else {
+      return nil
+    }
+    return viewerFollowing
   }
 
+  /// Crew's authors: the selected account's follows, and the wider circles
+  /// once they are resolved for this account and reach. The resolution
+  /// already holds every direct follow, so it is returned as it is.
   private var crewPublicKeys: Set<String> {
-    Set(currentUserContactList?.effectiveFollowingPublicKeys ?? [])
+    guard resolvedCrewRequest == crewResolutionRequest,
+      let crewResolution,
+      crewResolution.ownerPublicKey == currentUserPublicKey?.lowercased(),
+      crewResolution.reach == crewReach
+    else {
+      return Set(currentViewerFollowing?.publicKeys.map { $0.lowercased() } ?? [])
+    }
+    return crewResolution.authors
+  }
+
+  /// What Feed Settings reports for Crew: the account's follows, and the
+  /// trusted accounts once Circle of Trust is resolved for this request.
+  private var crewSettingsStatus: CrewSettingsStatus {
+    guard resolvedCrewRequest == crewResolutionRequest,
+      let crewResolution,
+      crewResolution.ownerPublicKey == currentUserPublicKey?.lowercased(),
+      crewResolution.reach == crewReach
+    else {
+      return CrewSettingsStatus(
+        followingCount: currentViewerFollowing?.publicKeys.count ?? 0,
+        trustedCount: nil,
+        sourceCount: nil,
+        resolvedSourceCount: nil
+      )
+    }
+    return CrewSettingsStatus(
+      followingCount: crewResolution.followingCount,
+      trustedCount: crewReach == .circleOfTrust ? crewResolution.trustedCount : nil,
+      sourceCount: crewReach == .circleOfTrust ? crewResolution.sourceCount : nil,
+      resolvedSourceCount: crewReach == .circleOfTrust
+        ? crewResolution.resolvedSourceCount
+        : nil
+    )
+  }
+
+  private var crewResolutionRequest: CrewResolutionRequest? {
+    guard let currentUserPublicKey else { return nil }
+    return CrewResolutionRequest(
+      ownerPublicKey: currentUserPublicKey.lowercased(),
+      reach: crewReach,
+      directFollowing: currentViewerFollowing?.publicKeys ?? [],
+      relayAddresses: storedRelays.activeRelayAddresses.sorted(),
+      allowsNetwork: nostrData.isNetworkEnabled
+    )
   }
 
   private var currentVerseWatchers: [VerseWatcher] {
@@ -181,7 +261,11 @@ struct HomeView: View {
       return OnboardingFeedPreview.scope(for: onboardingPreviewInterests)
     }
 
-    switch textNotesFilter {
+    return feedScope(for: textNotesFilter)
+  }
+
+  private func feedScope(for filter: TextNotesFilter) -> FeedScope {
+    switch filter {
     case .global:
       return .global
     case .verse:
@@ -243,34 +327,20 @@ struct HomeView: View {
     homeStateDrivenContent
       // MARK: - Title
 
-      .navigationTitle(allowsPrimaryChrome ? textNotesFilter.rawValue : "")
+      // The custom principal item is the only title. A simultaneous
+      // navigationTitle makes iOS reserve a second title slot and shifts it.
       .navigationBarTitleDisplayMode(.inline)
       .toolbar(allowsPrimaryChrome ? .visible : .hidden, for: .navigationBar)
       .toolbarVisibility(allowsPrimaryChrome ? .visible : .hidden, for: .navigationBar)
-      .toolbarBackground(.visible, for: .navigationBar)
-      .toolbarTitleMenu {
-        if allowsPrimaryChrome {
-          Picker("Feed", selection: $textNotesFilter) {
-            feedFilterLabel(.global)
-              .tag(TextNotesFilter.global)
-            feedFilterLabel(.crew)
-              .tag(TextNotesFilter.crew)
-            feedFilterLabel(.verse)
-              .tag(TextNotesFilter.verse)
-          }
-          .pickerStyle(.inline)
-
-          Divider()
-
-          Button {
-            openVerseInterestsEditor()
-          } label: {
-            Label("Edit My Verse", systemImage: "slider.horizontal.3")
-          }
-        }
-      }
+      .toolbarBackground(.hidden, for: .navigationBar)
       .toolbar {
         if allowsPrimaryChrome {
+          // Where the title was, in its font, with no glass behind it.
+          ToolbarItem(placement: .principal) {
+            feedSectionSelector
+          }
+          .sharedBackgroundVisibility(.hidden)
+
           ToolbarItem(placement: .navigationBarTrailing) {
             Button(action: openSearch) {
               Image(systemName: "safari.fill")
@@ -290,9 +360,117 @@ struct HomeView: View {
 
   private var homeStack: some View {
     ZStack(alignment: .bottom) {
-      refreshableFeed
+      FeedSectionPager(
+        sections: Self.feedSectionOrder,
+        selection: textNotesFilter,
+        swipe: sectionSwipe,
+        isEnabled: allowsPrimaryChrome && navigation.path.isEmpty,
+        onCommit: commitFeedSection
+      ) {
+        refreshableFeed
+      } preview: { section in
+        feedSectionPreview(section)
+      }
       floatingToolbar
     }
+  }
+
+  /// Global, Crew and My Verse in the navigation bar. Tapping a section opens
+  /// it; tapping the open Crew or My Verse opens that section in Feed Settings.
+  private var feedSectionSelector: some View {
+    FeedSectionSelector(
+      sections: Self.feedSectionOrder,
+      title: \.rawValue,
+      selection: textNotesFilter,
+      swipe: sectionSwipe
+    ) { section in
+      if section != textNotesFilter {
+        withAnimation(.smooth(duration: 0.25)) {
+          textNotesFilter = section
+        }
+      } else if section == .crew {
+        openFeedSettings(.crew)
+      } else if section == .verse {
+        openFeedSettings(.verse)
+      } else {
+        expandToolbar()
+        scrollToTopRequestID += 1
+      }
+    }
+    .contextMenu {
+      Button {
+        openFeedSettings(.crew)
+      } label: {
+        Label("Edit Crew", systemImage: "person.3")
+      }
+      Button {
+        openFeedSettings(.verse)
+      } label: {
+        Label("Edit My Verse", systemImage: "slider.horizontal.3")
+      }
+    }
+  }
+
+  /// The incoming page is inert. A cached section previews its actual rows
+  /// without changing the active scope or opening relay work; only an
+  /// uncached section shows a static placeholder and loader.
+  @ViewBuilder
+  private func feedSectionPreview(_ section: TextNotesFilter) -> some View {
+    let cachedItems = feedController.cachedItems(for: feedScope(for: section))
+    ZStack(alignment: .top) {
+      Color(uiColor: .systemBackground)
+        .ignoresSafeArea(.container, edges: .vertical)
+
+      if let cachedItems {
+        let visibleItems = visibleFeedItems(in: cachedItems)
+        if visibleItems.isEmpty {
+          ContentUnavailableView("No posts", systemImage: section.systemImage)
+            .padding(.horizontal)
+            .padding(.top, 72)
+        } else {
+          cachedFeedSectionPreview(visibleItems, section: section)
+        }
+      } else {
+        ZStack(alignment: .top) {
+          FeedSectionSkeletonColumn()
+
+          ProgressView("Loading \(section.rawValue)")
+            .controlSize(.regular)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .background(.regularMaterial, in: Capsule())
+            .padding(.top, 72)
+        }
+      }
+    }
+  }
+
+  private func cachedFeedSectionPreview(
+    _ items: [FeedItem],
+    section: TextNotesFilter
+  ) -> some View {
+    let rows = items.map { item in
+      HomeFeedRow(
+        item: item,
+        supplement: supplementStore.supplement(for: item),
+        isPreviewMode: isPreviewMode
+      )
+    }
+
+    return FeedCollectionView(
+      rows: rows,
+      footer: FeedOlderPageState.hidden,
+      rowSpacing: 20,
+      contentInsets: NSDirectionalEdgeInsets(top: 16, leading: 0, bottom: 112, trailing: 0),
+      rowContent: { row in
+        feedCell(row, filter: section)
+      },
+      footerContent: { _ in EmptyView() },
+      onNearEnd: {}
+    )
+    // Laid out like the live feed, under the bars, so its rows land exactly
+    // where the live feed shows them once the swipe commits.
+    .ignoresSafeArea(.container, edges: .vertical)
   }
 
   private var refreshableFeed: some View {
@@ -368,11 +546,18 @@ struct HomeView: View {
             .environmentObject(keyManager)
         }
       }
-      .sheet(isPresented: $showVerseInterestsEditor) {
+      .sheet(isPresented: $showFeedSettings) {
         if let currentUserPublicKey {
-          VerseWatchersEditor(
+          FeedSettingsView(
             ownerPublicKey: currentUserPublicKey,
-            onChange: {
+            selection: $feedSettingsSection,
+            crewReach: Binding(
+              get: { crewReach },
+              set: { setCrewReach($0) }
+            ),
+            crewStatus: crewSettingsStatus,
+            isResolvingCrew: isResolvingCrew,
+            onVerseChange: {
               applyFeedScope()
             }
           )
@@ -416,6 +601,10 @@ struct HomeView: View {
       }
       .onChange(of: keyManager.selectedKey) { _, _ in
         storedRelays.activate(ownerPublicKey: currentUserPublicKey)
+        restoreCrewReach()
+        crewResolution = nil
+        resolvedCrewRequest = nil
+        showFeedSettings = false
         fetchCurrentUserFollowList()
         supplementStore.updateSelectionPublicKey(currentUserPublicKey)
         let didChangeFilter = restorePersistedFeedFilter()
@@ -429,16 +618,24 @@ struct HomeView: View {
         feedController.reset()
         syncPreviewRelay()
       }
+      .task(id: crewResolutionRequest) {
+        await resolveCrewGraphIfNeeded()
+      }
+      .observingFollowing(of: currentUserPublicKey, into: $viewerFollowing)
   }
 
   private var homeStateDrivenContent: some View {
     homeAccountStateContent
-      .onChange(of: textNotesFilter) { _, newValue in
+      .onChange(of: textNotesFilter) { oldValue, newValue in
         persistFeedFilter(newValue)
+      }
+      .onChange(of: currentFeedScope) { _, newScope in
+        // A swipe applies its section as it commits; this covers the rest.
+        guard feedController.scope != newScope else { return }
         applyFeedScope()
       }
-      .onChange(of: currentFeedScope) { _, _ in
-        applyFeedScope()
+      .onChange(of: feedController.sectionPreviewRevision) { _, _ in
+        refreshVisibleSupplements()
       }
       .onChange(of: coordinator.attachmentLoadingMode) { _, _ in
         prefetchWarmMedia()
@@ -519,10 +716,6 @@ struct HomeView: View {
     }
   }
 
-  private func feedFilterLabel(_ filter: TextNotesFilter) -> some View {
-    Label(filter.rawValue, systemImage: filter.systemImage)
-  }
-
   @ViewBuilder
   private var relayEmptyState: some View {
     ContentUnavailableView {
@@ -571,7 +764,9 @@ struct HomeView: View {
     } actions: {
       switch textNotesFilter {
       case .verse where !hasActiveVerseFilters:
-        Button("Edit My Verse", systemImage: "slider.horizontal.3", action: openVerseInterestsEditor)
+        Button("Edit My Verse", systemImage: "slider.horizontal.3") {
+          openFeedSettings(.verse)
+        }
           .buttonStyle(.borderedProminent)
       case .crew:
         Button("Search", systemImage: "magnifyingglass", action: openSearch)
@@ -632,6 +827,16 @@ struct HomeView: View {
 
   private func confirmWelcomeRelays(_ roles: LocalRelayRoles) async -> Bool {
     let ownerPublicKey = keyManager.publicKeyHex(for: keyManager.selectedKey)
+    // A keypair authorizes Relay Changes before anything changes, so a
+    // canceled authentication leaves the relay configuration as it was.
+    var privateKeyHex: String?
+    if keyManager.selectedPrivateKeyHex != nil, ownerPublicKey != nil {
+      guard let authorizedKey = await keyManager.authorizedPrivateKey(for: .relayChanges) else {
+        return false
+      }
+      privateKeyHex = authorizedKey
+    }
+
     guard nostrData.storedRelays.replaceActiveConfiguration(
       ownerPublicKey: ownerPublicKey,
       roles: roles
@@ -643,9 +848,7 @@ struct HomeView: View {
     didBootstrapRelays = true
     feedController.reset()
 
-    guard let privateKeyHex = keyManager.selectedPrivateKeyHex,
-      let ownerPublicKey
-    else {
+    guard let privateKeyHex, let ownerPublicKey else {
       return true
     }
 
@@ -953,7 +1156,7 @@ struct HomeView: View {
     navigation.push(.profile(publicKey: currentUserPublicKey))
   }
 
-  private func openVerseInterestsEditor() {
+  private func openFeedSettings(_ section: FeedSettingsSection) {
     guard allowsPrimaryChrome else {
       presentWelcome(expand: true)
       return
@@ -964,7 +1167,49 @@ struct HomeView: View {
       return
     }
 
-    showVerseInterestsEditor = true
+    feedSettingsSection = section
+    showFeedSettings = true
+  }
+
+  private func setCrewReach(_ reach: CrewReach) {
+    guard crewReach != reach, let currentUserPublicKey else { return }
+    CrewReachPreferences.setReach(reach, for: currentUserPublicKey)
+    crewReach = reach
+    crewResolution = nil
+    resolvedCrewRequest = nil
+  }
+
+  private func restoreCrewReach() {
+    guard let currentUserPublicKey else {
+      crewReach = .following
+      return
+    }
+    crewReach = CrewReachPreferences.reach(for: currentUserPublicKey)
+  }
+
+  @MainActor
+  private func resolveCrewGraphIfNeeded() async {
+    guard let request = crewResolutionRequest else {
+      crewResolution = nil
+      resolvedCrewRequest = nil
+      isResolvingCrew = false
+      return
+    }
+
+    isResolvingCrew = request.reach != .following
+    let resolution = await CrewGraphResolver.resolve(
+      ownerPublicKey: request.ownerPublicKey,
+      directFollowing: request.directFollowing,
+      reach: request.reach,
+      discoveryRelayURLs: request.relayAddresses.compactMap(URL.init(string:)),
+      allowsNetwork: request.allowsNetwork,
+      modelContainer: nostrData.modelContainer
+    )
+    guard !Task.isCancelled, crewResolutionRequest == request else { return }
+    crewResolution = resolution
+    resolvedCrewRequest = request
+    isResolvingCrew = false
+    applyFeedScope()
   }
 
   private func fetchCurrentUserFollowList() {
@@ -979,6 +1224,7 @@ struct HomeView: View {
       rows: feedRows,
       footer: placeholder == nil ? feedController.olderPageState : .hidden,
       scrollToTopRequest: scrollToTopRequestID,
+      contentIdentity: feedController.scope,
       rowSpacing: 20,
       contentInsets: NSDirectionalEdgeInsets(top: 16, leading: 0, bottom: 112, trailing: 0),
       headerContent: { placeholder in
@@ -1061,8 +1307,12 @@ struct HomeView: View {
   }
 
   private func feedCell(_ row: HomeFeedRow) -> some View {
+    feedCell(row, filter: textNotesFilter)
+  }
+
+  private func feedCell(_ row: HomeFeedRow, filter: TextNotesFilter) -> some View {
     VStack(spacing: 20) {
-      feedEventRow(row)
+      feedEventRow(row, filter: filter)
         .padding(.horizontal)
       Divider()
     }
@@ -1086,12 +1336,13 @@ struct HomeView: View {
   }
 
   @ViewBuilder
-  private func feedEventRow(_ row: HomeFeedRow) -> some View {
+  private func feedEventRow(_ row: HomeFeedRow, filter: TextNotesFilter) -> some View {
     FeedEventView(
       feedItem: row.item,
       supplement: row.supplement,
-      allowsFollow: textNotesFilter == .global || textNotesFilter == .verse,
-      isFollowedByViewer: crewPublicKeys.contains(row.item.pubkey),
+      allowsFollow: filter == .global || filter == .verse,
+      // Follow state is the account's own list, never Crew's wider circles.
+      isFollowedByViewer: currentViewerFollowing?.follows(row.item.pubkey) == true,
       onInteractionRequiresKey: requestKeySetup
     )
     .equatable()
@@ -1156,19 +1407,33 @@ struct HomeView: View {
     nostrData.setPreviewRelayEnabled(accessState.requiresSetup && !hasActiveRelays)
   }
 
+  /// A swipe's commit. The live feed takes the section's rows in the same
+  /// update that removes the incoming preview, so no frame shows the old
+  /// section's rows in its place.
+  private func commitFeedSection(_ section: TextNotesFilter) {
+    textNotesFilter = section
+    applyFeedScope()
+  }
+
   private func applyFeedScope() {
     let scope = currentFeedScope
+    _ = feedController.setScope(scope, bootstrapImmediately: false)
     nostrData.updateHomeFeedScope(scope)
-    let didChangeScope = feedController.setScope(scope)
+    _ = feedController.restoreCachedPage()
     refreshVisibleSupplements()
     prefetchWarmMedia()
-    if didChangeScope, viewIsVisible, navigation.isAtRoot, scenePhase == .active {
-      Task {
-        _ = await feedController.bootstrapLatestPage()
-        refreshVisibleSupplements()
-        prefetchWarmMedia()
-      }
+    if feedController.needsInitialContent,
+      viewIsVisible,
+      navigation.isAtRoot,
+      scenePhase == .active
+    {
+      feedController.requestLatestBootstrap()
     }
+    feedController.prepareSectionPreviews(
+      for: Self.feedSectionOrder
+        .filter { $0 != textNotesFilter }
+        .map(feedScope(for:))
+    )
   }
 
   @discardableResult
@@ -1195,6 +1460,7 @@ struct HomeView: View {
   private func refreshVisibleSupplements() {
     supplementStore.update(
       items: feedController.visibleItems,
+      cachedItems: feedController.retainedPresentationItems(),
       selectedPublicKeyHex: currentUserPublicKey
     )
   }
@@ -1211,12 +1477,11 @@ struct HomeView: View {
     syncWelcomeFlow()
     syncPreviewRelay()
     restorePersistedFeedFilter()
-    let needsInitialLatestPage = feedController.visibleItems.isEmpty
+    restoreCrewReach()
     feedController.configure(modelContainer: nostrData.modelContainer, nostrData: nostrData)
     supplementStore.configure(modelContainer: nostrData.modelContainer, nostrData: nostrData)
     let needsLatestRebase = scenePhase == .active ? feedController.setActive(true) : false
     applyFeedScope()
-    feedController.bootstrap()
     if initialContentIsReady {
       onInitialContentReady?()
     }
@@ -1232,12 +1497,6 @@ struct HomeView: View {
       logLifecycle("latest rebase available after appear; refreshing automatically")
       Task {
         await returnToLatest()
-      }
-    } else if needsInitialLatestPage {
-      Task {
-        _ = await feedController.bootstrapLatestPage()
-        refreshVisibleSupplements()
-        prefetchWarmMedia()
       }
     }
   }
@@ -1352,12 +1611,25 @@ private struct HomeFeedRow: Identifiable, Equatable {
 }
 
 
+/// A section while a swipe moves it in: the feed's skeletons, laid out like
+/// the feed's first rows.
+private struct FeedSectionSkeletonColumn: View {
+  var body: some View {
+    VStack(alignment: .leading, spacing: 20) {
+      FeedSkeletonBatch(count: 4, isAnimated: false)
+    }
+    .padding(.top, 16)
+    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+  }
+}
+
 private struct FeedSkeletonBatch: View {
   let count: Int
+  var isAnimated = true
 
   var body: some View {
     ForEach(0..<count, id: \.self) { _ in
-      EventSkeletonView()
+      EventSkeletonView(isAnimated: isAnimated)
         .padding(.horizontal)
       Divider()
         .frame(maxWidth: .infinity)
@@ -1407,8 +1679,167 @@ private struct FeedOlderFooterLoader: View {
   }
 }
 
+private struct FeedSettingsView: View {
+  @Environment(\.dismiss) private var dismiss
+
+  let ownerPublicKey: String
+  @Binding var selection: FeedSettingsSection
+  @Binding var crewReach: CrewReach
+  let crewStatus: CrewSettingsStatus
+  let isResolvingCrew: Bool
+  let onVerseChange: () -> Void
+
+  var body: some View {
+    NavigationStack {
+      VStack(spacing: 0) {
+        Picker("Feed", selection: $selection) {
+          ForEach(FeedSettingsSection.allCases) { section in
+            Text(section.rawValue).tag(section)
+          }
+        }
+        .pickerStyle(.segmented)
+        .padding(.horizontal)
+        .padding(.vertical, 10)
+
+        Divider()
+
+        switch selection {
+        case .crew:
+          CrewSettingsContent(
+            reach: $crewReach,
+            status: crewStatus,
+            isResolving: isResolvingCrew
+          )
+        case .verse:
+          VerseWatchersContent(
+            ownerPublicKey: ownerPublicKey,
+            onChange: onVerseChange
+          )
+        }
+      }
+      .navigationTitle("Feed Settings")
+      .navigationBarTitleDisplayMode(.inline)
+      .toolbar {
+        ToolbarItem(placement: .confirmationAction) {
+          Button("Done") {
+            dismiss()
+          }
+        }
+      }
+    }
+  }
+}
+
+private struct CrewSettingsStatus: Equatable {
+  let followingCount: Int
+  /// Nil until Circle of Trust is resolved, and for Following.
+  let trustedCount: Int?
+  let sourceCount: Int?
+  let resolvedSourceCount: Int?
+}
+
+private struct CrewSettingsContent: View {
+  @Binding var reach: CrewReach
+  let status: CrewSettingsStatus
+  let isResolving: Bool
+
+  var body: some View {
+    List {
+      Section {
+        ForEach(CrewReach.allCases) { option in
+          Button {
+            reach = option
+          } label: {
+            HStack(alignment: .center, spacing: 12) {
+              VStack(alignment: .leading, spacing: 3) {
+                Text(option.title)
+                  .foregroundStyle(.primary)
+                Text(option.detail)
+                  .font(.footnote)
+                  .foregroundStyle(.secondary)
+                  .fixedSize(horizontal: false, vertical: true)
+              }
+              .frame(maxWidth: .infinity, alignment: .leading)
+
+              if reach == option {
+                Image(systemName: "checkmark")
+                  .fontWeight(.semibold)
+                  .foregroundStyle(.tint)
+                  .accessibilityHidden(true)
+              }
+            }
+            .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+          .accessibilityAddTraits(reach == option ? .isSelected : [])
+        }
+      } header: {
+        Text("Crew")
+      } footer: {
+        Text("Circle of Trust adds up to \(CircleOfTrustPolicy.maximumTrustedAccounts) people followed by at least \(CircleOfTrustPolicy.minimumSharedFollows) of the accounts you follow, the ones most of them follow first. It checks up to \(CircleOfTrustPolicy.maximumSources) follow lists, and everyone you follow stays included.")
+      }
+
+      Section {
+        LabeledContent("Following", value: status.followingCount.formatted())
+
+        if reach == .circleOfTrust {
+          if isResolving {
+            HStack(spacing: 12) {
+              ProgressView()
+              Text("Finding trusted accounts…")
+                .foregroundStyle(.secondary)
+            }
+            .accessibilityElement(children: .combine)
+          } else if let trustedCount = status.trustedCount {
+            LabeledContent("Trusted", value: trustedCount.formatted())
+
+            if let sourceCount = status.sourceCount,
+              let resolvedSourceCount = status.resolvedSourceCount,
+              resolvedSourceCount < sourceCount
+            {
+              Label(
+                "Checked \(resolvedSourceCount) of \(sourceCount) follow lists",
+                systemImage: "exclamationmark.triangle"
+              )
+              .font(.footnote)
+              .foregroundStyle(.secondary)
+            }
+          }
+        }
+      } header: {
+        Text("Status")
+      } footer: {
+        if reach == .circleOfTrust {
+          Text("Reads the follow lists of the accounts you follow, and their posts from the relays they publish to, for Crew only. Those relays are not trusted for links or other event lookups.")
+        }
+      }
+    }
+  }
+}
+
 struct VerseWatchersEditor: View {
   @Environment(\.dismiss) private var dismiss
+
+  let ownerPublicKey: String
+  let onChange: () -> Void
+
+  var body: some View {
+    NavigationStack {
+      VerseWatchersContent(ownerPublicKey: ownerPublicKey, onChange: onChange)
+        .navigationTitle("My Verse")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+          ToolbarItem(placement: .confirmationAction) {
+            Button("Done") {
+              dismiss()
+            }
+          }
+        }
+    }
+  }
+}
+
+private struct VerseWatchersContent: View {
   @Environment(\.modelContext) private var modelContext
 
   let ownerPublicKey: String
@@ -1440,71 +1871,60 @@ struct VerseWatchersEditor: View {
   }
 
   var body: some View {
-    NavigationStack {
-      List {
-        Section {
-          if sortedWatchers.isEmpty {
-            ContentUnavailableView {
-              Label("Make My Verse Yours", systemImage: "sparkles")
-            } description: {
-              Text("Watchers are little radars you tune to topics, hashtags, or people. My Verse uses them to bring the posts you care about into one feed.")
-            }
-          } else {
-            ForEach(sortedWatchers, id: \.id) { watcher in
-              VerseWatcherRow(
-                watcher: watcher,
-                isEnabled: Binding(
-                  get: { watcher.isEnabled },
-                  set: { setWatcher(watcher, isEnabled: $0) }
-                ),
-                onEdit: {
-                  draft = VerseWatcherDraft(watcher: watcher)
-                }
-              )
-              .swipeActions {
-                Button(role: .destructive) {
-                  deleteWatcher(watcher)
-                } label: {
-                  Label("Delete", systemImage: "trash")
-                }
+    List {
+      Section {
+        if sortedWatchers.isEmpty {
+          ContentUnavailableView {
+            Label("Make My Verse Yours", systemImage: "sparkles")
+          } description: {
+            Text("Watchers are little radars you tune to topics, hashtags, or people. My Verse uses them to bring the posts you care about into one feed.")
+          }
+        } else {
+          ForEach(sortedWatchers, id: \.id) { watcher in
+            VerseWatcherRow(
+              watcher: watcher,
+              isEnabled: Binding(
+                get: { watcher.isEnabled },
+                set: { setWatcher(watcher, isEnabled: $0) }
+              ),
+              onEdit: {
+                draft = VerseWatcherDraft(watcher: watcher)
+              }
+            )
+            .swipeActions {
+              Button(role: .destructive) {
+                deleteWatcher(watcher)
+              } label: {
+                Label("Delete", systemImage: "trash")
               }
             }
           }
-        } header: {
-          Text("Watchers")
         }
+      } header: {
+        Text("Watchers")
+      }
 
-        Section {
-          Button {
-            draft = VerseWatcherDraft(ownerPublicKey: ownerPublicKey)
-          } label: {
-            Label("New Watcher", systemImage: "plus")
-          }
-        } footer: {
-          Text("Each watcher follows #hashtags and people. My Verse shows posts from your relays that carry those hashtags or come from those people, and each watcher that is on gets its own pill in Search videos. Turn a watcher off to pause it without deleting it. Watchers are saved on this device and are not published.")
+      Section {
+        Button {
+          draft = VerseWatcherDraft(ownerPublicKey: ownerPublicKey)
+        } label: {
+          Label("New Watcher", systemImage: "plus")
         }
+      } footer: {
+        Text("Each watcher follows #hashtags and people. My Verse shows posts from your relays that carry those hashtags or come from those people, and each watcher that is on gets its own pill in Search videos. Turn a watcher off to pause it without deleting it. Watchers are saved on this device and are not published.")
       }
-      .navigationTitle("My Verse")
-      .navigationBarTitleDisplayMode(.inline)
-      .toolbar {
-        ToolbarItem(placement: .confirmationAction) {
-          Button("Done") {
-            dismiss()
-          }
+    }
+    .sheet(item: $draft) { draft in
+      VerseWatcherDraftEditor(
+        draft: draft,
+        ownerPublicKey: ownerPublicKey,
+        onCancel: {
+          self.draft = nil
+        },
+        onSave: { savedDraft in
+          saveDraft(savedDraft)
         }
-      }
-      .sheet(item: $draft) { draft in
-        VerseWatcherDraftEditor(
-          draft: draft,
-          ownerPublicKey: ownerPublicKey,
-          onCancel: {
-            self.draft = nil
-          },
-          onSave: { savedDraft in
-            saveDraft(savedDraft)
-          }
-        )
-      }
+      )
     }
   }
 
@@ -1885,6 +2305,8 @@ private struct VerseWatcherDraftEditor: View {
 }
 
 private struct EventSkeletonView: View {
+  var isAnimated = true
+
   var body: some View {
     HStack(alignment: .top, spacing: 12) {
       Circle()
@@ -1922,7 +2344,7 @@ private struct EventSkeletonView: View {
           .frame(width: 58, height: 18)
       }
     }
-    .skeletonShimmer()
+    .skeletonShimmer(isActive: isAnimated)
     .accessibilityElement(children: .ignore)
     .accessibilityLabel("Loading")
     .padding(.vertical, 2)
@@ -1974,6 +2396,7 @@ final class FeedEventSupplementStore: ObservableObject {
   private var activityObserverID: UUID?
   private var profileObserverID: UUID?
   private var visibleItems: [FeedItem] = []
+  private var cachedItems: [FeedItem] = []
   private var selectedPublicKeyHex: String?
   private var profileMetadataRequests: [String: ProfileSearchRequest] = [:]
   private var lastProfileMetadataRequestAt: [String: Date] = [:]
@@ -2001,13 +2424,22 @@ final class FeedEventSupplementStore: ObservableObject {
     }
   }
 
-  func update(items: [FeedItem], selectedPublicKeyHex: String?) {
+  func update(
+    items: [FeedItem],
+    cachedItems: [FeedItem] = [],
+    selectedPublicKeyHex: String?
+  ) {
     let itemIDs = items.map(\.id)
-    guard visibleItems.map(\.id) != itemIDs || self.selectedPublicKeyHex != selectedPublicKeyHex else {
+    let cachedItemIDs = cachedItems.map(\.id)
+    guard visibleItems.map(\.id) != itemIDs
+      || self.cachedItems.map(\.id) != cachedItemIDs
+      || self.selectedPublicKeyHex != selectedPublicKeyHex
+    else {
       return
     }
 
     self.visibleItems = items
+    self.cachedItems = cachedItems
     self.selectedPublicKeyHex = selectedPublicKeyHex
     nostrData?.updateVisibleZapReceiptTargets(Set(items.map(\.eventId)))
     refresh()
@@ -2023,8 +2455,13 @@ final class FeedEventSupplementStore: ObservableObject {
     supplements[item.id]
   }
 
+  private var presentedItems: [FeedItem] {
+    var seen = Set<String>()
+    return (visibleItems + cachedItems).filter { seen.insert($0.id).inserted }
+  }
+
   private func refreshIfAffected(by summaries: [PersistedTextNoteSummary]) {
-    let targetEventIDs = Set(visibleItems.map(\.eventId))
+    let targetEventIDs = Set(presentedItems.map(\.eventId))
     guard summaries.contains(where: { summary in
       targetEventIDs.contains(summary.eventId)
         || summary.replyEventId.map(targetEventIDs.contains) == true
@@ -2035,7 +2472,7 @@ final class FeedEventSupplementStore: ObservableObject {
   }
 
   private func refreshIfAffected(by items: [ActivityItem]) {
-    let targetEventIDs = Set(visibleItems.map(\.eventId))
+    let targetEventIDs = Set(presentedItems.map(\.eventId))
     guard items.contains(where: { item in
       item.relatedEventID.map(targetEventIDs.contains) == true
     }) else {
@@ -2050,16 +2487,17 @@ final class FeedEventSupplementStore: ObservableObject {
       return
     }
 
-    guard !visibleItems.isEmpty else {
+    let presentedItems = presentedItems
+    guard !presentedItems.isEmpty else {
       supplements = [:]
       return
     }
 
     let context = ModelContext(modelContainer)
-    let authorPublicKeys = Set(visibleItems.map(\.pubkey))
-    let reposterPublicKeys = Set(visibleItems.compactMap(\.repost?.publicKey))
+    let authorPublicKeys = Set(presentedItems.map(\.pubkey))
+    let reposterPublicKeys = Set(presentedItems.compactMap(\.repost?.publicKey))
     let mentionPublicKeysByItemID = Dictionary(
-      uniqueKeysWithValues: visibleItems.map { item in
+      uniqueKeysWithValues: presentedItems.map { item in
         (
           item.id,
           Array(NostrInlineText.profileMentionPublicKeys(in: item.content).prefix(8))
@@ -2068,7 +2506,7 @@ final class FeedEventSupplementStore: ObservableObject {
     )
     let mentionPublicKeys = Set(mentionPublicKeysByItemID.values.joined())
     let replyParentPublicKeysByItemID: [String: String] = Dictionary(
-      uniqueKeysWithValues: visibleItems.compactMap { item -> (String, String)? in
+      uniqueKeysWithValues: presentedItems.compactMap { item -> (String, String)? in
         guard let publicKey = ThreadReplyContext(feedItem: item)?.parentAuthorPublicKey else {
           return nil
         }
@@ -2076,8 +2514,8 @@ final class FeedEventSupplementStore: ObservableObject {
       }
     )
     let replyParentPublicKeys = Set(replyParentPublicKeysByItemID.values)
-    let targetEventIDs = Set(visibleItems.map(\.eventId))
-    let parentKeys = Set(visibleItems.map { "e:\($0.eventId)" })
+    let targetEventIDs = Set(presentedItems.map(\.eventId))
+    let parentKeys = Set(presentedItems.map { "e:\($0.eventId)" })
     let zapReceiptsByEventID = fetchZapReceipts(
       for: targetEventIDs,
       in: context
@@ -2093,6 +2531,26 @@ final class FeedEventSupplementStore: ObservableObject {
         .union(zapperPublicKeys)
         .union(mentionPublicKeys)
         .union(replyParentPublicKeys)
+    )
+    let activeMentionPublicKeys = Set(
+      visibleItems.flatMap { NostrInlineText.profileMentionPublicKeys(in: $0.content).prefix(8) }
+    )
+    let activeReplyParentPublicKeys = Set(
+      visibleItems.compactMap { ThreadReplyContext(feedItem: $0)?.parentAuthorPublicKey }
+    )
+    let activeZapperPublicKeys = Set(
+      visibleItems.flatMap { item in
+        (zapReceiptsByEventID[item.eventId] ?? []).compactMap { receipt in
+          receipt.isAnonymous ? nil : receipt.senderPublicKey
+        }
+      }
+    )
+    let activeProfileKeys = Array(
+      Set(visibleItems.map(\.pubkey))
+        .union(visibleItems.compactMap(\.repost?.publicKey))
+        .union(activeMentionPublicKeys)
+        .union(activeReplyParentPublicKeys)
+        .union(activeZapperPublicKeys)
     )
 
     let profilesByPublicKey = fetchProfiles(
@@ -2117,9 +2575,9 @@ final class FeedEventSupplementStore: ObservableObject {
     )
 
     var updatedSupplements: [String: FeedEventSupplement] = [:]
-    updatedSupplements.reserveCapacity(visibleItems.count)
+    updatedSupplements.reserveCapacity(presentedItems.count)
 
-    for item in visibleItems {
+    for item in presentedItems {
       let authorProfile = profilesByPublicKey[item.pubkey].map(FeedProfileSnapshot.init)
       let reposterProfile = item.repost.flatMap { repost in
         profilesByPublicKey[repost.publicKey].map(FeedProfileSnapshot.init)
@@ -2185,7 +2643,7 @@ final class FeedEventSupplementStore: ObservableObject {
       supplements = updatedSupplements
     }
     refreshVisibleProfilesIfNeeded(
-      publicKeys: allProfileKeys,
+      publicKeys: activeProfileKeys,
       cachedProfilesByPublicKey: profilesByPublicKey
     )
   }
@@ -2365,4 +2823,3 @@ final class FeedEventSupplementStore: ObservableObject {
     }
   }
 }
-

@@ -20,6 +20,145 @@ enum HomeLatestRefreshOutcome: Equatable {
   case unavailable
 }
 
+private struct HomeFeedScopedPresentation {
+  let visibleItems: [FeedItem]
+  let pendingNewerIDs: Set<String>
+  let pendingNewerCount: Int
+  let olderCursor: FeedCursor?
+  let olderBuffer: [FeedItem]
+  let olderBufferSource: String
+  let hasReachedOlderEnd: Bool
+  let scrollOffsetPoints: Int
+}
+
+struct HomeFeedPresentationCache<Value> {
+  private let capacity: Int
+  private var storage: [FeedScope: Value] = [:]
+  private var order: [FeedScope] = []
+
+  init(capacity: Int) {
+    self.capacity = max(1, capacity)
+  }
+
+  var count: Int { storage.count }
+
+  var values: [Value] {
+    order.compactMap { storage[$0] }
+  }
+
+  mutating func store(_ value: Value, for scope: FeedScope) {
+    storage[scope] = value
+    touch(scope)
+    while order.count > capacity {
+      storage.removeValue(forKey: order.removeFirst())
+    }
+  }
+
+  mutating func value(for scope: FeedScope) -> Value? {
+    guard let value = storage[scope] else { return nil }
+    touch(scope)
+    return value
+  }
+
+  func existingValue(for scope: FeedScope) -> Value? {
+    storage[scope]
+  }
+
+  mutating func removeAll() {
+    storage.removeAll(keepingCapacity: false)
+    order.removeAll(keepingCapacity: false)
+  }
+
+  private mutating func touch(_ scope: FeedScope) {
+    order.removeAll { $0 == scope }
+    order.append(scope)
+  }
+}
+
+struct HomeFeedBootstrapQueue {
+  private(set) var activeScope: FeedScope?
+  private(set) var pendingScope: FeedScope?
+
+  /// Returns true only when the caller must start the worker.
+  mutating func request(_ scope: FeedScope) -> Bool {
+    guard activeScope == nil else {
+      pendingScope = scope
+      return false
+    }
+    activeScope = scope
+    return true
+  }
+
+  /// Finishes the active request and promotes only the most recent request.
+  mutating func completeActive() -> FeedScope? {
+    activeScope = pendingScope
+    pendingScope = nil
+    return activeScope
+  }
+
+  mutating func clearPending() {
+    pendingScope = nil
+  }
+}
+
+/// The first page of each Home section the person can swipe to, so the swipe
+/// shows the rows that section opens with rather than a placeholder. Each
+/// section is prepared once while it stays a target: from the rows saved on
+/// this device, and with one latest-page request to the relays when fewer than
+/// `minimumRows` are saved. An empty page is not kept, so a section with no
+/// rows yet keeps its loading placeholder.
+struct HomeFeedSectionPreviews<Item> {
+  static var minimumRows: Int { 3 }
+
+  private(set) var targets: [FeedScope] = []
+  private var pages: [FeedScope: [Item]] = [:]
+  private var prepared = Set<FeedScope>()
+
+  static func needsRelayPage(savedRows: Int) -> Bool {
+    savedRows < minimumRows
+  }
+
+  /// The sections to prepare, in order. Pages of every other section are
+  /// dropped. Returns true when a page was dropped.
+  mutating func setTargets(_ newTargets: [FeedScope]) -> Bool {
+    targets = newTargets
+    let kept = Set(newTargets)
+    prepared.formIntersection(kept)
+    let dropped = pages.keys.filter { !kept.contains($0) }
+    for scope in dropped {
+      pages.removeValue(forKey: scope)
+    }
+    return !dropped.isEmpty
+  }
+
+  /// The next target not prepared yet.
+  var nextTarget: FeedScope? {
+    targets.first { !prepared.contains($0) }
+  }
+
+  mutating func markPrepared(_ scope: FeedScope) {
+    prepared.insert(scope)
+  }
+
+  /// Keeps a target's page. Returns true when what the preview shows changed.
+  mutating func store(_ items: [Item], for scope: FeedScope) -> Bool {
+    guard targets.contains(scope) else { return false }
+    guard !items.isEmpty else {
+      return pages.removeValue(forKey: scope) != nil
+    }
+    pages[scope] = items
+    return true
+  }
+
+  func page(for scope: FeedScope) -> [Item]? {
+    pages[scope]
+  }
+
+  var items: [Item] {
+    targets.compactMap { pages[$0] }.flatMap { $0 }
+  }
+}
+
 @MainActor
 final class HomeFeedController: ObservableObject {
   private(set) var modelContainer: ModelContainer?
@@ -41,11 +180,19 @@ final class HomeFeedController: ObservableObject {
   private var olderBufferSource = "none"
   private var observerID: UUID?
   private var homeLiveObserverID: UUID?
-  private var scope: FeedScope = .global
+  /// The committed scope whose rows `visibleItems` holds.
+  private(set) var scope: FeedScope = .global
   private var feedGeneration = 0
   private var olderLoadSequence = 0
   private var latestScrollOffsetPoints = 0
   private var isViewportActive = true
+  private var scopedPresentations = HomeFeedPresentationCache<HomeFeedScopedPresentation>(capacity: 4)
+  private var bootstrapQueue = HomeFeedBootstrapQueue()
+  private var latestBootstrapTask: Task<Void, Never>?
+  private var sectionPreviews = HomeFeedSectionPreviews<FeedItem>()
+  private var sectionPreviewTask: Task<Void, Never>?
+  /// Changes whenever a section preview page does, for supplement hydration.
+  @Published private(set) var sectionPreviewRevision = 0
 
   let initialPageSize = 12
   private let memoryWarningVisibleItemLimit = 8
@@ -67,6 +214,39 @@ final class HomeFeedController: ObservableObject {
 
   var canLoadOlder: Bool {
     !olderBuffer.isEmpty || !hasReachedOlderEnd
+  }
+
+  var needsInitialContent: Bool {
+    visibleItems.isEmpty && !hasReachedOlderEnd
+  }
+
+  func hasPresentation(for targetScope: FeedScope) -> Bool {
+    cachedItems(for: targetScope) != nil
+  }
+
+  /// Items already presented for a section, without changing the active scope
+  /// or starting relay work. The pager uses these only for its inert incoming
+  /// page while a horizontal swipe is in progress.
+  func cachedItems(for targetScope: FeedScope) -> [FeedItem]? {
+    if targetScope == scope {
+      return !visibleItems.isEmpty || hasReachedOlderEnd ? visibleItems : nil
+    }
+    if let presentation = scopedPresentations.existingValue(for: targetScope),
+      !presentation.visibleItems.isEmpty || presentation.hasReachedOlderEnd
+    {
+      return presentation.visibleItems
+    }
+    return sectionPreviews.page(for: targetScope)
+  }
+
+  /// Every row retained by the bounded scope cache, deduplicated for local
+  /// supplement hydration. This does not change relay ownership or scope.
+  func retainedPresentationItems() -> [FeedItem] {
+    var seen = Set<String>()
+    let retained = visibleItems + scopedPresentations.values.flatMap(\.visibleItems)
+    return (retained + sectionPreviews.items).filter {
+      seen.insert($0.id).inserted
+    }
   }
 
   var olderPageState: FeedOlderPageState {
@@ -107,21 +287,164 @@ final class HomeFeedController: ObservableObject {
   func setScope(_ scope: FeedScope, bootstrapImmediately: Bool = true) -> Bool {
     guard self.scope != scope else { return false }
 
+    saveCurrentPresentation()
+    feedGeneration += 1
     self.scope = scope
-    reset(bootstrapImmediately: bootstrapImmediately)
+    isLoadingOlder = false
+    isLoadingNewer = false
+    nostrData?.resetHomeLiveCollection(collecting: true)
+
+    if let presentation = scopedPresentations.value(for: scope) {
+      restore(presentation)
+    } else {
+      clearCurrentPresentation()
+      // The section opens with the rows its swipe preview showed.
+      if let page = sectionPreviews.page(for: scope) {
+        _ = appendInitialVisibleItems(page)
+      }
+    }
+
+    if bootstrapImmediately {
+      bootstrap()
+    }
     return true
+  }
+
+  @discardableResult
+  func restoreCachedPage() -> Int {
+    guard visibleItems.isEmpty, !isLoadingOlder else { return visibleItems.count }
+
+    let initialItems = fetchCachedItems(through: nil, limit: initialPageSize)
+    appendInitialVisibleItems(initialItems)
+    if !initialItems.isEmpty {
+      hasReachedOlderEnd = false
+    }
+    return visibleItems.count
   }
 
   func bootstrap() {
     guard visibleItems.isEmpty, !isLoadingOlder else { return }
 
-    let initialItems = fetchCachedItems(through: nil, limit: initialPageSize)
-    appendInitialVisibleItems(initialItems)
+    let restoredCount = restoreCachedPage()
     hasReachedOlderEnd = false
 
-    if initialItems.isEmpty {
+    if restoredCount == 0 {
       loadOlder(trigger: "bootstrap")
     }
+  }
+
+  /// Coalesces rapid section changes into at most one active latest-page
+  /// request and one pending request for the final selected scope.
+  func requestLatestBootstrap() {
+    guard bootstrapQueue.request(scope) else { return }
+    guard latestBootstrapTask == nil else { return }
+
+    latestBootstrapTask = Task { @MainActor [weak self] in
+      guard let self else { return }
+      while let requestedScope = self.bootstrapQueue.activeScope {
+        if requestedScope == self.scope {
+          _ = await self.bootstrapLatestPage()
+        }
+        _ = self.bootstrapQueue.completeActive()
+      }
+      self.latestBootstrapTask = nil
+      self.startSectionPreviewWork()
+    }
+  }
+
+  /// Prepares the first page of the sections the person can swipe to (see
+  /// `HomeFeedSectionPreviews`). The work waits for the committed section's own
+  /// first page and asks the relays for one section at a time; it never opens
+  /// a live subscription, and the committed scope stays the only live one.
+  func prepareSectionPreviews(for targets: [FeedScope]) {
+    if sectionPreviews.setTargets(targets.filter { $0 != scope && $0.selectsNotes }) {
+      sectionPreviewRevision += 1
+    }
+    startSectionPreviewWork()
+  }
+
+  private func startSectionPreviewWork() {
+    guard sectionPreviewTask == nil,
+      latestBootstrapTask == nil,
+      isViewportActive,
+      sectionPreviews.nextTarget != nil
+    else {
+      return
+    }
+
+    sectionPreviewTask = Task { @MainActor [weak self] in
+      guard let self else { return }
+      while self.isViewportActive,
+        self.latestBootstrapTask == nil,
+        let target = self.sectionPreviews.nextTarget
+      {
+        await self.prepareSectionPreview(target)
+      }
+      self.sectionPreviewTask = nil
+    }
+  }
+
+  private func prepareSectionPreview(_ target: FeedScope) async {
+    sectionPreviews.markPrepared(target)
+    if let presentation = scopedPresentations.existingValue(for: target),
+      !presentation.visibleItems.isEmpty
+    {
+      return
+    }
+
+    let savedItems = savedFirstPage(for: target)
+    storeSectionPreview(cachedItems: savedItems, relayItems: [], for: target)
+    guard HomeFeedSectionPreviews<FeedItem>.needsRelayPage(
+      savedRows: sectionPreviews.page(for: target)?.count ?? 0
+    ),
+      let nostrData
+    else {
+      return
+    }
+
+    // The page is saved like any relay page; the preview merges it exactly as
+    // the section's own first page does.
+    let page = await nostrData.fetchLatestFeedPage(scope: target, limit: relayFetchPageSize)
+    storeSectionPreview(cachedItems: savedItems, relayItems: page.items, for: target)
+    logDebug(
+      "section preview scope=\(target.debugDescription) saved=\(savedItems.count) relay=\(page.items.count) rows=\(sectionPreviews.page(for: target)?.count ?? 0)"
+    )
+
+    if let rows = sectionPreviews.page(for: target) {
+      var seen = Set<String>()
+      let authors = (rows.map(\.pubkey) + rows.compactMap(\.repost?.publicKey)).filter {
+        seen.insert($0).inserted
+      }
+      ProfileMetadataHydrator.shared.requestMissingProfiles(publicKeys: authors, nostrData: nostrData)
+    }
+  }
+
+  private func storeSectionPreview(
+    cachedItems: [FeedItem],
+    relayItems: [FeedItem],
+    for target: FeedScope
+  ) {
+    let rows = Self.initialPagePresentation(
+      cachedItems: cachedItems,
+      relayItems: relayItems,
+      visibleLimit: initialPageSize,
+      bufferLimit: 0,
+      includeReplies: target.includesReplies
+    ).visibleItems
+    if sectionPreviews.store(rows, for: target) {
+      sectionPreviewRevision += 1
+    }
+  }
+
+  private func savedFirstPage(for target: FeedScope) -> [FeedItem] {
+    guard let modelContainer else { return [] }
+    return Self.cachedItems(
+      in: modelContainer,
+      scope: target,
+      through: Date().addingTimeInterval(TextNoteFeedPolicy.maximumFutureSkew),
+      limit: initialPageSize,
+      fetchLimit: Self.fetchLimit(forPageSize: initialPageSize, scope: target)
+    )
   }
 
   @discardableResult
@@ -168,9 +491,13 @@ final class HomeFeedController: ObservableObject {
     updateOlderCursor()
     isLoadingOlder = false
 
-    if visibleItems.isEmpty, let cursor = page.cursor {
-      olderCursor = cursor
-      loadOlder(trigger: "bootstrap-filtered-page")
+    if visibleItems.isEmpty {
+      if let cursor = page.cursor {
+        olderCursor = cursor
+        loadOlder(trigger: "bootstrap-filtered-page")
+      } else if page.exhausted {
+        hasReachedOlderEnd = true
+      }
     }
 
     logDebug(
@@ -180,15 +507,12 @@ final class HomeFeedController: ObservableObject {
   }
 
   func reset(bootstrapImmediately: Bool = true) {
+    scopedPresentations.removeAll()
+    bootstrapQueue.clearPending()
     feedGeneration += 1
-    visibleItems.removeAll()
-    visibleIds.removeAll()
-    clearPendingNewer()
-    olderCursor = nil
-    clearOlderBuffer()
+    clearCurrentPresentation()
     isLoadingOlder = false
     isLoadingNewer = false
-    hasReachedOlderEnd = false
     nostrData?.resetHomeLiveCollection(collecting: true)
     if bootstrapImmediately {
       bootstrap()
@@ -199,6 +523,42 @@ final class HomeFeedController: ObservableObject {
     reset()
   }
 
+  private func saveCurrentPresentation() {
+    scopedPresentations.store(HomeFeedScopedPresentation(
+      visibleItems: visibleItems,
+      pendingNewerIDs: pendingNewerIds,
+      pendingNewerCount: pendingNewerCount,
+      olderCursor: olderCursor,
+      olderBuffer: olderBuffer,
+      olderBufferSource: olderBufferSource,
+      hasReachedOlderEnd: hasReachedOlderEnd,
+      scrollOffsetPoints: latestScrollOffsetPoints
+    ), for: scope)
+  }
+
+  private func restore(_ presentation: HomeFeedScopedPresentation) {
+    visibleItems = presentation.visibleItems
+    visibleIds = Set(presentation.visibleItems.map(\.id))
+    pendingNewerIds = presentation.pendingNewerIDs
+    pendingNewerCount = presentation.pendingNewerCount
+    admissionPendingCount = 0
+    olderCursor = presentation.olderCursor
+    olderBuffer = presentation.olderBuffer
+    olderBufferSource = presentation.olderBufferSource
+    hasReachedOlderEnd = presentation.hasReachedOlderEnd
+    latestScrollOffsetPoints = presentation.scrollOffsetPoints
+  }
+
+  private func clearCurrentPresentation() {
+    visibleItems.removeAll(keepingCapacity: false)
+    visibleIds.removeAll(keepingCapacity: false)
+    clearPendingNewer()
+    olderCursor = nil
+    clearOlderBuffer()
+    hasReachedOlderEnd = false
+    latestScrollOffsetPoints = 0
+  }
+
   func recordScrollOffset(points: Int) {
     latestScrollOffsetPoints = points
   }
@@ -207,6 +567,9 @@ final class HomeFeedController: ObservableObject {
     guard isViewportActive != isActive else { return }
 
     isViewportActive = isActive
+    if isActive {
+      startSectionPreviewWork()
+    }
     if !isActive {
       feedGeneration += 1
       if isLoadingNewer {
@@ -241,9 +604,28 @@ final class HomeFeedController: ObservableObject {
       }
     guard !matchingItems.isEmpty else { return }
 
+    var replacedExistingItem = false
+    for (_, item) in matchingItems {
+      if let index = visibleItems.firstIndex(where: { $0.id == item.id }),
+        visibleItems[index] != item
+      {
+        visibleItems[index] = item
+        replacedExistingItem = true
+      }
+      if let index = olderBuffer.firstIndex(where: { $0.id == item.id }),
+        olderBuffer[index] != item
+      {
+        olderBuffer[index] = item
+        replacedExistingItem = true
+      }
+    }
+    if replacedExistingItem {
+      saveCurrentPresentation()
+    }
+
     if visibleItems.isEmpty {
       guard isViewportActive else { return }
-      bootstrap()
+      _ = restoreCachedPage()
       return
     }
 
@@ -861,6 +1243,10 @@ final class HomeFeedController: ObservableObject {
   }
 
   private func fetchLimit(forPageSize limit: Int) -> Int {
+    Self.fetchLimit(forPageSize: limit, scope: scope)
+  }
+
+  private static func fetchLimit(forPageSize limit: Int, scope: FeedScope) -> Int {
     scope == .global ? limit * 8 : max(limit * 24, 240)
   }
 

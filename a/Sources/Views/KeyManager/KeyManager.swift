@@ -1,13 +1,137 @@
 // a
 
 import Combine
+import Foundation
 import KeychainSwift
 /// Keychain Swift Library for safe key storage
 import SwiftUI
 
 // MARK: - Key Manager Module
 
+/// User-facing operations that create a signature with the selected private
+/// key. This is the single registry used by authorization and Settings.
+enum SigningAction: String, CaseIterable, Identifiable {
+  case like
+  case repost
+  case newPost
+  case reply
+  case newMessage
+  case follow
+  case editProfile
+  case pollVote
+  case publicReport
+  case blockList
+  case relayChanges
+  case moderation
+
+  var id: String { rawValue }
+
+  var title: String {
+    switch self {
+    case .like: return "Like"
+    case .repost: return "Repost"
+    case .newPost: return "New Post"
+    case .reply: return "Reply"
+    case .newMessage: return "New Message"
+    case .follow: return "Follow or Unfollow"
+    case .editProfile: return "Edit Profile"
+    case .pollVote: return "Poll Vote"
+    case .publicReport: return "Public Report"
+    case .blockList: return "Block or Unblock"
+    case .relayChanges: return "Relay Changes"
+    case .moderation: return "Moderation"
+    }
+  }
+
+  var systemImage: String {
+    switch self {
+    case .like: return "heart"
+    case .repost: return "arrow.2.squarepath"
+    case .newPost: return "square.and.pencil"
+    case .reply: return "bubble.left"
+    case .newMessage: return "message"
+    case .follow: return "person.badge.plus"
+    case .editProfile: return "person.crop.circle.badge.pencil"
+    case .pollVote: return "checklist"
+    case .publicReport: return "exclamationmark.bubble"
+    case .blockList: return "person.crop.circle.badge.xmark"
+    case .relayChanges: return "network"
+    case .moderation: return "checkmark.shield"
+    }
+  }
+
+  var authenticationReason: String {
+    "Authenticate to \(title.lowercased()) with this account."
+  }
+
+  /// Existing installs did not authenticate routine signing actions. Keep that
+  /// behavior until the owner enables protection for an action explicitly.
+  var defaultRequiresAuthentication: Bool { false }
+}
+
+/// Per-account action policy. The public key is the durable identity of a
+/// keypair; no private material is written to UserDefaults.
+struct SigningActionPolicyStore {
+  private static let keyPrefix = "signing-action-authentication.v1"
+  private let defaults: UserDefaults
+
+  init(defaults: UserDefaults = .standard) {
+    self.defaults = defaults
+  }
+
+  func requiresAuthentication(for action: SigningAction, publicKey: String) -> Bool {
+    let key = storageKey(for: action, publicKey: publicKey)
+    guard defaults.object(forKey: key) != nil else {
+      return action.defaultRequiresAuthentication
+    }
+    return defaults.bool(forKey: key)
+  }
+
+  func setRequiresAuthentication(
+    _ requiresAuthentication: Bool,
+    for action: SigningAction,
+    publicKey: String
+  ) {
+    defaults.set(
+      requiresAuthentication,
+      forKey: storageKey(for: action, publicKey: publicKey)
+    )
+  }
+
+  private func storageKey(for action: SigningAction, publicKey: String) -> String {
+    "\(Self.keyPrefix).\(publicKey.lowercased()).\(action.rawValue)"
+  }
+}
+
+/// Per-account network privacy preferences. These authorize device access,
+/// not a Nostr signature, so they remain separate from `SigningAction`.
+struct RelayReadPrivacyPolicyStore {
+  private static let keyPrefix = "relay-read-privacy.v1"
+  private let defaults: UserDefaults
+
+  init(defaults: UserDefaults = .standard) {
+    self.defaults = defaults
+  }
+
+  func requiresAuthentication(publicKey: String) -> Bool {
+    defaults.bool(forKey: storageKey(publicKey: publicKey))
+  }
+
+  func setRequiresAuthentication(_ value: Bool, publicKey: String) {
+    defaults.set(value, forKey: storageKey(publicKey: publicKey))
+  }
+
+  private func storageKey(publicKey: String) -> String {
+    "\(Self.keyPrefix).\(publicKey.lowercased()).external-relay-read"
+  }
+}
+
 class KeyManager: ObservableObject {
+
+  private struct AuthorizedActionAccess: Hashable {
+    let action: SigningAction
+    let publicKey: String
+  }
 
   private static let storedKeysIndexKey = "keys"
   private static let selectedKeychainKey = "selectedKey"
@@ -23,8 +147,16 @@ class KeyManager: ObservableObject {
 
   /// Initialize KeychainSwift instance
   private let keychain = KeychainSwift()
+  private let signingActionPolicyStore: SigningActionPolicyStore
+  private let relayReadPrivacyPolicyStore: RelayReadPrivacyPolicyStore
+  private var authorizedActionAccesses: Set<AuthorizedActionAccess> = []
 
-  init() {
+  init(
+    signingActionPolicyStore: SigningActionPolicyStore = SigningActionPolicyStore(),
+    relayReadPrivacyPolicyStore: RelayReadPrivacyPolicyStore = RelayReadPrivacyPolicyStore()
+  ) {
+    self.signingActionPolicyStore = signingActionPolicyStore
+    self.relayReadPrivacyPolicyStore = relayReadPrivacyPolicyStore
     loadKeys()
   }
 
@@ -216,6 +348,167 @@ class KeyManager: ObservableObject {
     cachedSelectedPrivateKeyHex
   }
 
+  var canSignWithSelectedIdentity: Bool {
+    cachedSelectedPrivateKeyHex != nil && selectedPublicKeyHex != nil
+  }
+
+  func requiresAuthentication(for action: SigningAction) -> Bool {
+    guard canSignWithSelectedIdentity, let selectedPublicKeyHex else { return false }
+    return signingActionPolicyStore.requiresAuthentication(
+      for: action,
+      publicKey: selectedPublicKeyHex
+    )
+  }
+
+  func setRequiresAuthentication(_ value: Bool, for action: SigningAction) {
+    guard canSignWithSelectedIdentity, let selectedPublicKeyHex else { return }
+    objectWillChange.send()
+    authorizedActionAccesses = Set(
+      authorizedActionAccesses.filter { $0.action != action }
+    )
+    signingActionPolicyStore.setRequiresAuthentication(
+      value,
+      for: action,
+      publicKey: selectedPublicKeyHex
+    )
+  }
+
+  var requiresAuthenticationForExternalRelayReads: Bool {
+    guard let selectedPublicKeyHex else { return false }
+    return relayReadPrivacyPolicyStore.requiresAuthentication(publicKey: selectedPublicKeyHex)
+  }
+
+  func setRequiresAuthenticationForExternalRelayReads(_ value: Bool) {
+    guard let selectedPublicKeyHex else { return }
+    objectWillChange.send()
+    relayReadPrivacyPolicyStore.setRequiresAuthentication(
+      value,
+      publicKey: selectedPublicKeyHex
+    )
+  }
+
+  /// Authorizes one user-initiated lookup outside the selected account's
+  /// configured relays. No private key is accessed or used.
+  @MainActor
+  func authorizeExternalRelayRead() async -> Bool {
+    guard let publicKeyHex = selectedPublicKeyHex else { return false }
+    guard requiresAuthenticationForExternalRelayReads else { return true }
+    guard KeyAccessAuthenticator.isAvailable else {
+      EfimerousManager.shared.showMessage("Set a device passcode to authenticate this relay lookup")
+      return false
+    }
+
+    let didAuthenticate = await KeyAccessAuthenticator.authenticate(
+      reason: "Contact a relay outside this account's configured relays."
+    )
+    guard didAuthenticate else {
+      EfimerousManager.shared.showMessage("Authentication canceled")
+      return false
+    }
+    guard selectedPublicKeyHex == publicKeyHex else {
+      EfimerousManager.shared.showMessage("The selected account changed")
+      return false
+    }
+    return true
+  }
+
+  func hasAuthorizedAccess(for action: SigningAction) -> Bool {
+    guard requiresAuthentication(for: action) else { return true }
+    guard let selectedPublicKeyHex else { return false }
+    return authorizedActionAccesses.contains(
+      AuthorizedActionAccess(action: action, publicKey: selectedPublicKeyHex)
+    )
+  }
+
+  /// Unlocks a protected editor for the selected account. The transient grant
+  /// is invalidated when the account changes or the caller clears it after the
+  /// app backgrounds. Signature boundaries may reuse the same grant so an
+  /// editor does not prompt once on entry and again on save.
+  @MainActor
+  func authorizeAccess(for action: SigningAction) async -> Bool {
+    guard let privateKeyHex = selectedPrivateKeyHex,
+      let publicKeyHex = selectedPublicKeyHex
+    else {
+      return false
+    }
+
+    guard requiresAuthentication(for: action) else { return true }
+
+    let access = AuthorizedActionAccess(action: action, publicKey: publicKeyHex)
+    guard !authorizedActionAccesses.contains(access) else { return true }
+    guard await authenticate(
+      for: action,
+      privateKeyHex: privateKeyHex,
+      publicKeyHex: publicKeyHex
+    ) else {
+      return false
+    }
+
+    authorizedActionAccesses.insert(access)
+    objectWillChange.send()
+    return true
+  }
+
+  @MainActor
+  func clearAuthorizedAccess(for action: SigningAction) {
+    let previousCount = authorizedActionAccesses.count
+    authorizedActionAccesses = Set(
+      authorizedActionAccesses.filter { $0.action != action }
+    )
+    if authorizedActionAccesses.count != previousCount {
+      objectWillChange.send()
+    }
+  }
+
+  /// Returns the selected private key only after the account's policy for this
+  /// action has been satisfied. The identity is checked again after awaiting
+  /// authentication so a key switch can never authorize the next account.
+  @MainActor
+  func authorizedPrivateKey(for action: SigningAction) async -> String? {
+    guard let privateKeyHex = selectedPrivateKeyHex,
+      let publicKeyHex = selectedPublicKeyHex
+    else {
+      return nil
+    }
+
+    guard requiresAuthentication(for: action) else { return privateKeyHex }
+    if hasAuthorizedAccess(for: action) { return privateKeyHex }
+    guard await authenticate(
+      for: action,
+      privateKeyHex: privateKeyHex,
+      publicKeyHex: publicKeyHex
+    ) else { return nil }
+    return privateKeyHex
+  }
+
+  @MainActor
+  private func authenticate(
+    for action: SigningAction,
+    privateKeyHex: String,
+    publicKeyHex: String
+  ) async -> Bool {
+    guard KeyAccessAuthenticator.isAvailable else {
+      EfimerousManager.shared.showMessage("Set a device passcode to authenticate this action")
+      return false
+    }
+
+    let didAuthenticate = await KeyAccessAuthenticator.authenticate(
+      reason: action.authenticationReason
+    )
+    guard didAuthenticate else {
+      EfimerousManager.shared.showMessage("Authentication canceled")
+      return false
+    }
+
+    guard selectedPublicKeyHex == publicKeyHex,
+      selectedPrivateKeyHex == privateKeyHex
+    else {
+      EfimerousManager.shared.showMessage("The selected account changed")
+      return false
+    }
+    return true
+  }
+
   /// The active identity is known by its public key only: it can read, not sign.
   var isReadOnlyIdentity: Bool {
     selectedPublicKeyHex != nil && cachedSelectedPrivateKeyHex == nil
@@ -255,6 +548,7 @@ class KeyManager: ObservableObject {
   }
 
   private func setSelectedKey(_ key: String) {
+    authorizedActionAccesses.removeAll()
     selectedKey = key
 
     guard let decoded = decode_bech32_key(key) else {

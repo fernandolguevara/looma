@@ -1973,8 +1973,7 @@ private struct VoiceMessageHorizontalSeekGesture: UIViewRepresentable {
       action: #selector(Coordinator.handlePan(_:))
     )
     recognizer.delegate = context.coordinator
-    recognizer.cancelsTouchesInView = false
-    recognizer.delaysTouchesBegan = false
+    HorizontalPanPolicy.seek.configure(recognizer)
     view.addGestureRecognizer(recognizer)
     return view
   }
@@ -1991,17 +1990,8 @@ private struct VoiceMessageHorizontalSeekGesture: UIViewRepresentable {
     }
 
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-      guard let pan = gestureRecognizer as? UIPanGestureRecognizer,
-        let view = pan.view,
-        view.bounds.width > 0
-      else {
-        return false
-      }
-
-      let velocity = pan.velocity(in: view)
-      return VoiceMessageSeekGesturePolicy.direction(
-        for: CGSize(width: velocity.x, height: velocity.y)
-      ) == .horizontal
+      guard let pan = gestureRecognizer as? UIPanGestureRecognizer else { return false }
+      return HorizontalPanPolicy.seek.begins(pan)
     }
 
     func gestureRecognizer(
@@ -2032,21 +2022,15 @@ private struct VoiceMessageHorizontalSeekGesture: UIViewRepresentable {
   }
 }
 
-enum VoiceMessageSeekGestureDirection: Equatable {
-  case horizontal
-  case vertical
-}
+typealias VoiceMessageSeekGestureDirection = HorizontalPanPolicy.Direction
 
+/// Seeking keeps its own name for its callers; the rule is the app's shared
+/// sideways-pan policy (`HorizontalPanPolicy.seek`).
 enum VoiceMessageSeekGesturePolicy {
   static let minimumDistance: CGFloat = 8
-  private static let horizontalDominance: CGFloat = 1.25
 
   static func direction(for translation: CGSize) -> VoiceMessageSeekGestureDirection {
-    let horizontalDistance = abs(translation.width)
-    let verticalDistance = abs(translation.height)
-    return horizontalDistance > verticalDistance * horizontalDominance
-      ? .horizontal
-      : .vertical
+    HorizontalPanPolicy.seek.direction(for: translation)
   }
 }
 

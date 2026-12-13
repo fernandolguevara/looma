@@ -35,7 +35,9 @@ struct NotificationsView: View {
   }
 
   private var activePublicKey: String? {
-    keyManager.publicKeyHex(for: keyManager.selectedKey)
+    // Activity is a public read scope. A stored npub is sufficient and must
+    // never be forced through a private-key path.
+    keyManager.selectedPublicKeyHex
   }
 
   private var activityTaskID: String {
@@ -265,7 +267,7 @@ private final class ActivityController: ObservableObject {
     guard let scope else { return }
 
     let ownEventIDs = fetchOwnEventIDs()
-    let matchingItems = items
+    let matchingItems = ActivityItem.coalescingFollowRelationships(items)
       .filter { scope.matches($0, ownEventIDs: ownEventIDs) }
       .filter { $0.actorPublicKey != scope.publicKey }
 
@@ -410,9 +412,15 @@ private final class ActivityController: ObservableObject {
       )
       descriptor.fetchLimit = fetchLimit
       let notifications = (try? context.fetch(descriptor)) ?? []
+      let followerState = currentFollowerState(in: context, publicKey: publicKey)
+      let currentNotifications = notifications.filter { notification in
+        guard let followerState else { return true }
+        return followerState.publicKeys.contains(notification.followerPublicKey)
+          || notification.createdAt > followerState.scannedAt
+      }
 
       items.append(
-        contentsOf: notifications.map {
+        contentsOf: currentNotifications.map {
           ActivityItem(followNotification: $0)
         }
       )
@@ -437,13 +445,30 @@ private final class ActivityController: ObservableObject {
       )
     }
 
-    return items
+    return ActivityItem.coalescingFollowRelationships(items)
       .filter { !visibleIDs.contains($0.id) }
       .filter { $0.actorPublicKey != scope.publicKey }
       .filter { scope.matches($0, ownEventIDs: ownEventIDs) }
       .sorted(by: Self.sortNewestFirst)
       .prefix(limit)
       .map { $0 }
+  }
+
+  private func currentFollowerState(
+    in context: ModelContext,
+    publicKey: String
+  ) -> (publicKeys: Set<String>, scannedAt: Date)? {
+    let ownerPublicKey = publicKey
+    var descriptor = FetchDescriptor<RContactList>(
+      predicate: #Predicate { $0.publicKey == ownerPublicKey }
+    )
+    descriptor.fetchLimit = 1
+    guard let contactList = try? context.fetch(descriptor).first,
+      let scannedAt = contactList.followedByFullScanAt
+    else {
+      return nil
+    }
+    return (Set(contactList.effectiveFollowedByPublicKeys), scannedAt)
   }
 
   private func fetchOwnEventIDs() -> Set<String> {
@@ -524,16 +549,30 @@ private struct ActivityTimeSection: Identifiable {
   let items: [ActivityItem]
 
   static func sections(for items: [ActivityItem]) -> [ActivityTimeSection] {
+    let coalesced = ActivityItem.coalescingFollowRelationships(items)
+    let follows = coalesced
+      .filter { $0.kind == .follow }
+      .sorted {
+        let lhsLabel = $0.actorName.isEmpty ? $0.actorPublicKey : $0.actorName
+        let rhsLabel = $1.actorName.isEmpty ? $1.actorPublicKey : $1.actorName
+        let comparison = lhsLabel.localizedCaseInsensitiveCompare(rhsLabel)
+        if comparison == .orderedSame {
+          return $0.id < $1.id
+        }
+        return comparison == .orderedAscending
+      }
+    let timedItems = coalesced.filter { $0.kind != .follow }
     let now = Date()
     let calendar = Calendar.current
     let last7Days = calendar.date(byAdding: .day, value: -7, to: now) ?? now
     let last30Days = calendar.date(byAdding: .day, value: -30, to: now) ?? now
 
-    let recent = items.filter { $0.createdAt >= last7Days }
-    let monthly = items.filter { $0.createdAt < last7Days && $0.createdAt >= last30Days }
-    let earlier = items.filter { $0.createdAt < last30Days }
+    let recent = timedItems.filter { $0.createdAt >= last7Days }
+    let monthly = timedItems.filter { $0.createdAt < last7Days && $0.createdAt >= last30Days }
+    let earlier = timedItems.filter { $0.createdAt < last30Days }
 
     return [
+      ActivityTimeSection(id: "follows", title: "Follows You", items: follows),
       ActivityTimeSection(id: "7", title: "Last 7 Days", items: recent),
       ActivityTimeSection(id: "30", title: "Last 30 Days", items: monthly),
       ActivityTimeSection(id: "earlier", title: "Earlier", items: earlier),
@@ -595,7 +634,7 @@ private struct ActivityEmptyState: View {
     case .conversations:
       return "Replies to you and mentions of the active key will appear here. Your own replies live on your profile."
     case .follows:
-      return "New followers for the active key will appear here."
+      return "Accounts that currently follow the active key will appear here."
     }
   }
 }
@@ -672,10 +711,12 @@ private struct ActivityNotificationRow: View {
             .font(.body.weight(.semibold))
             .lineLimit(1)
 
-          Text(dateLabel)
-            .font(.subheadline)
-            .foregroundStyle(.secondary)
-            .lineLimit(1)
+          if item.kind != .follow {
+            Text(dateLabel)
+              .font(.subheadline)
+              .foregroundStyle(.secondary)
+              .lineLimit(1)
+          }
         }
 
         Text(item.context)

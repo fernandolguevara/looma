@@ -68,6 +68,41 @@ struct EmbeddedAuthorLabel: View {
   }
 }
 
+struct ExternalRelayApprovalCard: View {
+  let relayURLs: [URL]
+  let isAuthenticating: Bool
+
+  private var relaySummary: String {
+    let hosts = relayURLs.compactMap(\.host)
+    guard !hosts.isEmpty else { return "an external relay" }
+    if hosts.count == 1 { return hosts[0] }
+    return "\(hosts[0]) and \(hosts.count - 1) more"
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      Label("External Relay", systemImage: "hand.raised")
+        .font(.headline)
+
+      Text("Loading this event would contact \(relaySummary). That relay can see your IP address and the event you request.")
+        .font(.subheadline)
+        .foregroundStyle(.secondary)
+        .fixedSize(horizontal: false, vertical: true)
+
+      if isAuthenticating {
+        ProgressView("Authenticating")
+          .controlSize(.small)
+      } else {
+        Label("Authenticate and Load", systemImage: "lock.shield")
+          .font(.subheadline.weight(.semibold))
+          .foregroundStyle(.tint)
+      }
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .accessibilityElement(children: .contain)
+  }
+}
+
 // MARK: - Article
 
 /// A linked NIP-23 article as a card. Articles have no reader in the app, so
@@ -76,15 +111,19 @@ struct ArticleReferencePreview: View {
   private enum Phase: Equatable {
     case loading
     case resolved(NostrArticle)
+    case externalRelayAuthorization([URL])
     case notFound
   }
 
   let reference: NostrAddressReference
 
   @EnvironmentObject private var nostrData: NostrData
+  @EnvironmentObject private var keyManager: KeyManager
   @Environment(\.openURL) private var openURL
 
   @State private var phase: Phase
+  @State private var externalRelayApprovalPublicKey: String?
+  @State private var isAuthorizingExternalRelay = false
 
   init(reference: NostrAddressReference) {
     self.reference = reference
@@ -95,11 +134,7 @@ struct ArticleReferencePreview: View {
   }
 
   var body: some View {
-    Button {
-      if let url = reference.webURL {
-        openURL(url)
-      }
-    } label: {
+    Button(action: performPrimaryAction) {
       Group {
         switch phase {
         case .loading:
@@ -108,6 +143,11 @@ struct ArticleReferencePreview: View {
           ArticleCard(article: article) {
             EmbeddedAuthorLabel(publicKey: reference.publicKey)
           }
+        case .externalRelayAuthorization(let relayURLs):
+          ExternalRelayApprovalCard(
+            relayURLs: relayURLs,
+            isAuthenticating: isAuthorizingExternalRelay
+          )
         case .notFound:
           ArticleUnavailableCard()
         }
@@ -116,7 +156,7 @@ struct ArticleReferencePreview: View {
     }
     .buttonStyle(.plain)
     .accessibilityHint("Opens the article")
-    .task(id: reference) {
+    .task(id: lookupTaskID) {
       await resolve()
     }
   }
@@ -125,13 +165,63 @@ struct ArticleReferencePreview: View {
   private func resolve() async {
     if case .resolved = phase { return }
     phase = .loading
+    let allowsExternalRelayReads = externalRelayReadsAreAllowed
     let article = await EmbeddedEventLookup.article(
       for: reference,
       activeRelayURLs: nostrData.storedRelays.activeRelayAddresses.compactMap(URL.init(string:)),
-      modelContainer: nostrData.modelContainer
+      modelContainer: nostrData.modelContainer,
+      allowsExternalRelayReads: allowsExternalRelayReads
     )
     guard !Task.isCancelled else { return }
-    phase = article.map(Phase.resolved) ?? .notFound
+    if let article {
+      phase = .resolved(article)
+    } else if !allowsExternalRelayReads, await requireExternalRelayAuthorizationIfNeeded() {
+      return
+    } else {
+      phase = .notFound
+    }
+  }
+
+  private var lookupTaskID: String {
+    "\(reference.coordinate):\(keyManager.selectedPublicKeyHex ?? "none"):\(keyManager.requiresAuthenticationForExternalRelayReads)"
+  }
+
+  private var externalRelayReadsAreAllowed: Bool {
+    !keyManager.requiresAuthenticationForExternalRelayReads
+      || externalRelayApprovalPublicKey == keyManager.selectedPublicKeyHex
+  }
+
+  @MainActor
+  private func requireExternalRelayAuthorizationIfNeeded() async -> Bool {
+    let activeRelayURLs = nostrData.storedRelays.activeRelayAddresses.compactMap(URL.init(string:))
+    let plan = await EmbeddedEventLookup.relayReadPlan(
+      hints: reference.relayHints,
+      authorPublicKey: reference.publicKey,
+      activeRelayURLs: activeRelayURLs,
+      modelContainer: nostrData.modelContainer
+    )
+    guard !plan.externalRelayURLs.isEmpty else { return false }
+    phase = .externalRelayAuthorization(plan.externalRelayURLs)
+    return true
+  }
+
+  private func performPrimaryAction() {
+    if case .externalRelayAuthorization = phase {
+      authorizeExternalRelayRead()
+    } else if let url = reference.webURL {
+      openURL(url)
+    }
+  }
+
+  private func authorizeExternalRelayRead() {
+    guard !isAuthorizingExternalRelay else { return }
+    isAuthorizingExternalRelay = true
+    Task { @MainActor in
+      defer { isAuthorizingExternalRelay = false }
+      guard await keyManager.authorizeExternalRelayRead() else { return }
+      externalRelayApprovalPublicKey = keyManager.selectedPublicKeyHex
+      await resolve()
+    }
   }
 }
 
@@ -248,16 +338,20 @@ struct AddressableReferencePreview: View {
   private enum Phase: Equatable {
     case loading
     case resolved(NostrAddressableSummary)
+    case externalRelayAuthorization([URL])
     case notFound
   }
 
   let reference: NostrAddressReference
 
   @EnvironmentObject private var nostrData: NostrData
+  @EnvironmentObject private var keyManager: KeyManager
   @EnvironmentObject private var coordinator: Coordinator
   @Environment(\.openURL) private var openURL
 
   @State private var phase: Phase
+  @State private var externalRelayApprovalPublicKey: String?
+  @State private var isAuthorizingExternalRelay = false
 
   init(reference: NostrAddressReference) {
     self.reference = reference
@@ -268,11 +362,7 @@ struct AddressableReferencePreview: View {
   }
 
   var body: some View {
-    Button {
-      if let url = reference.webURL {
-        openURL(url)
-      }
-    } label: {
+    Button(action: performPrimaryAction) {
       Group {
         switch phase {
         case .loading:
@@ -284,6 +374,11 @@ struct AddressableReferencePreview: View {
           ) {
             EmbeddedAuthorLabel(publicKey: reference.publicKey)
           }
+        case .externalRelayAuthorization(let relayURLs):
+          ExternalRelayApprovalCard(
+            relayURLs: relayURLs,
+            isAuthenticating: isAuthorizingExternalRelay
+          )
         case .notFound:
           AddressableUnavailableCard()
         }
@@ -292,7 +387,7 @@ struct AddressableReferencePreview: View {
     }
     .buttonStyle(.plain)
     .accessibilityHint("Opens the event on the web")
-    .task(id: reference) {
+    .task(id: lookupTaskID) {
       await resolve()
     }
   }
@@ -301,13 +396,63 @@ struct AddressableReferencePreview: View {
   private func resolve() async {
     if case .resolved = phase { return }
     phase = .loading
+    let allowsExternalRelayReads = externalRelayReadsAreAllowed
     let summary = await EmbeddedEventLookup.addressable(
       for: reference,
       activeRelayURLs: nostrData.storedRelays.activeRelayAddresses.compactMap(URL.init(string:)),
-      modelContainer: nostrData.modelContainer
+      modelContainer: nostrData.modelContainer,
+      allowsExternalRelayReads: allowsExternalRelayReads
     )
     guard !Task.isCancelled else { return }
-    phase = summary.map(Phase.resolved) ?? .notFound
+    if let summary {
+      phase = .resolved(summary)
+    } else if !allowsExternalRelayReads, await requireExternalRelayAuthorizationIfNeeded() {
+      return
+    } else {
+      phase = .notFound
+    }
+  }
+
+  private var lookupTaskID: String {
+    "\(reference.coordinate):\(keyManager.selectedPublicKeyHex ?? "none"):\(keyManager.requiresAuthenticationForExternalRelayReads)"
+  }
+
+  private var externalRelayReadsAreAllowed: Bool {
+    !keyManager.requiresAuthenticationForExternalRelayReads
+      || externalRelayApprovalPublicKey == keyManager.selectedPublicKeyHex
+  }
+
+  @MainActor
+  private func requireExternalRelayAuthorizationIfNeeded() async -> Bool {
+    let activeRelayURLs = nostrData.storedRelays.activeRelayAddresses.compactMap(URL.init(string:))
+    let plan = await EmbeddedEventLookup.relayReadPlan(
+      hints: reference.relayHints,
+      authorPublicKey: reference.publicKey,
+      activeRelayURLs: activeRelayURLs,
+      modelContainer: nostrData.modelContainer
+    )
+    guard !plan.externalRelayURLs.isEmpty else { return false }
+    phase = .externalRelayAuthorization(plan.externalRelayURLs)
+    return true
+  }
+
+  private func performPrimaryAction() {
+    if case .externalRelayAuthorization = phase {
+      authorizeExternalRelayRead()
+    } else if let url = reference.webURL {
+      openURL(url)
+    }
+  }
+
+  private func authorizeExternalRelayRead() {
+    guard !isAuthorizingExternalRelay else { return }
+    isAuthorizingExternalRelay = true
+    Task { @MainActor in
+      defer { isAuthorizingExternalRelay = false }
+      guard await keyManager.authorizeExternalRelayRead() else { return }
+      externalRelayApprovalPublicKey = keyManager.selectedPublicKeyHex
+      await resolve()
+    }
   }
 }
 
@@ -503,7 +648,8 @@ struct NostrPollView: View {
 
     let events = await EmbeddedEventLookup.pollResponses(
       to: poll,
-      activeRelayURLs: activeRelayURLs
+      activeRelayURLs: activeRelayURLs,
+      allowsExternalRelayReads: !keyManager.requiresAuthenticationForExternalRelayReads
     )
     guard !Task.isCancelled else { return }
 
@@ -517,12 +663,21 @@ struct NostrPollView: View {
   }
 
   private func vote(for optionIDs: [String]) {
-    guard let privateKeyHex = keyManager.selectedPrivateKeyHex, !optionIDs.isEmpty else {
+    guard keyManager.selectedPrivateKeyHex != nil, !optionIDs.isEmpty else {
       EfimerousManager.shared.showMessage("Add a private key to vote")
       return
     }
     guard !isPublishing else { return }
 
+    Task { @MainActor in
+      guard let privateKeyHex = await keyManager.authorizedPrivateKey(for: .pollVote) else {
+        return
+      }
+      publishVote(optionIDs: optionIDs, privateKeyHex: privateKeyHex)
+    }
+  }
+
+  private func publishVote(optionIDs: [String], privateKeyHex: String) {
     // NIP-88: responses go to the poll's relays as well as the voter's.
     let relayURLs = PublishedRelayListPolicy.uniqueURLs(
       poll.relayHints.compactMap(PublishedRelayListPolicy.normalizedRelayURL) + activeRelayURLs

@@ -107,6 +107,36 @@ struct ActivityItem: Identifiable, Hashable, Sendable {
     Int64(createdAt.timeIntervalSince1970)
   }
 
+  static func followRelationshipID(
+    followerPublicKey: String,
+    targetPublicKey: String
+  ) -> String {
+    "follow:\(followerPublicKey.lowercased()):\(targetPublicKey.lowercased())"
+  }
+
+  /// A kind 3 timestamps a complete contact-list version, not an individual
+  /// follow edge. Keep only the newest observation for each relationship.
+  static func coalescingFollowRelationships(_ items: [ActivityItem]) -> [ActivityItem] {
+    var otherItems: [ActivityItem] = []
+    var newestFollowByID: [String: ActivityItem] = [:]
+
+    for item in items {
+      guard item.kind == .follow else {
+        otherItems.append(item)
+        continue
+      }
+
+      if let existing = newestFollowByID[item.id],
+        existing.createdAtTimestamp >= item.createdAtTimestamp
+      {
+        continue
+      }
+      newestFollowByID[item.id] = item
+    }
+
+    return otherItems + newestFollowByID.values
+  }
+
   init(
     id: String,
     kind: ActivityKind,
@@ -156,13 +186,16 @@ struct ActivityItem: Identifiable, Hashable, Sendable {
     actorProfile: RUserProfile? = nil
   ) {
     self.init(
-      id: "follow:\(followNotification.eventId)",
+      id: Self.followRelationshipID(
+        followerPublicKey: followNotification.followerPublicKey,
+        targetPublicKey: followNotification.targetPublicKey
+      ),
       kind: .follow,
       actorPublicKey: followNotification.followerPublicKey,
       targetPublicKey: followNotification.targetPublicKey,
       actorProfile: actorProfile ?? followNotification.followerProfile,
       createdAt: followNotification.createdAt,
-      context: "started following you",
+      context: "Follows you",
       detail: nil,
       relatedEventID: nil,
       relatedEventKind: nil,
@@ -171,20 +204,23 @@ struct ActivityItem: Identifiable, Hashable, Sendable {
   }
 
   init(
-    followEventID: String,
+    followEventID _: String,
     followerPublicKey: String,
     targetPublicKey: String,
     createdAt: Date,
     actorProfile: RUserProfile? = nil
   ) {
     self.init(
-      id: "follow:\(followEventID)",
+      id: Self.followRelationshipID(
+        followerPublicKey: followerPublicKey,
+        targetPublicKey: targetPublicKey
+      ),
       kind: .follow,
       actorPublicKey: followerPublicKey,
       targetPublicKey: targetPublicKey,
       actorProfile: actorProfile,
       createdAt: createdAt,
-      context: "started following you",
+      context: "Follows you",
       detail: nil,
       relatedEventID: nil,
       relatedEventKind: nil,

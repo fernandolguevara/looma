@@ -23,6 +23,10 @@ struct PersistedTextNoteSummary: Hashable, Sendable {
   let sensitiveContentReason: String
   let origin: Origin
   let repost: FeedRepost?
+  /// A kind 6 repost whose original note has not been resolved yet. Keeping
+  /// the typed reference lets the visible row finish the lookup lazily under
+  /// the selected account's external-relay privacy policy.
+  let unresolvedRepostReference: NostrEventReference?
 
   var actorPublicKey: String {
     repost?.publicKey ?? publicKey
@@ -40,7 +44,8 @@ struct PersistedTextNoteSummary: Hashable, Sendable {
     isSensitiveContent: Bool = false,
     sensitiveContentReason: String = "",
     origin: Origin = .historicalRelay,
-    repost: FeedRepost? = nil
+    repost: FeedRepost? = nil,
+    unresolvedRepostReference: NostrEventReference? = nil
   ) {
     self.id = id ?? eventId
     self.eventId = eventId
@@ -55,6 +60,7 @@ struct PersistedTextNoteSummary: Hashable, Sendable {
     self.sensitiveContentReason = sensitiveContentReason
     self.origin = origin
     self.repost = repost
+    self.unresolvedRepostReference = unresolvedRepostReference
   }
 }
 
@@ -502,6 +508,19 @@ enum FeedScope: Hashable, Sendable {
     return false
   }
 
+  /// False when the filter names no one and nothing: a crew with nobody in it
+  /// or a verse with no watchers selects no notes, so there is nothing to ask.
+  var selectsNotes: Bool {
+    switch self {
+    case .global, .profile:
+      return true
+    case .verse(let authors, let hashtags):
+      return !authors.isEmpty || !hashtags.isEmpty
+    case .crew(let pubkeys):
+      return !pubkeys.isEmpty
+    }
+  }
+
   func accepts(_ item: FeedItem) -> Bool {
     TextNoteFeedPolicy.accepts(content: item.content)
       && (includesReplies || item.repost != nil || !item.isReply)
@@ -797,6 +816,7 @@ struct FeedItem: Identifiable, Hashable, Sendable {
   let isSensitiveContent: Bool
   let sensitiveContentReason: String
   let repost: FeedRepost?
+  let unresolvedRepostReference: NostrEventReference?
 
   var actorPublicKey: String {
     repost?.publicKey ?? pubkey
@@ -826,7 +846,8 @@ struct FeedItem: Identifiable, Hashable, Sendable {
     hashtags: [String],
     isSensitiveContent: Bool,
     sensitiveContentReason: String,
-    repost: FeedRepost? = nil
+    repost: FeedRepost? = nil,
+    unresolvedRepostReference: NostrEventReference? = nil
   ) {
     self.id = id
     self.eventId = eventId ?? id
@@ -843,6 +864,7 @@ struct FeedItem: Identifiable, Hashable, Sendable {
       || ContentSafetyPolicy.hasSensitiveHashtag(hashtags)
     self.sensitiveContentReason = sensitiveContentReason
     self.repost = repost
+    self.unresolvedRepostReference = unresolvedRepostReference
   }
 
   init(event: Event) {
@@ -886,12 +908,30 @@ struct FeedItem: Identifiable, Hashable, Sendable {
       self.init(textNoteEvent: event)
       guard includeReplies || isEligibleForFeed else { return nil }
     case .custom(let kind) where kind == 6:
-      guard let originalEvent = RRepost.embeddedTextNoteEvent(from: event),
-        TextNoteFeedPolicy.accepts(content: originalEvent.content)
-      else {
-        return nil
+      if let originalEvent = RRepost.embeddedTextNoteEvent(from: event) {
+        guard TextNoteFeedPolicy.accepts(content: originalEvent.content) else { return nil }
+        self.init(repostEvent: event, originalEvent: originalEvent)
+      } else {
+        guard let reference = RRepost.originalReference(from: event) else { return nil }
+        let timestamp = Int64(event.createdAt.timestamp)
+        self.init(
+          id: event.id,
+          eventId: reference.id,
+          pubkey: reference.publicKey ?? "",
+          createdAt: Date(timeIntervalSince1970: TimeInterval(timestamp)),
+          eventCreatedAt: Date(timeIntervalSince1970: TimeInterval(timestamp)),
+          createdAtTimestamp: timestamp,
+          content: "",
+          tags: [],
+          replyTo: nil,
+          rootEventId: nil,
+          hashtags: [],
+          isSensitiveContent: false,
+          sensitiveContentReason: "",
+          repost: FeedRepost(repostEvent: event),
+          unresolvedRepostReference: reference
+        )
       }
-      self.init(repostEvent: event, originalEvent: originalEvent)
     default:
       return nil
     }
@@ -937,9 +977,33 @@ struct FeedItem: Identifiable, Hashable, Sendable {
   }
 
   init?(repost: RRepost) {
-    guard let textNote = repost.targetTextNote,
-      TextNoteFeedPolicy.accepts(content: textNote.content)
-    else {
+    guard let textNote = repost.targetTextNote else {
+      guard !repost.targetEventId.isEmpty, !repost.targetPublicKey.isEmpty else { return nil }
+      let timestamp = Int64(repost.createdAt.timeIntervalSince1970)
+      self.init(
+        id: repost.eventId,
+        eventId: repost.targetEventId,
+        pubkey: repost.targetPublicKey,
+        createdAt: repost.createdAt,
+        eventCreatedAt: repost.createdAt,
+        createdAtTimestamp: timestamp,
+        content: "",
+        tags: [],
+        replyTo: nil,
+        rootEventId: nil,
+        hashtags: [],
+        isSensitiveContent: false,
+        sensitiveContentReason: "",
+        repost: FeedRepost(repost: repost),
+        unresolvedRepostReference: NostrEventReference(
+          id: repost.targetEventId,
+          kind: 1,
+          publicKey: repost.targetPublicKey
+        )
+      )
+      return
+    }
+    guard TextNoteFeedPolicy.accepts(content: textNote.content) else {
       return nil
     }
     self.init(
@@ -975,7 +1039,8 @@ struct FeedItem: Identifiable, Hashable, Sendable {
       hashtags: summary.hashtags,
       isSensitiveContent: summary.isSensitiveContent,
       sensitiveContentReason: summary.sensitiveContentReason,
-      repost: summary.repost
+      repost: summary.repost,
+      unresolvedRepostReference: summary.unresolvedRepostReference
     )
   }
 
@@ -1311,6 +1376,32 @@ extension RRepost {
 
   static func targetPublicKey(from event: Event) -> String? {
     event.tags.first { $0.id.lowercased() == "p" }?.otherInformation.first
+  }
+
+  static func originalReference(from event: Event) -> NostrEventReference? {
+    guard let eventID = targetEventID(from: event),
+      let publicKey = targetPublicKey(from: event),
+      !eventID.isEmpty,
+      !publicKey.isEmpty
+    else {
+      return nil
+    }
+
+    let relayHints = event.tags
+      .filter { $0.id.lowercased() == "e" && $0.otherInformation.first == eventID }
+      .compactMap { tag -> String? in
+        guard tag.otherInformation.count > 1 else { return nil }
+        let hint = tag.otherInformation[1].trimmingCharacters(in: .whitespacesAndNewlines)
+        return hint.isEmpty ? nil : hint
+      }
+      .uniqued()
+
+    return NostrEventReference(
+      id: eventID,
+      relayHints: relayHints,
+      kind: 1,
+      publicKey: publicKey
+    )
   }
 
   static func embeddedTextNoteEvent(from repostEvent: Event) -> Event? {

@@ -9,7 +9,8 @@ struct SearchView: View {
   @EnvironmentObject var keyManager: KeyManager
   @EnvironmentObject private var contentSafety: ContentSafetyStore
   @EnvironmentObject private var coordinator: Coordinator
-  @Query private var contactLists: [RContactList]
+  /// The selected account's follow list (`observingFollowing`).
+  @State private var viewerFollowing: AccountFollowing?
   @Query private var verseWatchers: [VerseWatcher]
 
   @State private var searchText = ""
@@ -49,6 +50,7 @@ struct SearchView: View {
     .onChange(of: selectedSourceID) { _, newValue in
       VideoFeedStore.shared.selectedSourceID = newValue
     }
+    .observingFollowing(of: activePublicKey, into: $viewerFollowing)
     .sheet(isPresented: $isVerseEditorPresented) {
       if let activePublicKey {
         VerseWatchersEditor(ownerPublicKey: activePublicKey, onChange: {})
@@ -332,20 +334,12 @@ struct SearchView: View {
   }
 
   private var visibleRecommendedAccounts: [RecommendedAccount] {
-    let followingPublicKeys = currentFollowingPublicKeys
+    let following = viewerFollowing?.ownerPublicKey == activePublicKey ? viewerFollowing : nil
     return Self.recommendedAccounts.filter { account in
       account.publicKey != activePublicKey
-        && !followingPublicKeys.contains(account.publicKey)
+        && following?.follows(account.publicKey) != true
         && !contentSafety.isBlocked(account.publicKey)
     }
-  }
-
-  private var currentFollowingPublicKeys: Set<String> {
-    guard let activePublicKey else { return [] }
-    return Set(
-      contactLists.first { $0.publicKey == activePublicKey }?
-        .effectiveFollowingPublicKeys ?? []
-    )
   }
 
   private func recommendedProfile(for account: RecommendedAccount) -> ProfileSearchProfile? {

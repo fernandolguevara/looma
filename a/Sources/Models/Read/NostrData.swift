@@ -347,6 +347,11 @@ class NostrData: ObservableObject {
     cache.countLimit = 200
     return cache
   }()
+  /// A visible unresolved repost can resolve from the note cache before its
+  /// persistence batch has inserted the kind 6 shell. Hold that result briefly
+  /// and link it as soon as the shell notification arrives.
+  private var pendingResolvedRepostOriginals: [String: FeedItem] = [:]
+  private let maximumPendingResolvedReposts = 100
   private var visibleZapReceiptEventIDs = Set<String>()
   private var retainedZapReceiptEventIDs: [String] = []
   private let contactListFetchCooldown: TimeInterval = 10
@@ -905,7 +910,10 @@ class NostrData: ObservableObject {
   /// A note by id: the cache, then this device's relays, then, like the
   /// thread screen, the reference's relay hints and its author's write relays.
   @MainActor
-  func fetchTextNoteEvent(reference: NostrEventReference) async -> FeedItem? {
+  func fetchTextNoteEvent(
+    reference: NostrEventReference,
+    allowsExternalRelayReads: Bool
+  ) async -> FeedItem? {
     if let cachedItem = cachedTextNoteEvent(eventID: reference.id)
       ?? lookedUpTextNotes.object(forKey: reference.id as NSString)?.item
     {
@@ -918,6 +926,7 @@ class NostrData: ObservableObject {
       return item
     }
     guard !Task.isCancelled else { return nil }
+    guard allowsExternalRelayReads else { return nil }
 
     let hintRelayURLs = reference.relayHints.compactMap(PublishedRelayListPolicy.normalizedRelayURL)
     guard reference.publicKey != nil || !hintRelayURLs.isEmpty else { return nil }
@@ -1056,6 +1065,91 @@ class NostrData: ObservableObject {
 
     guard TextNoteFeedPolicy.accepts(content: textNote.content) else { return nil }
     return FeedItem(textNote: textNote)
+  }
+
+  /// Links a lazily resolved original note to an already persisted bare kind
+  /// 6 repost. The same summary identity replaces the visible placeholder in
+  /// place, so resolving the original never inserts a second feed row.
+  @MainActor
+  @discardableResult
+  func resolvePersistedRepost(eventID repostEventID: String, with original: FeedItem) -> Bool {
+    guard original.repost == nil,
+      TextNoteFeedPolicy.accepts(content: original.content)
+    else {
+      return false
+    }
+
+    let context = ModelContext(modelContainer)
+    let storedRepostEventID = repostEventID
+    var repostDescriptor = FetchDescriptor<RRepost>(
+      predicate: #Predicate { $0.eventId == storedRepostEventID }
+    )
+    repostDescriptor.fetchLimit = 1
+
+    do {
+      guard let repost = try context.fetch(repostDescriptor).first else {
+        pendingResolvedRepostOriginals[repostEventID] = original
+        while pendingResolvedRepostOriginals.count > maximumPendingResolvedReposts,
+          let excessKey = pendingResolvedRepostOriginals.keys.first
+        {
+          pendingResolvedRepostOriginals.removeValue(forKey: excessKey)
+        }
+        return true
+      }
+      guard repost.targetEventId == original.eventId else {
+        return false
+      }
+
+      let originalEventID = original.eventId
+      var noteDescriptor = FetchDescriptor<RTextNote>(
+        predicate: #Predicate { $0.eventId == originalEventID }
+      )
+      noteDescriptor.fetchLimit = 1
+
+      let textNote: RTextNote
+      if let existing = try context.fetch(noteDescriptor).first {
+        textNote = existing
+      } else {
+        textNote = RTextNote(
+          eventId: original.eventId,
+          publicKey: original.pubkey,
+          content: original.content,
+          createdAt: original.eventCreatedAt,
+          userProfile: profile(for: original.pubkey, in: context),
+          rootEventId: original.rootEventId ?? "",
+          replyEventId: original.replyTo ?? "",
+          isSensitiveContent: original.isSensitiveContent,
+          sensitiveContentReason: original.sensitiveContentReason,
+          taggedHashtagsText: original.hashtags.joined(separator: " ")
+        )
+        context.insert(textNote)
+      }
+
+      repost.targetTextNote = textNote
+      repost.targetPublicKey = textNote.publicKey
+      try context.save()
+
+      notifyPersistedTextNotes([
+        PersistedTextNoteSummary(
+          id: repost.eventId,
+          eventId: textNote.eventId,
+          publicKey: textNote.publicKey,
+          content: textNote.content,
+          createdAt: repost.createdAt,
+          eventCreatedAt: textNote.createdAt,
+          replyEventId: textNote.replyEventId.isEmpty ? nil : textNote.replyEventId,
+          hashtags: textNote.taggedHashtags,
+          isSensitiveContent: textNote.isSensitiveContent,
+          sensitiveContentReason: textNote.sensitiveContentReason,
+          origin: .historicalRelay,
+          repost: FeedRepost(repost: repost)
+        )
+      ])
+      return true
+    } catch {
+      print("Error resolving repost original: \(error)")
+      return false
+    }
   }
 
   @MainActor
@@ -2006,6 +2100,13 @@ class NostrData: ObservableObject {
     DispatchQueue.main.async {
       for observer in self.textNoteObservers.values {
         observer(summaries)
+      }
+      for summary in summaries where summary.unresolvedRepostReference != nil {
+        guard let original = self.pendingResolvedRepostOriginals.removeValue(forKey: summary.id)
+        else {
+          continue
+        }
+        _ = self.resolvePersistedRepost(eventID: summary.id, with: original)
       }
     }
   }

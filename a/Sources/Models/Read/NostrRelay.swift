@@ -257,9 +257,14 @@ actor RelayPersistenceActor {
       insertedZapReceiptCount += 1
     }
 
-    var processedFollowIDs = Set<String>()
+    var processedFollowEventKeys = Set<String>()
     for pendingEvent in batch.followEvents {
-      guard processedFollowIDs.insert(pendingEvent.eventID).inserted,
+      let relationshipID = ActivityItem.followRelationshipID(
+        followerPublicKey: pendingEvent.followerPublicKey,
+        targetPublicKey: pendingEvent.targetPublicKey
+      )
+      let eventKey = "\(relationshipID):\(pendingEvent.eventID)"
+      guard processedFollowEventKeys.insert(eventKey).inserted,
         let notification = insertFollowNotificationEvent(
           pendingEvent,
           profileCache: &profileCache
@@ -414,8 +419,6 @@ actor RelayPersistenceActor {
     origin: PersistedTextNoteSummary.Origin,
     profileCache: inout [String: RUserProfile]
   ) -> PersistedTextNoteSummary? {
-    guard !exists(RRepost.self, eventID: event.id) else { return nil }
-
     let targetTextNote: RTextNote?
     if let embeddedEvent = RRepost.embeddedTextNoteEvent(from: event) {
       guard TextNoteFeedPolicy.accepts(content: embeddedEvent.content) else { return nil }
@@ -426,18 +429,46 @@ actor RelayPersistenceActor {
       targetTextNote = nil
     }
 
-    guard let targetTextNote,
-      TextNoteFeedPolicy.accepts(content: targetTextNote.content),
-      let repost = RRepost.create(with: event, targetTextNote: targetTextNote)
-    else {
+    if let targetTextNote,
+      !TextNoteFeedPolicy.accepts(content: targetTextNote.content)
+    {
       return nil
+    }
+
+    let repost: RRepost
+    if let existing = storedRepost(eventID: event.id) {
+      guard existing.targetTextNote == nil, let targetTextNote else { return nil }
+      existing.targetTextNote = targetTextNote
+      existing.targetPublicKey = targetTextNote.publicKey
+      repost = existing
+    } else {
+      guard let created = RRepost.create(with: event, targetTextNote: targetTextNote) else {
+        return nil
+      }
+      repost = created
+      modelContext.insert(repost)
     }
 
     repost.userProfile = existingProfileForPublicKey(
       event.publicKey,
       profileCache: &profileCache
     )
-    modelContext.insert(repost)
+
+    guard let targetTextNote else {
+      guard let reference = RRepost.originalReference(from: event) else { return nil }
+      return PersistedTextNoteSummary(
+        id: repost.eventId,
+        eventId: reference.id,
+        publicKey: reference.publicKey ?? repost.targetPublicKey,
+        content: "",
+        createdAt: repost.createdAt,
+        eventCreatedAt: repost.createdAt,
+        origin: origin,
+        repost: FeedRepost(repost: repost),
+        unresolvedRepostReference: reference
+      )
+    }
+
     return PersistedTextNoteSummary(
       id: repost.eventId,
       eventId: targetTextNote.eventId,
@@ -451,6 +482,15 @@ actor RelayPersistenceActor {
       origin: origin,
       repost: FeedRepost(repost: repost)
     )
+  }
+
+  private func storedRepost(eventID: String) -> RRepost? {
+    let targetEventID = eventID
+    var descriptor = FetchDescriptor<RRepost>(
+      predicate: #Predicate { $0.eventId == targetEventID }
+    )
+    descriptor.fetchLimit = 1
+    return try? modelContext.fetch(descriptor).first
   }
 
   private func upsertEmbeddedTextNoteEvent(
@@ -499,19 +539,64 @@ actor RelayPersistenceActor {
     _ event: RelayFollowPersistenceEvent,
     profileCache: inout [String: RUserProfile]
   ) -> RFollowNotification? {
-    guard !exists(RFollowNotification.self, eventID: event.eventID) else { return nil }
-
-    let notification = RFollowNotification(
-      eventId: event.eventID,
-      followerPublicKey: event.followerPublicKey,
-      targetPublicKey: event.targetPublicKey,
-      createdAt: event.createdAt
+    let followerPublicKey = event.followerPublicKey
+    let targetPublicKey = event.targetPublicKey
+    let relationshipID = ActivityItem.followRelationshipID(
+      followerPublicKey: followerPublicKey,
+      targetPublicKey: targetPublicKey
     )
+    let descriptor = FetchDescriptor<RFollowNotification>(
+      predicate: #Predicate {
+        $0.followerPublicKey == followerPublicKey
+          && $0.targetPublicKey == targetPublicKey
+      }
+    )
+
+    let existing = (try? modelContext.fetch(descriptor)) ?? []
+    func sourceEventID(for notification: RFollowNotification) -> String {
+      notification.sourceEventId.isEmpty ? notification.eventId : notification.sourceEventId
+    }
+
+    let newestStored = existing.max { lhs, rhs in
+      if lhs.createdAt == rhs.createdAt {
+        return sourceEventID(for: lhs) < sourceEventID(for: rhs)
+      }
+      return lhs.createdAt < rhs.createdAt
+    }
+    let incomingIsNewer = newestStored.map {
+      event.createdAt > $0.createdAt
+        || (event.createdAt == $0.createdAt && event.eventID > sourceEventID(for: $0))
+    } ?? true
+
+    let notification: RFollowNotification
+    if let newestStored {
+      notification = newestStored
+      let storedSourceEventID = sourceEventID(for: notification)
+      for duplicate in existing where duplicate !== newestStored {
+        modelContext.delete(duplicate)
+      }
+      // Migrate event-ID-keyed rows in place. The stable relationship key also
+      // lets the same kind 3 confirm follows of multiple stored accounts.
+      notification.eventId = relationshipID
+      notification.sourceEventId = storedSourceEventID
+      guard incomingIsNewer else { return nil }
+      notification.sourceEventId = event.eventID
+      notification.createdAt = event.createdAt
+    } else {
+      notification = RFollowNotification(
+        eventId: relationshipID,
+        sourceEventId: event.eventID,
+        followerPublicKey: event.followerPublicKey,
+        targetPublicKey: event.targetPublicKey,
+        createdAt: event.createdAt
+      )
+      modelContext.insert(notification)
+    }
+
     notification.followerProfile = existingProfileForPublicKey(
       event.followerPublicKey,
       profileCache: &profileCache
     )
-    modelContext.insert(notification)
     return notification
   }
 
@@ -1410,7 +1495,9 @@ final class NostrRelay: NSObject, @unchecked Sendable {
       .map { ActivityItem(zapReceipt: $0) }
       .filter { sub.scope.matches($0) }
 
-    let items = (standardItems + followItems + zapItems)
+    let items = ActivityItem.coalescingFollowRelationships(
+      standardItems + followItems + zapItems
+    )
       .sorted {
         if $0.createdAtTimestamp == $1.createdAtTimestamp {
           return $0.id < $1.id
@@ -2037,7 +2124,9 @@ final class NostrRelay: NSObject, @unchecked Sendable {
 
     if originalEvent != nil {
       for pendingRepost in pendingReposts
-      where NostrEventIngestionGate.shared.claim(pendingRepost.event.id) {
+      where NostrEventIngestionGate.shared.hasClaimed(pendingRepost.event.id)
+        || NostrEventIngestionGate.shared.claim(pendingRepost.event.id)
+      {
         enqueueRepostEvent(pendingRepost.event, origin: pendingRepost.origin)
       }
       flushPendingEvents()
@@ -3187,8 +3276,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
       }
     }
 
-    let origin: PersistedTextNoteSummary.Origin =
-      isFeedLiveEvent && bootstrapedTextNotes ? .liveRelay : .historicalRelay
+    let origin = originForRepost(isFeedLiveEvent: isFeedLiveEvent)
 
     if feedItem != nil
       || RRepost.targetEventID(from: event).map(hasCachedTextNote(eventID:)) == true
@@ -3198,6 +3286,10 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     } else {
       enqueueRepostOriginalLookup(repostEvent: event, origin: origin)
     }
+  }
+
+  private func originForRepost(isFeedLiveEvent: Bool) -> PersistedTextNoteSummary.Origin {
+    isFeedLiveEvent && bootstrapedTextNotes ? .liveRelay : .historicalRelay
   }
 
   private func hasCachedTextNote(eventID: String) -> Bool {

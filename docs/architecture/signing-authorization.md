@@ -1,0 +1,111 @@
+# Signing authorization
+
+`KeyManager` owns both selected-key capability and authorization for user-facing
+signing actions. Views must not implement their own biometric policy or read a
+private key and sign before consulting this owner.
+
+## Identity capability
+
+- A selected `npub` is read-only. It can browse and share its profile, but UI
+  that requires ownership, such as Edit Profile, is unavailable.
+- A selected `nsec` is a full keypair. Its derived public key is the durable
+  account identifier used for preferences.
+- Private-key material remains in Keychain. Action policy stores only booleans
+  under the public key in UserDefaults.
+- Copying or revealing a private key is always protected by device-owner
+  authentication and is not configurable as a routine signing action.
+
+## Action registry
+
+`SigningAction` is the single registry displayed in Settings > Advanced and
+consumed at signing call sites:
+
+- Like
+- Repost
+- New Post
+- Reply
+- New Message
+- Follow or Unfollow
+- Edit Profile
+- Poll Vote
+- Public Report
+- Block or Unblock
+- Relay Changes
+- Moderation
+
+New user-facing signing behavior must add one typed action here or deliberately
+reuse an existing action whose label and security meaning match.
+
+## Per-account policy
+
+- Each action has an explicit default. Existing behavior is preserved by
+  defaulting routine action authentication to off.
+- A full-keypair owner can enable authentication independently for each action.
+- Preferences are keyed by the selected public key, so switching accounts
+  switches policy without copying it to another identity.
+- Read-only identities never expose these toggles.
+- Settings > Advanced is itself protected by device-owner authentication. It is
+  available to every selected account: a keypair sees the signing actions and
+  relay read privacy, a read-only account sees relay read privacy only.
+
+`Moderation` covers every request to the moderation service that the person
+starts with this account: an appeal, and the staff tools that publish, review,
+decide, return a review, send official notifications or change roles. A report
+filed from the moderation form uses `Public Report`. Requests the app makes on
+its own, such as reading the session, account status or a moderation queue,
+are reads and never prompt.
+
+## Authorization flow
+
+1. If no private key is selected, the existing `requestSigningKey` flow handles
+   read-only messaging or key setup.
+2. Immediately before creating a signature, the caller awaits
+   `KeyManager.authorizedPrivateKey(for:)`.
+3. If policy is off, the selected private key is returned without prompting.
+4. If policy is on, LocalAuthentication must succeed.
+5. After the await, KeyManager verifies that both the public and private key are
+   still the ones that began authorization. A key switch invalidates the result.
+6. Cancellation or unavailable device authentication creates no event and no
+   optimistic mutation.
+
+Do not authenticate when merely rendering a button or opening a read-only
+screen. Authenticate at the action boundary so every route to the signature is
+covered.
+
+`Relay Changes` deliberately protects the Relay Manager editor as well as its
+publication boundary because changing the local relay configuration takes
+effect immediately. A successful entry authentication creates only a transient
+grant for the selected public key. Relay detail screens and the eventual list
+publication reuse that grant instead of prompting twice. Changing accounts or
+backgrounding the app invalidates it.
+
+## External relay read privacy
+
+`External Relay Reads` is stored per public key beside the signing policies,
+but it is not a signing action and never reads the private key. A read-only
+account configures it too, since reading also reveals the device's IP address. It protects a
+network privacy boundary: a relay outside the selected account's configured
+set can observe the device IP address and the referenced event being requested.
+
+When enabled, event lookups may use the cache and configured relays normally.
+If the event still requires an explicit relay hint or an author's NIP-65 write
+relay outside that set, the card or thread shows `Authenticate and Load` before
+opening the external socket. Successful device-owner authentication approves
+only that visible lookup. When disabled, the existing automatic lookup remains.
+
+Every lookup that can reach an external relay takes `allowsExternalRelayReads`
+explicitly; none defaults to allowing it, so a new call site has to decide.
+The protection covers event references (cards, quotes, polls and threads,
+including a report's evidence). Opening a profile feed and hydrating missing
+profile metadata still read an author's NIP-65 write relays automatically.
+
+## Regression contract
+
+- Policy for one action does not affect another action.
+- Policy for one public key does not affect another keypair.
+- A read-only account cannot reach Edit Profile or action-authentication
+  settings, and can configure External Relay Reads.
+- Canceling Relay Changes authentication in the welcome relay step leaves the
+  relay configuration unchanged.
+- An identity switch while authentication is pending cannot authorize the new
+  identity.

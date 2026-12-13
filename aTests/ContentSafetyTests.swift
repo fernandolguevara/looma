@@ -409,6 +409,7 @@ struct ContentSafetyTests {
       let model = EventViewModel(feedItem: item)
       #expect(model.contentPresentation(hideGeneralWarnings: true) == .sensitiveUnavailable)
       #expect(model.contentPresentation(hideGeneralWarnings: false) == .display)
+      #expect(model.canRevealContentWarning)
       #expect(ContentSafetyPolicy.allowsAttachmentDownload(
         isSensitive: item.isSensitiveContent, reason: item.sensitiveContentReason,
         hashtags: item.hashtags, tags: item.tags, hideGeneralWarnings: false
@@ -436,7 +437,9 @@ struct ContentSafetyTests {
       #expect(fresh.sensitiveContentReason == restriction)
       #expect(ThreadProtocolStrategies.contentWarning(from: fresh.tags).reason == restriction)
       for item in [fresh, cached] {
-        #expect(EventViewModel(feedItem: item).contentPresentation(hideGeneralWarnings: false) == .sensitiveUnavailable)
+        let model = EventViewModel(feedItem: item)
+        #expect(model.contentPresentation(hideGeneralWarnings: false) == .sensitiveUnavailable)
+        #expect(!model.canRevealContentWarning)
       }
     }
   }

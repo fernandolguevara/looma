@@ -45,7 +45,8 @@ enum EmbeddedEventLookup {
   static func article(
     for reference: NostrAddressReference,
     activeRelayURLs: [URL],
-    modelContainer: ModelContainer
+    modelContainer: ModelContainer,
+    allowsExternalRelayReads: Bool
   ) async -> NostrArticle? {
     if let cached = cachedArticle(for: reference) { return cached }
     guard reference.isArticle else { return nil }
@@ -53,7 +54,8 @@ enum EmbeddedEventLookup {
     let newest = await newestEvent(
       for: reference,
       activeRelayURLs: activeRelayURLs,
-      modelContainer: modelContainer
+      modelContainer: modelContainer,
+      allowsExternalRelayReads: allowsExternalRelayReads
     )
     guard let article = newest.flatMap(NostrArticle.init(event:)) else { return nil }
     articles.setObject(Box(article), forKey: reference.coordinate as NSString)
@@ -72,7 +74,8 @@ enum EmbeddedEventLookup {
   static func addressable(
     for reference: NostrAddressReference,
     activeRelayURLs: [URL],
-    modelContainer: ModelContainer
+    modelContainer: ModelContainer,
+    allowsExternalRelayReads: Bool
   ) async -> NostrAddressableSummary? {
     if let cached = cachedAddressable(for: reference) { return cached }
     guard reference.usesSummaryCard else { return nil }
@@ -81,7 +84,8 @@ enum EmbeddedEventLookup {
       let newest = await newestEvent(
         for: reference,
         activeRelayURLs: activeRelayURLs,
-        modelContainer: modelContainer
+        modelContainer: modelContainer,
+        allowsExternalRelayReads: allowsExternalRelayReads
       )
     else {
       return nil
@@ -97,16 +101,18 @@ enum EmbeddedEventLookup {
   private static func newestEvent(
     for reference: NostrAddressReference,
     activeRelayURLs: [URL],
-    modelContainer: ModelContainer
+    modelContainer: ModelContainer,
+    allowsExternalRelayReads: Bool
   ) async -> Event? {
     guard let filterJSON = reference.filterJSON else { return nil }
 
-    let relays = await relayURLs(
+    let plan = await relayReadPlan(
       hints: reference.relayHints,
       authorPublicKey: reference.publicKey,
       activeRelayURLs: activeRelayURLs,
       modelContainer: modelContainer
     )
+    let relays = allowsExternalRelayReads ? plan.allRelayURLs : plan.trustedRelayURLs
     let events = await query(filterJSON: filterJSON, relays: relays, stopsAtFirstEvent: false)
 
     let versions = events.filter(reference.matches)
@@ -124,18 +130,20 @@ enum EmbeddedEventLookup {
   static func lookupOnlyEvent(
     for reference: NostrEventReference,
     activeRelayURLs: [URL],
-    modelContainer: ModelContainer
+    modelContainer: ModelContainer,
+    allowsExternalRelayReads: Bool
   ) async -> LookupOnlyEvent? {
     if let cached = cachedLookupOnlyEvent(for: reference) { return cached }
     if let kind = reference.kind, !LookupOnlyEventKind.contains(kind) { return nil }
     guard let filterJSON = LookupOnlyEventKind.filterJSON(id: reference.id) else { return nil }
 
-    let relays = await relayURLs(
+    let plan = await relayReadPlan(
       hints: reference.relayHints,
       authorPublicKey: reference.publicKey,
       activeRelayURLs: activeRelayURLs,
       modelContainer: modelContainer
     )
+    let relays = allowsExternalRelayReads ? plan.allRelayURLs : plan.trustedRelayURLs
     let events = await query(filterJSON: filterJSON, relays: relays, stopsAtFirstEvent: true)
 
     guard
@@ -158,32 +166,35 @@ enum EmbeddedEventLookup {
 
   /// Responses (kind 1018) to `poll`, merged by id from the poll's relays and
   /// this device's.
-  static func pollResponses(to poll: NostrPoll, activeRelayURLs: [URL]) async -> [Event] {
+  static func pollResponses(
+    to poll: NostrPoll,
+    activeRelayURLs: [URL],
+    allowsExternalRelayReads: Bool
+  ) async -> [Event] {
     guard let filterJSON = poll.responsesFilterJSON else { return [] }
 
     let hinted = poll.relayHints.compactMap(PublishedRelayListPolicy.normalizedRelayURL)
-    let relays = PublishedRelayListPolicy.uniqueURLs(hinted + activeRelayURLs)
+    let relays = PublishedRelayListPolicy.uniqueURLs(
+      (allowsExternalRelayReads ? hinted : []) + activeRelayURLs
+    )
     return await query(filterJSON: filterJSON, relays: relays, stopsAtFirstEvent: false)
   }
 
   // MARK: Relays and queries
 
-  private static func relayURLs(
+  static func relayReadPlan(
     hints: [String],
     authorPublicKey: String?,
     activeRelayURLs: [URL],
     modelContainer: ModelContainer
-  ) async -> [URL] {
-    var candidates = hints.compactMap(PublishedRelayListPolicy.normalizedRelayURL)
-    if let authorPublicKey {
-      candidates += await AuthorOutboxLookup.writeRelayURLs(
-        for: authorPublicKey,
-        discoveryRelayURLs: activeRelayURLs,
-        modelContainer: modelContainer
-      )
-    }
-    candidates += activeRelayURLs
-    return PublishedRelayListPolicy.uniqueURLs(candidates)
+  ) async -> RelayReadPlan {
+    await AuthorOutboxLookup.relayReadPlan(
+      authorPublicKey: authorPublicKey,
+      hintRelayURLs: hints.compactMap(PublishedRelayListPolicy.normalizedRelayURL),
+      trustedRelayURLs: activeRelayURLs,
+      discoveryRelayURLs: activeRelayURLs,
+      modelContainer: modelContainer
+    )
   }
 
   /// Runs `filterJSON` against every relay, at most `maximumConcurrentRelays`

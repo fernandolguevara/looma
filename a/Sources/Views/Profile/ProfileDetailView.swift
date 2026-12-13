@@ -20,7 +20,10 @@ struct ProfileDetailView: View {
   // SWIFT DATA OBJECTS
   let publicKey: String
   @Query var userProfiles: [RUserProfile]
-  @Query var contactLists: [RContactList]
+  /// The viewed profile's own follow list only, never every stored list.
+  @Query private var profileContactLists: [RContactList]
+  /// The selected account's follow list (`observingFollowing`).
+  @State private var viewerFollowing: AccountFollowing?
 
   @State private var principalOpacity: Double = 1.0
   @State private var yOffset: CGFloat = 0
@@ -48,6 +51,12 @@ struct ProfileDetailView: View {
     )
     profileDescriptor.fetchLimit = 1
     _userProfiles = Query(profileDescriptor)
+
+    var contactListDescriptor = FetchDescriptor<RContactList>(
+      predicate: #Predicate { $0.publicKey == profilePublicKey }
+    )
+    contactListDescriptor.fetchLimit = 1
+    _profileContactLists = Query(contactListDescriptor)
   }
 
   init(userProfile: RUserProfile) {
@@ -59,7 +68,7 @@ struct ProfileDetailView: View {
   }
 
   var contactList: RContactList? {
-    return contactLists.first { $0.publicKey == self.publicKey }
+    profileContactLists.first
   }
 
   var currentUserPublicKey: String? {
@@ -71,9 +80,13 @@ struct ProfileDetailView: View {
     return privkey_to_pubkey(privkey: privateKeyHex)
   }
 
-  var currentUserContactList: RContactList? {
-    guard let currentUserPublicKey else { return nil }
-    return contactLists.first { $0.publicKey == currentUserPublicKey }
+  /// The selected account's follows, never another account's: right after a
+  /// key switch it is unknown until the new account's list is read.
+  private var currentViewerFollowing: AccountFollowing? {
+    guard let currentUserPublicKey, viewerFollowing?.ownerPublicKey == currentUserPublicKey else {
+      return nil
+    }
+    return viewerFollowing
   }
 
   var isCurrentUserProfile: Bool {
@@ -85,7 +98,7 @@ struct ProfileDetailView: View {
       return followStateOverride
     }
 
-    return currentUserContactList?.isFollowing(publicKey) ?? false
+    return currentViewerFollowing?.follows(publicKey) ?? false
   }
 
   var isFollowedByViewedProfile: Bool {
@@ -131,6 +144,8 @@ struct ProfileDetailView: View {
       }
     }
     .feedEventPresentations(eventPresenter)
+
+    .observingFollowing(of: currentUserPublicKey, into: $viewerFollowing)
 
     // FETCH
     .task(id: publicKey) {
@@ -766,13 +781,15 @@ struct ProfileDetailView: View {
   private var profileActionSection: some View {
     HStack(spacing: 12) {
       if isCurrentUserProfile {
-        Button {
-          navigation.push(.editProfile(publicKey: publicKey))
-        } label: {
-          profileActionLabel("Edit Profile")
+        if keyManager.canSignWithSelectedIdentity {
+          Button {
+            navigation.push(.editProfile(publicKey: publicKey))
+          } label: {
+            profileActionLabel("Edit Profile")
+          }
+          .buttonStyle(ProfileActionButtonStyle(kind: .primary))
+          .frame(maxWidth: .infinity)
         }
-        .buttonStyle(ProfileActionButtonStyle(kind: .primary))
-        .frame(maxWidth: .infinity)
 
         ShareLink(item: profileShareText) {
           profileActionLabel("Share Profile")
@@ -829,9 +846,23 @@ struct ProfileDetailView: View {
 
   private func blockProfile() {
     guard !isCurrentUserProfile else { return }
+    guard keyManager.selectedPrivateKeyHex != nil else {
+      performBlockProfile(privateKeyHex: nil)
+      return
+    }
+
+    Task { @MainActor in
+      guard let privateKeyHex = await keyManager.authorizedPrivateKey(for: .blockList) else {
+        return
+      }
+      performBlockProfile(privateKeyHex: privateKeyHex)
+    }
+  }
+
+  private func performBlockProfile(privateKeyHex: String?) {
     guard contentSafety.block(publicKey) else { return }
 
-    publishCurrentMuteList(mutation: .block(publicKey)) { result in
+    publishCurrentMuteList(mutation: .block(publicKey), privateKeyHex: privateKeyHex) { result in
       switch result {
       case .completed(let acceptedRelayCount, _):
         EfimerousManager.shared.showMessage(
@@ -844,9 +875,23 @@ struct ProfileDetailView: View {
   }
 
   private func unblockProfile() {
+    guard keyManager.selectedPrivateKeyHex != nil else {
+      performUnblockProfile(privateKeyHex: nil)
+      return
+    }
+
+    Task { @MainActor in
+      guard let privateKeyHex = await keyManager.authorizedPrivateKey(for: .blockList) else {
+        return
+      }
+      performUnblockProfile(privateKeyHex: privateKeyHex)
+    }
+  }
+
+  private func performUnblockProfile(privateKeyHex: String?) {
     guard contentSafety.unblock(publicKey) else { return }
 
-    publishCurrentMuteList(mutation: .unblock(publicKey)) { result in
+    publishCurrentMuteList(mutation: .unblock(publicKey), privateKeyHex: privateKeyHex) { result in
       switch result {
       case .completed(let acceptedRelayCount, _):
         EfimerousManager.shared.showMessage(
@@ -861,14 +906,32 @@ struct ProfileDetailView: View {
   private func reportProfile(type: NIP56.ReportType) {
     guard !isCurrentUserProfile, !isPublishingModeration else { return }
 
-    contentSafety.block(publicKey)
     isPublishingModeration = true
+    guard keyManager.selectedPrivateKeyHex != nil else {
+      performProfileReport(type: type, privateKeyHex: nil)
+      return
+    }
 
-    publishCurrentMuteList(mutation: .block(publicKey)) { _ in }
+    Task { @MainActor in
+      guard let privateKeyHex = await keyManager.authorizedPrivateKey(for: .publicReport) else {
+        isPublishingModeration = false
+        return
+      }
+      performProfileReport(type: type, privateKeyHex: privateKeyHex)
+    }
+  }
+
+  private func performProfileReport(type: NIP56.ReportType, privateKeyHex: String?) {
+    contentSafety.block(publicKey)
+
+    publishCurrentMuteList(
+      mutation: .block(publicKey),
+      privateKeyHex: privateKeyHex
+    ) { _ in }
     NostrModerationService().publishReport(
       target: .profile(publicKey: publicKey),
       type: type,
-      privateKeyHex: keyManager.selectedPrivateKeyHex,
+      privateKeyHex: privateKeyHex,
       relayURLs: activeRelayURLs
     ) { result in
       isPublishingModeration = false
@@ -878,12 +941,13 @@ struct ProfileDetailView: View {
 
   private func publishCurrentMuteList(
     mutation: MuteListMutation,
+    privateKeyHex: String?,
     completion: @escaping (ModerationPublicationResult) -> Void
   ) {
     NostrModerationService().reconcileAndPublishMuteList(
       mutation: mutation,
       localBlockedPublicKeys: contentSafety.blockedPublicKeys,
-      privateKeyHex: keyManager.selectedPrivateKeyHex,
+      privateKeyHex: privateKeyHex,
       nostrData: nostrData,
       relayURLs: activeRelayURLs,
       completion: completion
@@ -897,14 +961,10 @@ struct ProfileDetailView: View {
   private func toggleFollow() {
     guard !isPublishingFollow else { return }
 
-    guard let privateKeyHex = keyManager.selectedPrivateKeyHex,
-      let currentUserSigningPublicKey = currentUserSigningPublicKey
-    else {
+    guard keyManager.selectedPrivateKeyHex != nil else {
       keyManager.requestSigningKey { showKeyGenerator = true }
       return
     }
-
-    guard currentUserSigningPublicKey != publicKey else { return }
 
     let shouldFollow = !isFollowing
     let relayUrls = activeRelayURLs
@@ -916,6 +976,12 @@ struct ProfileDetailView: View {
     isPublishingFollow = true
     Task { @MainActor in
       defer { isPublishingFollow = false }
+      guard let privateKeyHex = await keyManager.authorizedPrivateKey(for: .follow),
+        let currentUserSigningPublicKey = privkey_to_pubkey(privkey: privateKeyHex),
+        currentUserSigningPublicKey != publicKey
+      else {
+        return
+      }
       do {
         let result = try await NIP02FollowListCoordinator.shared.mutate(
           ownerPublicKey: currentUserSigningPublicKey,

@@ -151,6 +151,8 @@
 		14CDB1E32A046377003D6787 /* Gestures.swift in Sources */ = {isa = PBXBuildFile; fileRef = 14CDB12C2A046375003D6787 /* Gestures.swift */; };
 		14CDB1E42A046377003D6787 /* Navigation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 14CDB12D2A046375003D6787 /* Navigation.swift */; };
 		14CDB1E62A046377003D6787 /* EmbededVideoView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 14CDB12F2A046375003D6787 /* EmbededVideoView.swift */; };
+		A0C0DE0000000000000000FD /* HorizontalPanPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE0000000000000000FC /* HorizontalPanPolicy.swift */; };
+		A0C0DE000000000000000101 /* AccountFollowingObserver.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE000000000000000100 /* AccountFollowingObserver.swift */; };
 		A20C4E022F20A100007FF8F2 /* SoundCloudPlayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20C4E012F20A100007FF8F2 /* SoundCloudPlayer.swift */; };
 		14CDB1E72A046377003D6787 /* TextFieldView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 14CDB1302A046375003D6787 /* TextFieldView.swift */; };
 		14CDB1E82A046377003D6787 /* nip05.swift in Sources */ = {isa = PBXBuildFile; fileRef = 14CDB1312A046375003D6787 /* nip05.swift */; };
@@ -204,6 +206,7 @@
 		00C7A1012EC70000007FF8F2 /* ChatTranscriptView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00C7A1002EC70000007FF8F2 /* ChatTranscriptView.swift */; };
 		00C7A1032EC70000007FF8F2 /* ReadingPositionListLayout.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00C7A1022EC70000007FF8F2 /* ReadingPositionListLayout.swift */; };
 		00C7A1052EC70000007FF8F2 /* FeedCollectionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00C7A1042EC70000007FF8F2 /* FeedCollectionView.swift */; };
+		A0C0DE0000000000000000FB /* FeedSectionPager.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE0000000000000000FA /* FeedSectionPager.swift */; };
 		14CDB2672A046378003D6787 /* NewChat.swift in Sources */ = {isa = PBXBuildFile; fileRef = 14CDB1C22A046377003D6787 /* NewChat.swift */; };
 		14CDB2682A046378003D6787 /* RelaysView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 14CDB1C42A046377003D6787 /* RelaysView.swift */; };
 		14CDB2692A046378003D6787 /* RelayManagerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 14CDB1C52A046377003D6787 /* RelayManagerView.swift */; };
@@ -459,6 +462,8 @@
 		14CDB12C2A046375003D6787 /* Gestures.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = Gestures.swift; sourceTree = "<group>"; };
 		14CDB12D2A046375003D6787 /* Navigation.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = Navigation.swift; sourceTree = "<group>"; };
 		14CDB12F2A046375003D6787 /* EmbededVideoView.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = EmbededVideoView.swift; sourceTree = "<group>"; };
+		A0C0DE0000000000000000FC /* HorizontalPanPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HorizontalPanPolicy.swift; sourceTree = "<group>"; };
+		A0C0DE000000000000000100 /* AccountFollowingObserver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccountFollowingObserver.swift; sourceTree = "<group>"; };
 		A20C4E012F20A100007FF8F2 /* SoundCloudPlayer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SoundCloudPlayer.swift; sourceTree = "<group>"; };
 		14CDB1302A046375003D6787 /* TextFieldView.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = TextFieldView.swift; sourceTree = "<group>"; };
 		14CDB1312A046375003D6787 /* nip05.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = nip05.swift; sourceTree = "<group>"; };
@@ -512,6 +517,7 @@
 		00C7A1002EC70000007FF8F2 /* ChatTranscriptView.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = ChatTranscriptView.swift; sourceTree = "<group>"; };
 		00C7A1022EC70000007FF8F2 /* ReadingPositionListLayout.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = ReadingPositionListLayout.swift; sourceTree = "<group>"; };
 		00C7A1042EC70000007FF8F2 /* FeedCollectionView.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = FeedCollectionView.swift; sourceTree = "<group>"; };
+		A0C0DE0000000000000000FA /* FeedSectionPager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FeedSectionPager.swift; sourceTree = "<group>"; };
 		14CDB1C22A046377003D6787 /* NewChat.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = NewChat.swift; sourceTree = "<group>"; };
 		14CDB1C42A046377003D6787 /* RelaysView.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = RelaysView.swift; sourceTree = "<group>"; };
 		14CDB1C52A046377003D6787 /* RelayManagerView.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = RelayManagerView.swift; sourceTree = "<group>"; };
@@ -1039,6 +1045,8 @@
 				141E6B9D2A181A360082DA2A /* HashManagement */,
 				14CDB1292A046375003D6787 /* Buttons */,
 				14CDB12F2A046375003D6787 /* EmbededVideoView.swift */,
+				A0C0DE0000000000000000FC /* HorizontalPanPolicy.swift */,
+				A0C0DE000000000000000100 /* AccountFollowingObserver.swift */,
 				A20C4E012F20A100007FF8F2 /* SoundCloudPlayer.swift */,
 				14CDB1302A046375003D6787 /* TextFieldView.swift */,
 				14CDB1312A046375003D6787 /* nip05.swift */,
@@ -1139,6 +1147,7 @@
 				14CDB1BB2A046377003D6787 /* HomeView.swift */,
 				00B66B502EB30000007FF8F2 /* HomeFeedController.swift */,
 				00C7A1042EC70000007FF8F2 /* FeedCollectionView.swift */,
+				A0C0DE0000000000000000FA /* FeedSectionPager.swift */,
 			);
 			path = Home;
 			sourceTree = "<group>";
@@ -1701,6 +1710,7 @@
 				00C7A1012EC70000007FF8F2 /* ChatTranscriptView.swift in Sources */,
 				00C7A1032EC70000007FF8F2 /* ReadingPositionListLayout.swift in Sources */,
 				00C7A1052EC70000007FF8F2 /* FeedCollectionView.swift in Sources */,
+				A0C0DE0000000000000000FB /* FeedSectionPager.swift in Sources */,
 				141E6BA42A181C670082DA2A /* SecuredKeyManagerView.swift in Sources */,
 				00B66AA92EAFBD86007FF8F2 /* RMGenerator.swift in Sources */,
 				14CDB2792A046378003D6787 /* KeyManagerView.swift in Sources */,
@@ -1711,6 +1721,8 @@
 				14CDB2712A046378003D6787 /* ProfileView.swift in Sources */,
 				14CDB2722A046378003D6787 /* ProfileDetailView.swift in Sources */,
 				14CDB1E62A046377003D6787 /* EmbededVideoView.swift in Sources */,
+				A0C0DE0000000000000000FD /* HorizontalPanPolicy.swift in Sources */,
+				A0C0DE000000000000000101 /* AccountFollowingObserver.swift in Sources */,
 				A20C4E022F20A100007FF8F2 /* SoundCloudPlayer.swift in Sources */,
 				14CDB25D2A046378003D6787 /* FollowersView.swift in Sources */,
 				14CDB1F12A046377003D6787 /* AvatarView.swift in Sources */,
