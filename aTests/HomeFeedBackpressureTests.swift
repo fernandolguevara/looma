@@ -1185,6 +1185,7 @@ final class HomeFeedBackpressureTests: XCTestCase {
     )
     XCTAssertEqual(item.context, "Follows you")
     XCTAssertEqual(item.route, .profile(publicKey: follower))
+    XCTAssertFalse(item.showsTime, "A contact list's time is not when the follow happened")
   }
 
   func testFollowActivityCoalescesRepeatedKind3Versions() {

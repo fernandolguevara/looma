@@ -103,6 +103,14 @@ struct ActivityItem: Identifiable, Hashable, Sendable {
   let relatedEventKind: Int?
   let route: ActivityRoute
 
+  /// Whether `createdAt` says when this happened. A follow is read from the
+  /// follower's contact list (kind 3), whose time is when they last published
+  /// the whole list, not when they followed: it orders the list but is not
+  /// shown as the follow's time.
+  var showsTime: Bool {
+    kind != .follow
+  }
+
   var createdAtTimestamp: Int64 {
     Int64(createdAt.timeIntervalSince1970)
   }

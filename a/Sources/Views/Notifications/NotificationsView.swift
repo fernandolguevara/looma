@@ -711,7 +711,7 @@ private struct ActivityNotificationRow: View {
             .font(.body.weight(.semibold))
             .lineLimit(1)
 
-          if item.kind != .follow {
+          if item.showsTime {
             Text(dateLabel)
               .font(.subheadline)
               .foregroundStyle(.secondary)
