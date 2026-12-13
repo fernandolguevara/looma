@@ -148,8 +148,9 @@ struct SearchView: View {
     NostrPastedIdentifier(trimmedSearchText)
   }
 
-  /// A pasted note, event or addressable event, as it shows quoted in a post.
-  /// Tapping the card opens it.
+  /// A pasted note, event or addressable event, as it shows quoted in a post,
+  /// in place of the list row (as the share sheet shows a note). Tapping the
+  /// card opens it.
   @ViewBuilder
   private var directEventSection: some View {
     switch pastedIdentifier {
@@ -163,7 +164,9 @@ struct SearchView: View {
           loadingTitle: "Loading note",
           accessibilityNoun: "note"
         )
-        .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
+        // The card is its own surface: no list row around it.
+        .listRowInsets(EdgeInsets())
+        .listRowBackground(Color.clear)
       }
     case .address(let reference)?:
       Section("Open") {
@@ -174,7 +177,9 @@ struct SearchView: View {
             AddressableReferencePreview(reference: reference)
           }
         }
-        .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
+        // The card is its own surface: no list row around it.
+        .listRowInsets(EdgeInsets())
+        .listRowBackground(Color.clear)
       }
     case .profile?, nil:
       EmptyView()
