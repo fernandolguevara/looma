@@ -898,6 +898,42 @@ final class MessagingTests: XCTestCase {
     XCTAssertEqual(page.items.map(\.content), ["Recovered"])
   }
 
+  @MainActor
+  func testRejectedGiftWrapIsNotOpenedAgainUntilTheParserVersionChanges() async throws {
+    let recipientKey = String(repeating: "2", count: 64)
+    let recipient = try XCTUnwrap(privkey_to_pubkey(privkey: recipientKey))
+    let event = try giftWrap(
+      privateKeyHex: String(repeating: "3", count: 64),
+      recipientPublicKey: recipient,
+      content: "invalid encrypted content"
+    )
+    let cryptoProvider = RejectingMessagingCryptoProvider()
+    let sync = MessagingInboxSync(cryptoProvider: cryptoProvider)
+    let container = try officialInboxContainer()
+
+    func ingest() async throws {
+      _ = try await withCheckedThrowingContinuation { continuation in
+        sync.ingestLiveGiftWrap(
+          event,
+          relayURL: URL(string: "wss://relay.example")!,
+          recipientPrivateKeyHex: recipientKey,
+          recipientPublicKey: recipient,
+          modelContainer: container
+        ) { continuation.resume(with: $0) }
+      }
+    }
+
+    try await ingest()
+    try await ingest()
+
+    XCTAssertEqual(cryptoProvider.openCount, 1)
+    let receipt = try XCTUnwrap(
+      ModelContext(container).fetch(FetchDescriptor<RMessagingGiftWrapReceipt>()).first
+    )
+    XCTAssertNotNil(receipt.lastOpenAttemptVersion)
+    XCTAssertNil(receipt.rumorID)
+  }
+
   func testInboxSyncPaginationMovesBackwardWithoutCrossingSince() {
     XCTAssertEqual(
       MessagingInboxSyncPolicy.nextUntil(
@@ -1534,6 +1570,32 @@ private struct StubMessagingCryptoProvider: MessagingCryptoProvider {
       content: "hello",
       createdAt: Date(timeIntervalSince1970: 1_700_000_000)
     )
+  }
+}
+
+private final class RejectingMessagingCryptoProvider: MessagingCryptoProvider {
+  let protocolKind = MessagingProtocolKind.nip17
+
+  private let lock = NSLock()
+  private var storedOpenCount = 0
+
+  var openCount: Int {
+    lock.withLock { storedOpenCount }
+  }
+
+  func seal(
+    _ message: MessagingPlaintextMessage,
+    senderPrivateKeyHex: String
+  ) throws -> [MessagingEncryptedEnvelope] {
+    []
+  }
+
+  func open(
+    _ envelope: MessagingEncryptedEnvelope,
+    recipientPrivateKeyHex: String
+  ) throws -> MessagingPlaintextMessage {
+    lock.withLock { storedOpenCount += 1 }
+    throw MessagingError.decryptionUnavailable(protocolKind: protocolKind)
   }
 }
 
