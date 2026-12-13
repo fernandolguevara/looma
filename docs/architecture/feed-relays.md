@@ -2,6 +2,9 @@
 
 ## Relay completion
 
+- A verified NIP-17 sender copy with no other `p` recipient is a self-chat,
+  whether the rumor tags its author or omits the author. A different author
+  must still explicitly address the active account in the rumor.
 - Each relay owns its completion state and cursor for a subscription.
 - A page is complete only after the query's explicit completion condition,
   normally EOSE for every participating relay or a documented relay failure.
