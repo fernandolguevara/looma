@@ -864,6 +864,40 @@ final class MessagingTests: XCTestCase {
     )
   }
 
+  @MainActor
+  func testPreviouslyRejectedSelfChatIsRecoveredOnce() async throws {
+    let recipientKey = String(repeating: "2", count: 64)
+    let recipient = try XCTUnwrap(privkey_to_pubkey(privkey: recipientKey))
+    let message = try MessagingService().buildDirectMessage(
+      currentUserPublicKey: recipient, peerPublicKey: recipient, content: "Recovered"
+    )
+    let event = try XCTUnwrap(NIP17MessagingCryptoProvider().seal(message, senderPrivateKeyHex: recipientKey).first?.event)
+    let container = try officialInboxContainer()
+    let context = ModelContext(container)
+    context.insert(RMessagingGiftWrapReceipt(
+      giftWrapEventID: event.id, recipientPublicKey: recipient, createdAt: Date(),
+      rumorID: nil, relayURLs: ["wss://first.example"]
+    ))
+    try context.save()
+
+    func ingest() async throws -> MessagingInboxSyncSummary {
+      try await withCheckedThrowingContinuation { continuation in
+        MessagingInboxSync().ingestLiveGiftWrap(
+          event, relayURL: URL(string: "wss://second.example")!,
+          recipientPrivateKeyHex: recipientKey, recipientPublicKey: recipient, modelContainer: container
+        ) { continuation.resume(with: $0) }
+      }
+    }
+    let recovered = try await ingest()
+    let duplicate = try await ingest()
+    XCTAssertEqual(recovered.insertedMessageCount, 1)
+    XCTAssertEqual(duplicate.decryptedGiftWrapCount, 0)
+    let page = DirectMessageRepository.fetchConversationPage(
+      activePublicKey: recipient, peerPublicKey: recipient, cursor: nil, limit: 10, modelContainer: container
+    )
+    XCTAssertEqual(page.items.map(\.content), ["Recovered"])
+  }
+
   func testInboxSyncPaginationMovesBackwardWithoutCrossingSince() {
     XCTAssertEqual(
       MessagingInboxSyncPolicy.nextUntil(

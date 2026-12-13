@@ -1060,10 +1060,8 @@ struct NIP17MessagingCryptoProvider: MessagingCryptoProvider {
     let taggedPublicKeys = rumor.taggedPublicKeys
     let peerPublicKey: String
     if rumor.publicKey == recipientPublicKey {
-      guard let taggedPeer = taggedPublicKeys.first(where: { $0 != recipientPublicKey }) else {
-        throw MessagingError.invalidRecipient
-      }
-      peerPublicKey = taggedPeer
+      // Self-chat rumors may omit the author's p tag.
+      peerPublicKey = taggedPublicKeys.first { $0 != recipientPublicKey } ?? recipientPublicKey
     } else {
       guard taggedPublicKeys.contains(recipientPublicKey) else {
         throw MessagingError.invalidRecipient
@@ -2932,7 +2930,8 @@ struct MessagingInboxSync {
       }
     }
 
-    let newEvents = giftWrapsByID.values.filter { receiptsByGiftWrapID[$0.id] == nil }
+    // A receipt records relay provenance even if the wrap could not be opened.
+    let newEvents = giftWrapsByID.values.filter { receiptsByGiftWrapID[$0.id]?.rumorID == nil }
     let parsedWithoutRelays = MessagingInboxEventParser(cryptoProvider: cryptoProvider).parse(
       newEvents,
       recipientPrivateKeyHex: recipientPrivateKeyHex,
@@ -2965,6 +2964,9 @@ struct MessagingInboxSync {
       let observedRelayURLs = Array(relayURLsByGiftWrapID[event.id] ?? []).sorted()
       if let receipt = receiptsByGiftWrapID[event.id] {
         receipt.relayURLs = mergedUnique(receipt.relayURLs, observedRelayURLs)
+        if let recoveredID = rumorIDByGiftWrapID[event.id] {
+          receipt.rumorID = recoveredID
+        }
         if let rumorID = receipt.rumorID {
           mergeRelayURLs(
             observedRelayURLs,
