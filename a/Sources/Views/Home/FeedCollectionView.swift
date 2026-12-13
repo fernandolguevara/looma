@@ -26,6 +26,10 @@ struct FeedCollectionView<
   let footer: Footer
   /// Each new value scrolls the feed back to its first row.
   let scrollToTopRequest: Int
+  /// Which list the rows belong to. Rows under a new identity are another
+  /// list, not an update of this one: they show from the first row, at once,
+  /// and the reading position of the old list is not carried over.
+  let contentIdentity: AnyHashable?
   let rowSpacing: CGFloat
   let contentInsets: NSDirectionalEdgeInsets
   let headerContent: ((Header) -> HeaderContent)?
@@ -42,6 +46,7 @@ struct FeedCollectionView<
     rows: [Row],
     footer: Footer,
     scrollToTopRequest: Int = 0,
+    contentIdentity: AnyHashable? = nil,
     rowSpacing: CGFloat,
     contentInsets: NSDirectionalEdgeInsets,
     @ViewBuilder headerContent: @escaping (Header) -> HeaderContent,
@@ -56,6 +61,7 @@ struct FeedCollectionView<
     self.rows = rows
     self.footer = footer
     self.scrollToTopRequest = scrollToTopRequest
+    self.contentIdentity = contentIdentity
     self.rowSpacing = rowSpacing
     self.contentInsets = contentInsets
     self.headerContent = headerContent
@@ -94,7 +100,8 @@ struct FeedCollectionView<
       header: header,
       rows: rows,
       footer: footer,
-      scrollToTopRequest: scrollToTopRequest
+      scrollToTopRequest: scrollToTopRequest,
+      contentIdentity: contentIdentity
     )
   }
 
@@ -118,6 +125,7 @@ struct FeedCollectionView<
     private var footer: Footer?
     private var hasApplied = false
     private var scrollToTopRequest: Int?
+    private var contentIdentity: AnyHashable?
     private var isScrollingToTop = false
     private var reportedScrollOffset: CGFloat?
     private var nearEndReportedRowCount: Int?
@@ -192,10 +200,19 @@ struct FeedCollectionView<
       }
     }
 
-    func apply(header: Header?, rows: [Row], footer: Footer, scrollToTopRequest: Int) {
+    func apply(
+      header: Header?,
+      rows: [Row],
+      footer: Footer,
+      scrollToTopRequest: Int,
+      contentIdentity: AnyHashable?
+    ) {
       guard collectionView != nil, let dataSource else { return }
       isApplyingUpdate = true
       defer { isApplyingUpdate = false }
+
+      let isNewList = hasApplied && contentIdentity != self.contentIdentity
+      self.contentIdentity = contentIdentity
 
       let newIDs = rows.map(\.id)
       let newRowsByID = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
@@ -211,7 +228,8 @@ struct FeedCollectionView<
       if structureChanged || !reconfiguredIDs.isEmpty || headerChanged || footerChanged {
         // Rows inserted above the reading position (a refresh while scrolled
         // down) leave the rows being read where they are.
-        let anchor = structureChanged && !isAtTop ? visibleAnchor() : nil
+        // Another list's rows have no place in this one's reading position.
+        let anchor = structureChanged && !isNewList && !isAtTop ? visibleAnchor() : nil
         hasApplied = true
         self.header = header
         rowsByID = newRowsByID
@@ -241,6 +259,10 @@ struct FeedCollectionView<
         if let anchor {
           restore(anchor)
         }
+      }
+
+      if isNewList {
+        showFirstRow()
       }
 
       if let previousRequest = self.scrollToTopRequest, previousRequest != scrollToTopRequest {
@@ -297,6 +319,16 @@ struct FeedCollectionView<
       let targetY = attributes.frame.minY - anchor.offsetFromViewportTop
         - collectionView.adjustedContentInset.top
       collectionView.contentOffset.y = min(max(targetY, minimumY), maximumY)
+    }
+
+    /// Shows the first row at once, ending any scroll still moving.
+    private func showFirstRow() {
+      guard let collectionView else { return }
+      isScrollingToTop = false
+      collectionView.setContentOffset(
+        CGPoint(x: collectionView.contentOffset.x, y: -collectionView.adjustedContentInset.top),
+        animated: false
+      )
     }
 
     /// Rows above the viewport size themselves as the animation reveals them,
@@ -384,6 +416,7 @@ extension FeedCollectionView where Header == Never, HeaderContent == EmptyView {
     rows: [Row],
     footer: Footer,
     scrollToTopRequest: Int = 0,
+    contentIdentity: AnyHashable? = nil,
     rowSpacing: CGFloat,
     contentInsets: NSDirectionalEdgeInsets,
     @ViewBuilder rowContent: @escaping (Row) -> RowContent,
@@ -397,6 +430,7 @@ extension FeedCollectionView where Header == Never, HeaderContent == EmptyView {
     self.rows = rows
     self.footer = footer
     self.scrollToTopRequest = scrollToTopRequest
+    self.contentIdentity = contentIdentity
     self.rowSpacing = rowSpacing
     self.contentInsets = contentInsets
     self.headerContent = nil

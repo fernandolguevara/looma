@@ -13,6 +13,21 @@
 
 ## Relay connections
 
+- Event references classify relay candidates before opening a socket. Relays
+  configured for the selected account are trusted for automatic reads; explicit
+  hints and an author's NIP-65 write relays outside that set are external. When
+  External Relay Reads protection is enabled, cache and configured relays may
+  still answer automatically, but an unresolved card or thread must show a
+  user action and complete device-owner authentication before any external
+  one-shot query. Disabling the preference preserves automatic lookup. Approval
+  is scoped to that visible event lookup, not a global relay grant.
+- A bare kind `6` repost is retained as a typed unresolved row instead of being
+  discarded when its original note is absent. Resolution is visibility-driven:
+  cache and configured relays are tried first; with External Relay Reads
+  protection disabled the row continues automatically through its relay hint
+  and the author's NIP-65 write relays, while enabled protection presents the
+  same authenticated external-relay action used by quoted notes. Resolving the
+  original replaces the row in place and never creates a second feed item.
 - Every relay socket is opened with `URLRequest.nostrRelayWebSocket`, which
   turns off permessage-deflate: the long-lived feed connection, one-shot
   queries, publishing and messages. URLSession's compression fails on the
@@ -22,6 +37,16 @@
 - A live event that was already ingested this session (from another relay or
   an earlier page) is never counted as a new post again; it is already cached
   or shown.
+- A kind `3` timestamps a complete contact-list version, not an individual
+  `p` tag. Activity therefore presents a matching account as the current-state
+  relationship “Follows you”, coalesces repeated list versions to one row per
+  follower and account, and never displays the list event's `created_at` as the
+  moment the follow began. A completed full follower scan may remove stale
+  relationships; a true “started following” notification requires an observed
+  before/after transition.
+- Persisted follow activity is keyed by the follower-target relationship. The
+  confirming kind-3 event ID is version metadata, not storage identity, because
+  one contact-list event can include multiple accounts stored on the same device.
 - The new-posts counter promises posts that are already cached. Tapping it
   merges those cached posts with the latest relay page, so they show even when
   the relays answer slowly or not at all. A refresh that returns nothing while
@@ -33,6 +58,36 @@
 - Asking the relays to connect (`bootstrapConfiguredRelays`) never cancels a
   retry that is already scheduled; the scheduled attempt is the next connection.
   While a relay waits out its backoff it is not a participant of new requests.
+- Switching Home between Global, Crew and My Verse changes exactly one live
+  scope after the selection commits. Previously rendered presentation state is
+  retained in a small in-memory cache, while initial page requests are
+  serialized and coalesced to the final selected scope. An adjacent swipe shows
+  the first page that section opens with: its retained presentation, or a
+  prepared section preview (`HomeFeedSectionPreviews`). Previews are prepared
+  once per target section after the committed section's own first page: from
+  rows saved on this device, and with one latest-page relay request (plus
+  missing kind `0` for its authors) only when fewer than three rows are saved.
+  Requests run one section at a time, never open a live subscription, and skip
+  a section whose filter selects nothing. A preview with no rows yet shows its
+  loading placeholder; committing a section opens it with the preview's rows.
+  The active and adjacent pages share the same collection layout and draw
+  under the bars like the Home feed. They are not three independently live
+  feeds.
+- Tapping the selected Crew or My Verse title opens one native Feed Settings
+  sheet. Crew reach is stored per account: Following, or Circle of Trust.
+  Circle of Trust reads the kind `3` of the accounts the selected account
+  follows (in author batches, cached completely, refreshed after six hours)
+  and adds the people at least two of them follow, ranked by how many follow
+  them, ties by key, at most 150. The cap drops the least-shared accounts,
+  never an arbitrary slice of the graph, and the selected account's own
+  follows are never truncated; a graph further out is not walked. Circle of
+  Trust authorizes NIP-65 reads for Crew only and does not globally trust
+  those relays for event links or threads. Follow state and follow controls read
+  only the selected account's own kind `3`; a broader circle never marks an
+  account as followed. Home, Profile and Search read that one list (or the
+  viewed profile's), never every cached list. Lists read only to walk the graph
+  keep the complete protocol value (keys and tags) but do not materialize a
+  profile row for every account they follow.
 
 ## Pagination
 
@@ -43,6 +98,8 @@
 - Refreshing or inserting events must preserve the visible reading position.
   Hard-coded offsets, delayed corrections and repeated layout settling are not
   accepted substitutes for an explicit anchor.
+- Changing the Home section is not a refresh: the new section is another list
+  and shows from its first row, like its swipe preview.
 
 ## Outbox coverage
 
@@ -52,6 +109,9 @@
 - A bounded worker queue may process relay groups in waves. `prefix(limit)` on
   the complete relay plan is forbidden unless a proven coverage algorithm has
   already selected a set that covers every author.
+- Crew kind-3 discovery and author outbox pages both process every planned
+  relay group through bounded worker queues. A connection limit is the number
+  of simultaneous one-shot queries, never the number of relay groups retained.
 
 ## Replaceable events
 
@@ -105,10 +165,20 @@
 
 - A relay that opens its socket and fails before delivering a frame exhausts
   its retries; opening alone never refills the budget.
+- Repeated kind `3` versions from one follower produce one current-state
+  Activity row, not multiple time-stamped follow notifications.
 - A slow relay responds after a fast relay without losing intermediate events.
 - More relay URLs than the concurrency limit still cover every author.
+- Circle of Trust keeps every direct follow, counts each source once per
+  account, admits only accounts at least two sources follow, and caps them by
+  shared follows, not by discovery order.
 - A slower relay with the newest replaceable event wins.
 - A completed empty refresh becomes `upToDate` and leaves visible posts stable.
+- Rapid Home section changes keep at most one initial page request active and
+  coalesce pending work to the final selected scope.
+- Returning to a visited Home section restores its bounded presentation state;
+  an adjacent swipe preview never opens a live subscription and asks the relays
+  for a section's first page only when fewer than three rows are saved.
 - Kind, tags and thread identity survive network -> persistence -> reconstruction.
 - More contacts than one metadata batch still remain reachable and hydrate in
   subsequent visible pages without truncation.

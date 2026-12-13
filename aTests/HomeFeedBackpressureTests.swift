@@ -45,19 +45,90 @@ final class HomeFeedBackpressureTests: XCTestCase {
     XCTAssertEqual(groups[1].authors, [alice])
   }
 
-  func testAuthorOutboxCapsTransientRelayConnections() throws {
-    let author = String(repeating: "a", count: 64)
-    let relays = try (0..<20).map { index in
+  func testAuthorOutboxConnectionLimitDoesNotTruncateRelayCoverage() throws {
+    let authors = (0..<12).map { index in
+      String(format: "%064x", index + 1)
+    }
+    let relays = try authors.indices.map { index in
       try XCTUnwrap(URL(string: "wss://relay-\(index).example"))
     }
+    let relaysByAuthor = Dictionary(
+      uniqueKeysWithValues: zip(authors, relays.map { [$0] })
+    )
     let groups = AuthorOutboxFeed.relayGroups(
-      authors: [author],
-      writeRelayURLsByAuthor: [author: relays],
+      authors: authors,
+      writeRelayURLsByAuthor: relaysByAuthor,
       excluding: []
     )
 
-    XCTAssertLessThanOrEqual(groups.count, AuthorOutboxFeed.maximumRelayConnections)
-    XCTAssertEqual(groups.count, AuthorOutboxFeed.maximumWriteRelaysPerAuthor)
+    XCTAssertGreaterThan(groups.count, AuthorOutboxFeed.maximumRelayConnections)
+    XCTAssertEqual(groups.count, authors.count)
+    XCTAssertEqual(Set(groups.flatMap(\.authors)), Set(authors))
+  }
+
+  func testCrewGraphNormalizesFollowsWithoutTheOwner() {
+    let owner = String(repeating: "0", count: 64)
+    let alice = String(repeating: "a", count: 64)
+    let bob = String(repeating: "b", count: 64)
+
+    XCTAssertEqual(
+      CrewGraphPolicy.normalizedKeys([alice.uppercased(), bob, alice, owner], excluding: owner),
+      [alice, bob]
+    )
+  }
+
+  func testCircleOfTrustKeepsAccountsSeveralFollowsAgreeOnMostSharedFirst() {
+    let owner = String(repeating: "0", count: 64)
+    let alice = String(repeating: "a", count: 64)
+    let bob = String(repeating: "b", count: 64)
+    let carol = String(repeating: "c", count: 64)
+    let dave = String(repeating: "d", count: 64)
+    let erin = String(repeating: "e", count: 64)
+    let frank = String(repeating: "f", count: 64)
+
+    let trusted = CircleOfTrustPolicy.trustedAccounts(
+      sources: [alice, bob, carol],
+      followingByAuthor: [
+        // A list repeating an account still vouches for it once.
+        alice: [owner, bob, dave, dave, erin, frank.uppercased()],
+        bob: [dave, erin],
+        carol: [dave, frank],
+      ],
+      excluding: [alice, bob, carol],
+      ownerPublicKey: owner
+    )
+
+    // dave: 3 sources; erin, frank: 2; the owner and direct follows never count.
+    XCTAssertEqual(trusted, [dave, erin, frank])
+  }
+
+  func testCircleOfTrustNeedsAtLeastTwoSourcesAndIsCapped() {
+    let owner = String(repeating: "0", count: 64)
+    let sources = ["1", "2"].map { String(repeating: $0, count: 64) }
+    let shared = (0..<(CircleOfTrustPolicy.maximumTrustedAccounts + 10)).map {
+      String(format: "%064x", $0 + 100)
+    }
+    let single = String(repeating: "9", count: 64)
+
+    let trusted = CircleOfTrustPolicy.trustedAccounts(
+      sources: sources,
+      followingByAuthor: [sources[0]: shared + [single], sources[1]: shared],
+      excluding: Set(sources),
+      ownerPublicKey: owner
+    )
+
+    XCTAssertEqual(CircleOfTrustPolicy.minimumSharedFollows, 2)
+    XCTAssertEqual(trusted.count, CircleOfTrustPolicy.maximumTrustedAccounts)
+    XCTAssertFalse(trusted.contains(single))
+    XCTAssertEqual(trusted, Array(shared.sorted().prefix(CircleOfTrustPolicy.maximumTrustedAccounts)))
+  }
+
+  func testAuthorOutboxChunksLargeAuthorGroupsWithoutDroppingCoverage() {
+    let authors = (0..<401).map { String(format: "%064x", $0 + 1) }
+    let chunks = AuthorOutboxFeed.authorChunks(authors)
+
+    XCTAssertEqual(chunks.map(\.count), [160, 160, 81])
+    XCTAssertEqual(chunks.flatMap { $0 }, authors)
   }
 
   func testCoveredHomeCannotRestartOrResumePresentation() {
@@ -162,6 +233,147 @@ final class HomeFeedBackpressureTests: XCTestCase {
     XCTAssertNil(FeedItem(networkEvent: legacyReply))
     XCTAssertNotNil(FeedItem(networkEvent: markedReply, includeReplies: true))
     XCTAssertNotNil(FeedItem(networkEvent: legacyReply, includeReplies: true))
+  }
+
+  func testBareRepostRemainsVisibleAsTypedOriginalReference() throws {
+    let repostID = String(repeating: "6", count: 64)
+    let reposter = String(repeating: "a", count: 64)
+    let originalID = String(repeating: "b", count: 64)
+    let originalAuthor = String(repeating: "c", count: 64)
+    let relayHint = "wss://author.example.com"
+    let object: [String: Any] = [
+      "id": repostID,
+      "pubkey": reposter,
+      "created_at": 1_700_000_000,
+      "kind": 6,
+      "tags": [
+        ["e", originalID, relayHint],
+        ["p", originalAuthor],
+      ],
+      "content": "",
+      "sig": String(repeating: "0", count: 128),
+    ]
+    let data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+    let event = try JSONDecoder().decode(Event.self, from: data)
+
+    let item = try XCTUnwrap(FeedItem(networkEvent: event))
+
+    XCTAssertEqual(item.id, repostID)
+    XCTAssertEqual(item.eventId, originalID)
+    XCTAssertEqual(item.pubkey, originalAuthor)
+    XCTAssertEqual(item.repost?.publicKey, reposter)
+    XCTAssertEqual(item.unresolvedRepostReference?.id, originalID)
+    XCTAssertEqual(item.unresolvedRepostReference?.publicKey, originalAuthor)
+    XCTAssertEqual(item.unresolvedRepostReference?.kind, 1)
+    XCTAssertEqual(item.unresolvedRepostReference?.relayHints, [relayHint])
+
+    let storedShell = RRepost(
+      eventId: repostID,
+      publicKey: reposter,
+      createdAt: Date(timeIntervalSince1970: 1_700_000_000),
+      targetEventId: originalID,
+      targetPublicKey: originalAuthor
+    )
+    let restored = try XCTUnwrap(FeedItem(repost: storedShell))
+    XCTAssertEqual(restored.id, repostID)
+    XCTAssertEqual(restored.unresolvedRepostReference?.id, originalID)
+    XCTAssertEqual(restored.unresolvedRepostReference?.publicKey, originalAuthor)
+  }
+
+  @MainActor
+  func testBareRepostPersistenceLinksResolvedOriginalInPlace() async throws {
+    let schema = Schema([
+      RTextNote.self, RRepost.self, RUserProfile.self, RContactList.self,
+      RFollowNotification.self, RReaction.self, RZapReceipt.self, RThreadEvent.self,
+    ])
+    let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
+    let container = try ModelContainer(for: schema, configurations: [configuration])
+    let persistence = RelayPersistenceActor(modelContainer: container)
+    let repostID = String(repeating: "6", count: 64)
+    let reposter = String(repeating: "a", count: 64)
+    let originalID = String(repeating: "b", count: 64)
+    let originalAuthor = String(repeating: "c", count: 64)
+
+    func eventData(
+      id: String,
+      publicKey: String,
+      kind: Int,
+      tags: [[String]],
+      content: String
+    ) throws -> Data {
+      let object: [String: Any] = [
+        "id": id,
+        "pubkey": publicKey,
+        "created_at": 1_700_000_000,
+        "kind": kind,
+        "tags": tags,
+        "content": content,
+        "sig": String(repeating: "0", count: 128),
+      ]
+      let encoded = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+      let event = try JSONDecoder().decode(Event.self, from: encoded)
+      return try JSONEncoder().encode(event)
+    }
+
+    let repostData = try eventData(
+      id: repostID,
+      publicKey: reposter,
+      kind: 6,
+      tags: [["e", originalID], ["p", originalAuthor]],
+      content: ""
+    )
+    let shellResult = await persistence.ingest(
+      RelayPersistenceBatch(
+        profileEvents: [],
+        textNoteEvents: [],
+        repostEvents: [RelayPersistenceEvent(encodedEvent: repostData, origin: .liveRelay)],
+        reactionEvents: [],
+        zapReceipts: [],
+        followEvents: [],
+        threadActivityEvents: [],
+        profileFetchedTextNoteIDs: []
+      )
+    )
+
+    XCTAssertNil(shellResult.errorDescription)
+    XCTAssertEqual(shellResult.textNoteSummaries.first?.id, repostID)
+    XCTAssertEqual(shellResult.textNoteSummaries.first?.unresolvedRepostReference?.id, originalID)
+    var storedReposts = try ModelContext(container).fetch(FetchDescriptor<RRepost>())
+    XCTAssertEqual(storedReposts.count, 1)
+    XCTAssertNil(storedReposts.first?.targetTextNote)
+
+    let originalData = try eventData(
+      id: originalID,
+      publicKey: originalAuthor,
+      kind: 1,
+      tags: [],
+      content: "Resolved original"
+    )
+    let resolvedResult = await persistence.ingest(
+      RelayPersistenceBatch(
+        profileEvents: [],
+        textNoteEvents: [
+          RelayPersistenceEvent(encodedEvent: originalData, origin: .historicalRelay)
+        ],
+        repostEvents: [
+          RelayPersistenceEvent(encodedEvent: repostData, origin: .historicalRelay)
+        ],
+        reactionEvents: [],
+        zapReceipts: [],
+        followEvents: [],
+        threadActivityEvents: [],
+        profileFetchedTextNoteIDs: []
+      )
+    )
+
+    XCTAssertNil(resolvedResult.errorDescription)
+    let resolvedSummary = try XCTUnwrap(
+      resolvedResult.textNoteSummaries.first(where: { $0.id == repostID })
+    )
+    XCTAssertNil(resolvedSummary.unresolvedRepostReference)
+    XCTAssertEqual(resolvedSummary.content, "Resolved original")
+    storedReposts = try ModelContext(container).fetch(FetchDescriptor<RRepost>())
+    XCTAssertEqual(storedReposts.first?.targetTextNote?.eventId, originalID)
   }
 
   func testProfileFeedFiltersExposeAllAndSeparateNotesRepliesRepostsAndMentions() {
@@ -691,7 +903,7 @@ final class HomeFeedBackpressureTests: XCTestCase {
   }
 
   @MainActor
-  func testFollowNotificationsPersistMetadataWithoutKind3Payload() async throws {
+  func testFollowNotificationsPersistOneRelationshipWithoutKind3Payload() async throws {
     let schema = Schema([
       RTextNote.self, RRepost.self, RUserProfile.self, RContactList.self,
       RFollowNotification.self, RReaction.self, RZapReceipt.self, RThreadEvent.self,
@@ -727,26 +939,314 @@ final class HomeFeedBackpressureTests: XCTestCase {
     XCTAssertNil(result.errorDescription)
     XCTAssertEqual(result.activityItems.map(\.kind), [.follow])
     XCTAssertEqual(result.activityItems.first?.actorPublicKey, follower)
-    XCTAssertEqual(result.activityItems.first?.id, "follow:\(eventID)")
+    XCTAssertEqual(
+      result.activityItems.first?.id,
+      ActivityItem.followRelationshipID(
+        followerPublicKey: follower,
+        targetPublicKey: target
+      )
+    )
+    XCTAssertEqual(result.activityItems.first?.context, "Follows you")
 
-    let stored = try ModelContext(container).fetch(FetchDescriptor<RFollowNotification>())
-    XCTAssertEqual(stored.map(\.eventId), [eventID])
+    var stored = try ModelContext(container).fetch(FetchDescriptor<RFollowNotification>())
+    XCTAssertEqual(
+      stored.map(\.eventId),
+      [ActivityItem.followRelationshipID(followerPublicKey: follower, targetPublicKey: target)]
+    )
+    XCTAssertEqual(stored.map(\.sourceEventId), [eventID])
     XCTAssertEqual(stored.first?.followerPublicKey, follower)
     XCTAssertEqual(stored.first?.targetPublicKey, target)
+
+    let newerEventID = String(repeating: "e", count: 64)
+    let newerDate = createdAt.addingTimeInterval(60)
+    let newerResult = await persistence.ingest(
+      RelayPersistenceBatch(
+        profileEvents: [],
+        textNoteEvents: [],
+        repostEvents: [],
+        reactionEvents: [],
+        zapReceipts: [],
+        followEvents: [
+          RelayFollowPersistenceEvent(
+            eventID: eventID,
+            followerPublicKey: follower,
+            targetPublicKey: target,
+            createdAt: createdAt
+          ),
+          RelayFollowPersistenceEvent(
+            eventID: newerEventID,
+            followerPublicKey: follower,
+            targetPublicKey: target,
+            createdAt: newerDate
+          )
+        ],
+        threadActivityEvents: [],
+        profileFetchedTextNoteIDs: []
+      )
+    )
+
+    XCTAssertEqual(newerResult.activityItems.first?.id, result.activityItems.first?.id)
+    stored = try ModelContext(container).fetch(FetchDescriptor<RFollowNotification>())
+    XCTAssertEqual(stored.count, 1)
+    XCTAssertEqual(
+      stored.first?.eventId,
+      ActivityItem.followRelationshipID(followerPublicKey: follower, targetPublicKey: target)
+    )
+    XCTAssertEqual(stored.first?.sourceEventId, newerEventID)
+    XCTAssertEqual(stored.first?.createdAt, newerDate)
+  }
+
+  @MainActor
+  func testFollowPersistenceScopesOneKind3ToEachStoredTarget() async throws {
+    let schema = Schema([
+      RTextNote.self, RRepost.self, RUserProfile.self, RContactList.self,
+      RFollowNotification.self, RReaction.self, RZapReceipt.self, RThreadEvent.self,
+    ])
+    let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
+    let container = try ModelContainer(for: schema, configurations: [configuration])
+    let persistence = RelayPersistenceActor(modelContainer: container)
+    let follower = String(repeating: "b", count: 64)
+    let firstTarget = String(repeating: "a", count: 64)
+    let secondTarget = String(repeating: "c", count: 64)
+    let sourceEventID = String(repeating: "f", count: 64)
+
+    let result = await persistence.ingest(
+      RelayPersistenceBatch(
+        profileEvents: [],
+        textNoteEvents: [],
+        repostEvents: [],
+        reactionEvents: [],
+        zapReceipts: [],
+        followEvents: [firstTarget, secondTarget].map {
+          RelayFollowPersistenceEvent(
+            eventID: sourceEventID,
+            followerPublicKey: follower,
+            targetPublicKey: $0,
+            createdAt: Date(timeIntervalSince1970: 1_700_000_000)
+          )
+        },
+        threadActivityEvents: [],
+        profileFetchedTextNoteIDs: []
+      )
+    )
+
+    XCTAssertNil(result.errorDescription)
+    XCTAssertEqual(result.activityItems.count, 2)
+    let stored = try ModelContext(container).fetch(FetchDescriptor<RFollowNotification>())
+    XCTAssertEqual(stored.count, 2)
+    XCTAssertEqual(Set(stored.map(\.sourceEventId)), [sourceEventID])
+    XCTAssertEqual(
+      Set(stored.map(\.eventId)),
+      Set([firstTarget, secondTarget].map {
+        ActivityItem.followRelationshipID(followerPublicKey: follower, targetPublicKey: $0)
+      })
+    )
+  }
+
+  func testSectionSwipeCommitsByDistanceOrSpeedAndCancelsOnAFlickBack() {
+    let width: CGFloat = 400
+    XCTAssertEqual(FeedSectionPaging.step(translation: -130, velocity: 0, width: width), 1, "Far enough left goes to the next")
+    XCTAssertEqual(FeedSectionPaging.step(translation: 130, velocity: 0, width: width), -1)
+    XCTAssertEqual(FeedSectionPaging.step(translation: -40, velocity: 0, width: width), 0, "A short swipe stays")
+    XCTAssertEqual(FeedSectionPaging.step(translation: -40, velocity: -900, width: width), 1, "A fast flick commits")
+    XCTAssertEqual(FeedSectionPaging.step(translation: -200, velocity: 900, width: width), 0, "A flick back cancels")
+  }
+
+  func testSectionSwipeResistsPastTheEndsAndLabelsFadeWithDistance() {
+    XCTAssertEqual(FeedSectionPaging.shownTranslation(100, hasPrevious: false, hasNext: true), 25)
+    XCTAssertEqual(FeedSectionPaging.shownTranslation(-100, hasPrevious: false, hasNext: true), -100)
+    XCTAssertEqual(FeedSectionPaging.labelOpacity(distance: 0), 1)
+    XCTAssertLessThan(FeedSectionPaging.labelOpacity(distance: 1), 0.5)
+    XCTAssertGreaterThan(FeedSectionPaging.labelOpacity(distance: 2), 0)
+  }
+
+  func testIncomingSectionStaysExactlyBesideTheSelectedPage() {
+    let width: CGFloat = 400
+    XCTAssertEqual(FeedSectionPaging.incomingOffset(translation: -200, width: width), 200)
+    XCTAssertEqual(FeedSectionPaging.incomingOffset(translation: -width, width: width), 0)
+    XCTAssertEqual(FeedSectionPaging.incomingOffset(translation: 200, width: width), -200)
+    XCTAssertEqual(FeedSectionPaging.incomingOffset(translation: width, width: width), 0)
+  }
+
+  func testSelectorCentersTheSelectedLabelAndSlidesBetweenLabels() {
+    let centers = FeedSectionPaging.centers(widths: [60, 40, 80], spacing: 20)
+    XCTAssertEqual(centers, [30, 100, 180])
+    XCTAssertEqual(FeedSectionPaging.rowWidth(widths: [60, 40, 80], spacing: 20), 220)
+    XCTAssertEqual(FeedSectionPaging.center(at: 1, in: centers), 100)
+    XCTAssertEqual(FeedSectionPaging.center(at: 1.5, in: centers), 140, "Halfway through a swipe")
+    XCTAssertEqual(FeedSectionPaging.center(at: -0.3, in: centers), 30, "Past the first label stays on it")
+  }
+
+  func testIncomingSectionBlurClearsWithTheSwipe() {
+    XCTAssertEqual(FeedSectionPaging.incomingBlur(progress: 0), FeedSectionPaging.maximumBlur)
+    XCTAssertEqual(FeedSectionPaging.incomingBlur(progress: 0.5), FeedSectionPaging.maximumBlur / 2)
+    XCTAssertEqual(FeedSectionPaging.incomingBlur(progress: 1), 0)
+  }
+
+  func testHomeFeedPresentationCacheIsBoundedAndKeepsRecentlyUsedScopes() {
+    let crew = FeedScope.crew(pubkeys: ["crew"])
+    let verse = FeedScope.verse(authors: [], hashtags: ["swift"])
+    var cache = HomeFeedPresentationCache<String>(capacity: 2)
+
+    cache.store("global", for: .global)
+    cache.store("crew", for: crew)
+    XCTAssertEqual(cache.value(for: .global), "global")
+
+    cache.store("verse", for: verse)
+
+    XCTAssertEqual(cache.count, 2)
+    XCTAssertNil(cache.value(for: crew))
+    XCTAssertEqual(cache.value(for: .global), "global")
+    XCTAssertEqual(cache.value(for: verse), "verse")
+  }
+
+  func testHomeFeedBootstrapQueueRunsOneRequestAndKeepsOnlyLatestPendingScope() {
+    let crew = FeedScope.crew(pubkeys: ["crew"])
+    let verse = FeedScope.verse(authors: [], hashtags: ["swift"])
+    var queue = HomeFeedBootstrapQueue()
+
+    XCTAssertTrue(queue.request(.global))
+    XCTAssertFalse(queue.request(crew))
+    XCTAssertFalse(queue.request(verse))
+    XCTAssertEqual(queue.activeScope, .global)
+    XCTAssertEqual(queue.pendingScope, verse)
+
+    XCTAssertEqual(queue.completeActive(), verse)
+    XCTAssertNil(queue.completeActive())
+  }
+
+  func testSectionPreviewsPrepareEachTargetOnceAndDropOtherSections() {
+    let crew = FeedScope.crew(pubkeys: ["crew"])
+    let verse = FeedScope.verse(authors: [], hashtags: ["swift"])
+    var previews = HomeFeedSectionPreviews<String>()
+
+    XCTAssertFalse(previews.setTargets([crew, verse]))
+    XCTAssertEqual(previews.nextTarget, crew)
+    previews.markPrepared(crew)
+    XCTAssertTrue(previews.store(["a", "b", "c"], for: crew))
+    XCTAssertEqual(previews.nextTarget, verse)
+    previews.markPrepared(verse)
+    XCTAssertNil(previews.nextTarget)
+
+    // A section that is not a target keeps no page.
+    XCTAssertFalse(previews.store(["x"], for: .global))
+    XCTAssertNil(previews.page(for: .global))
+
+    // Committing Crew makes Global and My Verse the targets: Crew's page is
+    // dropped, My Verse stays prepared and Global is next.
+    XCTAssertTrue(previews.setTargets([.global, verse]))
+    XCTAssertNil(previews.page(for: crew))
+    XCTAssertEqual(previews.nextTarget, .global)
+  }
+
+  func testSectionPreviewKeepsItsPlaceholderUntilItHasRows() {
+    let crew = FeedScope.crew(pubkeys: ["crew"])
+    var previews = HomeFeedSectionPreviews<String>()
+    _ = previews.setTargets([crew])
+
+    XCTAssertFalse(previews.store([], for: crew))
+    XCTAssertNil(previews.page(for: crew))
+    XCTAssertTrue(previews.store(["a"], for: crew))
+    XCTAssertTrue(previews.store([], for: crew))
+    XCTAssertNil(previews.page(for: crew))
+  }
+
+  func testSectionPreviewAsksTheRelaysOnlyBelowThreeSavedRows() {
+    XCTAssertTrue(HomeFeedSectionPreviews<String>.needsRelayPage(savedRows: 0))
+    XCTAssertTrue(HomeFeedSectionPreviews<String>.needsRelayPage(savedRows: 2))
+    XCTAssertFalse(HomeFeedSectionPreviews<String>.needsRelayPage(savedRows: 3))
+  }
+
+  func testFeedScopeSelectsNotesOnlyWhenItsFilterNamesSomething() {
+    XCTAssertTrue(FeedScope.global.selectsNotes)
+    XCTAssertFalse(FeedScope.crew(pubkeys: []).selectsNotes)
+    XCTAssertTrue(FeedScope.crew(pubkeys: ["a"]).selectsNotes)
+    XCTAssertFalse(FeedScope.verse(authors: [], hashtags: []).selectsNotes)
+    XCTAssertTrue(FeedScope.verse(authors: [], hashtags: ["swift"]).selectsNotes)
   }
 
   func testFollowActivityItemKeepsOnlyTheFollowerIdentity() {
     let follower = String(repeating: "b", count: 64)
+    let target = String(repeating: "a", count: 64)
     let item = ActivityItem(
       followEventID: "event",
       followerPublicKey: follower,
-      targetPublicKey: String(repeating: "a", count: 64),
+      targetPublicKey: target,
       createdAt: Date(timeIntervalSince1970: 10)
     )
 
     XCTAssertEqual(item.kind, .follow)
-    XCTAssertEqual(item.id, "follow:event")
+    XCTAssertEqual(
+      item.id,
+      ActivityItem.followRelationshipID(
+        followerPublicKey: follower,
+        targetPublicKey: target
+      )
+    )
+    XCTAssertEqual(item.context, "Follows you")
     XCTAssertEqual(item.route, .profile(publicKey: follower))
+  }
+
+  func testFollowActivityCoalescesRepeatedKind3Versions() {
+    let follower = String(repeating: "b", count: 64)
+    let target = String(repeating: "a", count: 64)
+    let older = ActivityItem(
+      followEventID: "older",
+      followerPublicKey: follower,
+      targetPublicKey: target,
+      createdAt: Date(timeIntervalSince1970: 10)
+    )
+    let newer = ActivityItem(
+      followEventID: "newer",
+      followerPublicKey: follower,
+      targetPublicKey: target,
+      createdAt: Date(timeIntervalSince1970: 20)
+    )
+
+    let coalesced = ActivityItem.coalescingFollowRelationships([older, newer])
+
+    XCTAssertEqual(coalesced, [newer])
+  }
+
+  @MainActor
+  func testGraphFollowListKeepsTheProtocolListWithoutMaterializingProfiles() throws {
+    let schema = Schema([RUserProfile.self, RContactList.self])
+    let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
+    let container = try ModelContainer(for: schema, configurations: [configuration])
+    let context = ModelContext(container)
+    let owner = String(repeating: "a", count: 64)
+    let followed = [String(repeating: "b", count: 64), String(repeating: "c", count: 64)]
+    let list = RContactList.createEmpty(withPublicKey: owner)
+    context.insert(list)
+    let snapshot = NIP02FollowListSnapshot(
+      eventID: String(repeating: "e", count: 64),
+      publicKey: owner,
+      createdAt: Date(timeIntervalSince1970: 1_000),
+      tags: followed.map { EventTag(id: "p", otherInformation: $0, "", "") }
+    )
+
+    XCTAssertTrue(
+      list.applyFollowingSnapshot(
+        snapshot,
+        refreshedAt: Date(timeIntervalSince1970: 2_000),
+        in: context,
+        materializesProfiles: false
+      )
+    )
+
+    XCTAssertEqual(list.effectiveFollowingPublicKeys, followed)
+    XCTAssertEqual(list.followingTags.count, followed.count)
+    XCTAssertTrue(list.following.isEmpty)
+    XCTAssertEqual(try context.fetchCount(FetchDescriptor<RUserProfile>()), 0)
+  }
+
+  func testAccountFollowingMatchesKeysWhateverTheirCase() {
+    let followed = String(repeating: "b", count: 64)
+    let following = AccountFollowing(ownerPublicKey: "owner", publicKeys: [followed.uppercased()])
+
+    XCTAssertTrue(following.follows(followed))
+    XCTAssertFalse(following.follows(String(repeating: "c", count: 64)))
+    XCTAssertFalse(AccountFollowing(ownerPublicKey: "owner", publicKeys: nil).follows(followed))
   }
 
   @MainActor
@@ -1334,6 +1834,60 @@ final class HomeFeedBackpressureTests: XCTestCase {
         candidate.createdAtTimestamp == tail.createdAtTimestamp
           && candidate.id > tail.id
       )
+  }
+}
+
+final class SigningActionPolicyTests: XCTestCase {
+  func testPoliciesAreStoredPerActionAndPublicKey() throws {
+    let suiteName = "SigningActionPolicyTests.\(UUID().uuidString)"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+
+    let store = SigningActionPolicyStore(defaults: defaults)
+    let alice = String(repeating: "a", count: 64)
+    let bob = String(repeating: "b", count: 64)
+
+    XCTAssertFalse(store.requiresAuthentication(for: .like, publicKey: alice))
+    store.setRequiresAuthentication(true, for: .like, publicKey: alice)
+
+    XCTAssertTrue(store.requiresAuthentication(for: .like, publicKey: alice))
+    XCTAssertFalse(store.requiresAuthentication(for: .newPost, publicKey: alice))
+    XCTAssertFalse(store.requiresAuthentication(for: .like, publicKey: bob))
+  }
+
+  func testSigningActionRegistryHasStableUniqueIdentifiers() {
+    XCTAssertEqual(Set(SigningAction.allCases.map(\.id)).count, SigningAction.allCases.count)
+    XCTAssertTrue(SigningAction.allCases.allSatisfy { !$0.title.isEmpty })
+    XCTAssertTrue(SigningAction.allCases.allSatisfy { !$0.authenticationReason.isEmpty })
+  }
+
+  func testExternalRelayReadPrivacyIsOffByDefaultAndStoredPerAccount() throws {
+    let suiteName = "RelayReadPrivacyPolicyTests.\(UUID().uuidString)"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+
+    let store = RelayReadPrivacyPolicyStore(defaults: defaults)
+    let alice = String(repeating: "a", count: 64)
+    let bob = String(repeating: "b", count: 64)
+
+    XCTAssertFalse(store.requiresAuthentication(publicKey: alice))
+    store.setRequiresAuthentication(true, publicKey: alice)
+
+    XCTAssertTrue(store.requiresAuthentication(publicKey: alice))
+    XCTAssertFalse(store.requiresAuthentication(publicKey: bob))
+  }
+
+  func testRelayReadPlanSeparatesConfiguredRelaysFromExternalCandidates() throws {
+    let configured = try XCTUnwrap(URL(string: "wss://relay.mine"))
+    let external = try XCTUnwrap(URL(string: "wss://relay.example"))
+
+    let plan = RelayReadPlan.classify(
+      trustedRelayURLs: [configured],
+      candidateRelayURLs: [configured, external, external]
+    )
+
+    XCTAssertEqual(plan.trustedRelayURLs, [configured])
+    XCTAssertEqual(plan.externalRelayURLs, [external])
   }
 }
 

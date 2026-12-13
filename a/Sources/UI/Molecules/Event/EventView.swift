@@ -22,6 +22,7 @@ struct EventViewModel: Identifiable, Hashable {
   let profileName: String?
   let profileAvatarURL: URL?
   let repost: FeedRepost?
+  let unresolvedRepostReference: NostrEventReference?
   let threadTarget: ThreadTarget
   /// Set only for rows that show it, the feed and profile lists; thread
   /// screens already show the conversation itself.
@@ -47,6 +48,12 @@ struct EventViewModel: Identifiable, Hashable {
     )
   }
 
+  /// A local "View Anyway" may reveal only warning categories the app can
+  /// otherwise display. NSFW, unknown and prohibited warnings remain blocked.
+  var canRevealContentWarning: Bool {
+    contentPresentation(hideGeneralWarnings: false) == .display
+  }
+
   init(
     id: String,
     pubkey: String,
@@ -59,6 +66,7 @@ struct EventViewModel: Identifiable, Hashable {
     profileName: String? = nil,
     profileAvatarURL: URL? = nil,
     repost: FeedRepost? = nil,
+    unresolvedRepostReference: NostrEventReference? = nil,
     threadTarget: ThreadTarget? = nil,
     replyContext: ThreadReplyContext? = nil
   ) {
@@ -73,6 +81,7 @@ struct EventViewModel: Identifiable, Hashable {
     self.profileName = profileName
     self.profileAvatarURL = profileAvatarURL
     self.repost = repost
+    self.unresolvedRepostReference = unresolvedRepostReference
     let reference = ThreadReference.event(
       id: id,
       kind: kind,
@@ -94,6 +103,7 @@ struct EventViewModel: Identifiable, Hashable {
       isSensitiveContent: feedItem.isSensitiveContent,
       sensitiveContentReason: feedItem.sensitiveContentReason,
       repost: feedItem.repost,
+      unresolvedRepostReference: feedItem.unresolvedRepostReference,
       replyContext: ThreadReplyContext(feedItem: feedItem)
     )
   }
@@ -176,6 +186,7 @@ private enum EventPublicationTime {
 private struct EventPublicationTimeView: View {
   let date: Date
   let updatesPeriodically: Bool
+  var font: Font = .footnote
 
   var body: some View {
     Group {
@@ -192,7 +203,7 @@ private struct EventPublicationTimeView: View {
 
   private func label(now: Date) -> some View {
     Text(EventPublicationTime.label(for: date, now: now))
-      .font(.footnote.weight(.regular))
+      .font(font.weight(.regular))
       .foregroundColor(.secondary)
       .monospacedDigit()
       .lineLimit(1)
@@ -326,18 +337,22 @@ private struct EventCardSurface<ActionsMenu: View, Content: View>: View {
           repostLegendContent(repost)
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("\(reposterDisplayName) reposted this")
+        .accessibilityLabel(repostAccessibilityLabel(repost))
         .accessibilityHint("Opens the reposter's profile")
       } else {
         repostLegendContent(repost)
-          .accessibilityLabel("\(reposterDisplayName) reposted this")
+          .accessibilityLabel(repostAccessibilityLabel(repost))
       }
     }
   }
 
+  private func repostAccessibilityLabel(_ repost: FeedRepost) -> String {
+    "\(reposterDisplayName) reposted this, \(EventPublicationTime.fullDateFormatter.string(from: repost.createdAt))"
+  }
+
   /// One line above the card, on the content column's left edge, the one the
   /// author's name and the text share: the repost mark, the reposter's avatar,
-  /// then who reposted.
+  /// who reposted, and when, in the card's own time format.
   private func repostLegendContent(_ repost: FeedRepost) -> some View {
     HStack(alignment: .center, spacing: 6) {
       Image(systemName: "arrow.2.squarepath")
@@ -366,6 +381,12 @@ private struct EventCardSurface<ActionsMenu: View, Content: View>: View {
           .font(.caption.weight(.semibold))
           .foregroundStyle(.secondary)
           .lineLimit(1)
+
+        EventPublicationTimeView(
+          date: repost.createdAt,
+          updatesPeriodically: updatesTimestampPeriodically,
+          font: .caption
+        )
       }
     }
     // The legend lines up with the text, wherever the layout puts it.
@@ -637,6 +658,7 @@ struct FeedEventView: View, Equatable {
   /// so a picture can report its size while SwiftUI is still updating the row.
   @State private var renderedMediaShapes = EventRenderedMediaShapes()
   @State private var isContentExpanded = false
+  @State private var hasRevealedContentWarning = false
 
   init(
     feedItem: FeedItem,
@@ -652,7 +674,12 @@ struct FeedEventView: View, Equatable {
     self.isFollowedByViewer = isFollowedByViewer
     self.style = style
     self.onInteractionRequiresKey = onInteractionRequiresKey
-    self.presentation = EventRenderCache.shared.rendered(for: event)
+    self.presentation = event.unresolvedRepostReference == nil
+      ? EventRenderCache.shared.rendered(for: event)
+      : EventRenderCache.shared.rendered(
+        id: "unresolved-repost:\(feedItem.id)",
+        content: ""
+      )
   }
 
   /// For a note that answers another: the answered note as a card, so the
@@ -740,7 +767,15 @@ struct FeedEventView: View, Equatable {
       isPublishingFollow = false
       followStateOverride = nil
       didOfferFollow = false
+      hasRevealedContentWarning = false
     }
+  }
+
+  private var contentPresentationDecision: ContentPresentationDecision {
+    event.contentPresentation(
+      hideGeneralWarnings: coordinator.hideGeneralContentWarnings
+        && !hasRevealedContentWarning
+    )
   }
 
   /// A reel page centers its action column. Read from the style, not from the
@@ -784,7 +819,7 @@ struct FeedEventView: View, Equatable {
     ZStack(alignment: .bottom) {
       Color.black
 
-      switch event.contentPresentation(hideGeneralWarnings: coordinator.hideGeneralContentWarnings) {
+      switch contentPresentationDecision {
       case .display:
         reelMedia
           .padding(.top, insets.top)
@@ -808,7 +843,7 @@ struct FeedEventView: View, Equatable {
         .padding(.bottom, insets.bottom + 12)
 
       case .sensitiveUnavailable:
-        SensitiveContentUnavailableView()
+        sensitiveContentUnavailableView
           .padding(24)
           .frame(maxHeight: .infinity)
       }
@@ -981,13 +1016,38 @@ struct FeedEventView: View, Equatable {
 
   @ViewBuilder
   private var eventContentAndActions: some View {
-    switch event.contentPresentation(hideGeneralWarnings: coordinator.hideGeneralContentWarnings) {
-    case .display:
-      originalPostContent
-      eventFooter
-    case .sensitiveUnavailable:
-      SensitiveContentUnavailableView()
+    if let reference = event.unresolvedRepostReference,
+      let repostEventID = event.repost?.eventId
+    {
+      EventReferencePreview(
+        reference: reference,
+        sourceEventID: repostEventID,
+        missingTitle: "Reposted note not found.",
+        unavailableTitle: "Reposted note unavailable.",
+        loadingTitle: "Loading reposted note",
+        accessibilityNoun: "reposted note",
+        onResolvedTextNote: { item in
+          _ = nostrData.resolvePersistedRepost(eventID: repostEventID, with: item)
+        }
+      )
+    } else {
+      switch contentPresentationDecision {
+      case .display:
+        originalPostContent
+        eventFooter
+      case .sensitiveUnavailable:
+        sensitiveContentUnavailableView
+      }
     }
+  }
+
+  private var sensitiveContentUnavailableView: some View {
+    SensitiveContentUnavailableView(
+      reason: event.sensitiveContentLabel,
+      onViewAnyway: event.canRevealContentWarning
+        ? { hasRevealedContentWarning = true }
+        : nil
+    )
   }
 
   private var originalPostContent: some View {
@@ -1488,7 +1548,7 @@ struct FeedEventView: View, Equatable {
   private func mediaTapGesture(for mediaItem: EventFullscreenMediaItem) -> some Gesture {
     TapGesture()
       .onEnded {
-        guard event.contentPresentation(hideGeneralWarnings: coordinator.hideGeneralContentWarnings) == .display else {
+        guard contentPresentationDecision == .display else {
           return
         }
 
@@ -1505,7 +1565,7 @@ struct FeedEventView: View, Equatable {
   }
 
   private func openFullscreenMedia(_ mediaItem: EventFullscreenMediaItem) {
-    guard event.contentPresentation(hideGeneralWarnings: coordinator.hideGeneralContentWarnings) == .display else {
+    guard contentPresentationDecision == .display else {
       return
     }
 
@@ -1528,7 +1588,7 @@ struct FeedEventView: View, Equatable {
   }
 
   private func shouldLoadAttachment(_ url: URL) -> Bool {
-    guard event.contentPresentation(hideGeneralWarnings: coordinator.hideGeneralContentWarnings) == .display else {
+    guard contentPresentationDecision == .display else {
       return false
     }
 
@@ -1595,7 +1655,7 @@ struct FeedEventView: View, Equatable {
   }
 
   private func loadAttachments(_ urls: [URL]) {
-    guard event.contentPresentation(hideGeneralWarnings: coordinator.hideGeneralContentWarnings) == .display else {
+    guard contentPresentationDecision == .display else {
       return
     }
 
@@ -1624,11 +1684,20 @@ struct FeedEventView: View, Equatable {
     guard !isPublishingReaction else { return }
     guard !isLiked else { return }
 
-    guard let privateKeyHex = keyManager.selectedPrivateKeyHex else {
+    guard keyManager.selectedPrivateKeyHex != nil else {
       requestKey()
       return
     }
 
+    Task { @MainActor in
+      guard let privateKeyHex = await keyManager.authorizedPrivateKey(for: .like) else {
+        return
+      }
+      publishLike(privateKeyHex: privateKeyHex)
+    }
+  }
+
+  private func publishLike(privateKeyHex: String) {
     let relayUrls = selectedRelayURLs()
     guard !relayUrls.isEmpty else {
       EfimerousManager.shared.showMessage("Select at least one relay")
@@ -1663,11 +1732,20 @@ struct FeedEventView: View, Equatable {
     guard !isPublishingRepost else { return }
     guard !isReposted else { return }
 
-    guard let privateKeyHex = keyManager.selectedPrivateKeyHex else {
+    guard keyManager.selectedPrivateKeyHex != nil else {
       requestKey()
       return
     }
 
+    Task { @MainActor in
+      guard let privateKeyHex = await keyManager.authorizedPrivateKey(for: .repost) else {
+        return
+      }
+      publishRepost(privateKeyHex: privateKeyHex)
+    }
+  }
+
+  private func publishRepost(privateKeyHex: String) {
     let relayUrls = selectedRelayURLs()
     guard !relayUrls.isEmpty else {
       EfimerousManager.shared.showMessage("Select at least one relay")
@@ -1809,6 +1887,24 @@ struct FeedEventView: View, Equatable {
 
   private func publishReport(type: NIP56.ReportType, note: String = "") {
     guard !isPublishingReport else { return }
+    guard keyManager.selectedPrivateKeyHex != nil else {
+      performReport(type: type, note: note, privateKeyHex: nil)
+      return
+    }
+
+    Task { @MainActor in
+      guard let privateKeyHex = await keyManager.authorizedPrivateKey(for: .publicReport) else {
+        return
+      }
+      performReport(type: type, note: note, privateKeyHex: privateKeyHex)
+    }
+  }
+
+  private func performReport(
+    type: NIP56.ReportType,
+    note: String,
+    privateKeyHex: String?
+  ) {
     contentSafety.hideEvent(event.id)
     isPublishingReport = true
 
@@ -1816,7 +1912,7 @@ struct FeedEventView: View, Equatable {
       target: .event(id: event.id, authorPublicKey: event.pubkey),
       type: type,
       note: note.trimmingCharacters(in: .whitespacesAndNewlines),
-      privateKeyHex: keyManager.selectedPrivateKeyHex,
+      privateKeyHex: privateKeyHex,
       relayURLs: selectedRelayURLs()
     ) { result in
       finishReportPublishing(result)
@@ -1824,16 +1920,29 @@ struct FeedEventView: View, Equatable {
   }
 
   private func blockEventAuthor() {
-    guard event.pubkey != selectedPublicKeyHex,
-      contentSafety.block(event.pubkey)
-    else {
+    guard event.pubkey != selectedPublicKeyHex else {
       return
     }
+    guard keyManager.selectedPrivateKeyHex != nil else {
+      performBlockEventAuthor(privateKeyHex: nil)
+      return
+    }
+
+    Task { @MainActor in
+      guard let privateKeyHex = await keyManager.authorizedPrivateKey(for: .blockList) else {
+        return
+      }
+      performBlockEventAuthor(privateKeyHex: privateKeyHex)
+    }
+  }
+
+  private func performBlockEventAuthor(privateKeyHex: String?) {
+    guard contentSafety.block(event.pubkey) else { return }
 
     NostrModerationService().reconcileAndPublishMuteList(
       mutation: .block(event.pubkey),
       localBlockedPublicKeys: contentSafety.blockedPublicKeys,
-      privateKeyHex: keyManager.selectedPrivateKeyHex,
+      privateKeyHex: privateKeyHex,
       nostrData: nostrData,
       relayURLs: selectedRelayURLs()
     ) { result in
@@ -1963,14 +2072,10 @@ struct FeedEventView: View, Equatable {
   private func toggleFollow() {
     guard !isPublishingFollow else { return }
 
-    guard let privateKeyHex = keyManager.selectedPrivateKeyHex,
-      let currentUserPublicKey = selectedPublicKeyHex
-    else {
+    guard keyManager.selectedPrivateKeyHex != nil else {
       onInteractionRequiresKey?()
       return
     }
-
-    guard currentUserPublicKey != event.pubkey else { return }
 
     let shouldFollow = !isFollowingAuthor
     let relayUrls = nostrData.storedRelays.activeRelayAddresses.compactMap { URL(string: $0) }
@@ -1983,6 +2088,12 @@ struct FeedEventView: View, Equatable {
     didOfferFollow = true
     Task { @MainActor in
       defer { isPublishingFollow = false }
+      guard let privateKeyHex = await keyManager.authorizedPrivateKey(for: .follow),
+        let currentUserPublicKey = privkey_to_pubkey(privkey: privateKeyHex),
+        currentUserPublicKey != event.pubkey
+      else {
+        return
+      }
       do {
         let result = try await NIP02FollowListCoordinator.shared.mutate(
           ownerPublicKey: currentUserPublicKey,
@@ -2129,6 +2240,7 @@ struct EventView: View {
   /// so a picture can report its size while SwiftUI is still updating the row.
   @State private var renderedMediaShapes = EventRenderedMediaShapes()
   @State private var isContentExpanded = false
+  @State private var hasRevealedContentWarning = false
   @State private var mentionProfileRequests: [String: ProfileSearchRequest] = [:]
   @State private var authorProfileRequest: ProfileSearchRequest?
 
@@ -2273,11 +2385,21 @@ struct EventView: View {
       guard newValue else { return }
       pendingReactionEventID = nil
     }
+    .onChange(of: event.id) { _, _ in
+      hasRevealedContentWarning = false
+    }
+  }
+
+  private var contentPresentationDecision: ContentPresentationDecision {
+    event.contentPresentation(
+      hideGeneralWarnings: coordinator.hideGeneralContentWarnings
+        && !hasRevealedContentWarning
+    )
   }
 
   @ViewBuilder
   private var eventContentAndActions: some View {
-    switch event.contentPresentation(hideGeneralWarnings: coordinator.hideGeneralContentWarnings) {
+    switch contentPresentationDecision {
     case .display:
       if let content = presentation.contentWithoutImageLinks ?? presentation.contentFormatted,
         !content.characters.isEmpty
@@ -2297,8 +2419,17 @@ struct EventView: View {
       mediaContent
       eventFooter
     case .sensitiveUnavailable:
-      SensitiveContentUnavailableView()
+      sensitiveContentUnavailableView
     }
+  }
+
+  private var sensitiveContentUnavailableView: some View {
+    SensitiveContentUnavailableView(
+      reason: event.sensitiveContentLabel,
+      onViewAnyway: event.canRevealContentWarning
+        ? { hasRevealedContentWarning = true }
+        : nil
+    )
   }
 
   private func navigateToProfile() {
@@ -2972,11 +3103,20 @@ struct EventView: View {
     guard !isPublishingReaction else { return }
     guard !isLiked else { return }
 
-    guard let privateKeyHex = keyManager.selectedPrivateKeyHex else {
+    guard keyManager.selectedPrivateKeyHex != nil else {
       requestKey()
       return
     }
 
+    Task { @MainActor in
+      guard let privateKeyHex = await keyManager.authorizedPrivateKey(for: .like) else {
+        return
+      }
+      publishLike(privateKeyHex: privateKeyHex)
+    }
+  }
+
+  private func publishLike(privateKeyHex: String) {
     let relayUrls = selectedRelayURLs()
     guard !relayUrls.isEmpty else {
       EfimerousManager.shared.showMessage("Select at least one relay")
@@ -3011,11 +3151,20 @@ struct EventView: View {
     guard !isPublishingRepost else { return }
     guard !isReposted else { return }
 
-    guard let privateKeyHex = keyManager.selectedPrivateKeyHex else {
+    guard keyManager.selectedPrivateKeyHex != nil else {
       requestKey()
       return
     }
 
+    Task { @MainActor in
+      guard let privateKeyHex = await keyManager.authorizedPrivateKey(for: .repost) else {
+        return
+      }
+      publishRepost(privateKeyHex: privateKeyHex)
+    }
+  }
+
+  private func publishRepost(privateKeyHex: String) {
     let relayUrls = selectedRelayURLs()
     guard !relayUrls.isEmpty else {
       EfimerousManager.shared.showMessage("Select at least one relay")
@@ -3157,6 +3306,24 @@ struct EventView: View {
 
   private func publishReport(type: NIP56.ReportType, note: String = "") {
     guard !isPublishingReport else { return }
+    guard keyManager.selectedPrivateKeyHex != nil else {
+      performReport(type: type, note: note, privateKeyHex: nil)
+      return
+    }
+
+    Task { @MainActor in
+      guard let privateKeyHex = await keyManager.authorizedPrivateKey(for: .publicReport) else {
+        return
+      }
+      performReport(type: type, note: note, privateKeyHex: privateKeyHex)
+    }
+  }
+
+  private func performReport(
+    type: NIP56.ReportType,
+    note: String,
+    privateKeyHex: String?
+  ) {
     contentSafety.hideEvent(event.id)
     isPublishingReport = true
 
@@ -3164,7 +3331,7 @@ struct EventView: View {
       target: .event(id: event.id, authorPublicKey: event.pubkey),
       type: type,
       note: note.trimmingCharacters(in: .whitespacesAndNewlines),
-      privateKeyHex: keyManager.selectedPrivateKeyHex,
+      privateKeyHex: privateKeyHex,
       relayURLs: selectedRelayURLs()
     ) { result in
       finishReportPublishing(result)
@@ -3172,16 +3339,29 @@ struct EventView: View {
   }
 
   private func blockEventAuthor() {
-    guard event.pubkey != selectedPublicKeyHex,
-      contentSafety.block(event.pubkey)
-    else {
+    guard event.pubkey != selectedPublicKeyHex else {
       return
     }
+    guard keyManager.selectedPrivateKeyHex != nil else {
+      performBlockEventAuthor(privateKeyHex: nil)
+      return
+    }
+
+    Task { @MainActor in
+      guard let privateKeyHex = await keyManager.authorizedPrivateKey(for: .blockList) else {
+        return
+      }
+      performBlockEventAuthor(privateKeyHex: privateKeyHex)
+    }
+  }
+
+  private func performBlockEventAuthor(privateKeyHex: String?) {
+    guard contentSafety.block(event.pubkey) else { return }
 
     NostrModerationService().reconcileAndPublishMuteList(
       mutation: .block(event.pubkey),
       localBlockedPublicKeys: contentSafety.blockedPublicKeys,
-      privateKeyHex: keyManager.selectedPrivateKeyHex,
+      privateKeyHex: privateKeyHex,
       nostrData: nostrData,
       relayURLs: selectedRelayURLs()
     ) { result in
@@ -3275,7 +3455,7 @@ struct EventView: View {
   private func mediaTapGesture(for mediaItem: EventFullscreenMediaItem) -> some Gesture {
     TapGesture()
       .onEnded {
-        guard event.contentPresentation(hideGeneralWarnings: coordinator.hideGeneralContentWarnings) == .display else {
+        guard contentPresentationDecision == .display else {
           return
         }
 
@@ -3292,7 +3472,7 @@ struct EventView: View {
   }
 
   private func openFullscreenMedia(_ mediaItem: EventFullscreenMediaItem) {
-    guard event.contentPresentation(hideGeneralWarnings: coordinator.hideGeneralContentWarnings) == .display else {
+    guard contentPresentationDecision == .display else {
       return
     }
 
@@ -3315,7 +3495,7 @@ struct EventView: View {
   }
 
   private func shouldLoadAttachment(_ url: URL) -> Bool {
-    guard event.contentPresentation(hideGeneralWarnings: coordinator.hideGeneralContentWarnings) == .display else {
+    guard contentPresentationDecision == .display else {
       return false
     }
 
@@ -3382,7 +3562,7 @@ struct EventView: View {
   }
 
   private func loadAttachments(_ urls: [URL]) {
-    guard event.contentPresentation(hideGeneralWarnings: coordinator.hideGeneralContentWarnings) == .display else {
+    guard contentPresentationDecision == .display else {
       return
     }
 
@@ -4035,7 +4215,7 @@ private struct EventShareSheet: View {
       return
     }
 
-    guard let privateKeyHex = keyManager.selectedPrivateKeyHex else {
+    guard keyManager.selectedPrivateKeyHex != nil else {
       keyManager.requestSigningKey { showKeyGenerator = true }
       return
     }
@@ -4049,6 +4229,20 @@ private struct EventShareSheet: View {
     errorMessage = nil
     sendingPublicKey = peerPublicKey
 
+    Task { @MainActor in
+      guard let privateKeyHex = await keyManager.authorizedPrivateKey(for: .newMessage) else {
+        sendingPublicKey = nil
+        return
+      }
+      performShare(to: peerPublicKey, privateKeyHex: privateKeyHex, relayURLs: relayURLs)
+    }
+  }
+
+  private func performShare(
+    to peerPublicKey: String,
+    privateKeyHex: String,
+    relayURLs: [URL]
+  ) {
     do {
       guard let sender = DirectMessageSender(privateKeyHex: privateKeyHex, relayURLs: relayURLs) else {
         throw NostrEventSigningError.invalidPrivateKey
@@ -4689,6 +4883,7 @@ struct EventReferencePreview: View {
     case loading
     case resolved(EventReferencePreviewModel)
     case resolvedLookupOnly(LookupOnlyPreviewModel)
+    case externalRelayAuthorization([URL])
     case notFound
   }
 
@@ -4703,15 +4898,19 @@ struct EventReferencePreview: View {
   /// of the full media, so a feed of replies stays light and never loads the
   /// same media twice. Nil for a quoted note, which shows everything.
   var replyContextTitle: String? = nil
+  var onResolvedTextNote: ((FeedItem) -> Void)? = nil
 
   @EnvironmentObject private var nostrData: NostrData
   @EnvironmentObject private var navigation: AppNavigation
+  @EnvironmentObject private var keyManager: KeyManager
   @EnvironmentObject private var contentSafety: ContentSafetyStore
   @EnvironmentObject private var coordinator: Coordinator
 
   @State private var phase: Phase = .loading
   @State private var profileRequest: ProfileSearchRequest?
   @State private var profileRequestID: UUID?
+  @State private var externalRelayApprovalPublicKey: String?
+  @State private var isAuthorizingExternalRelay = false
 
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
@@ -4725,7 +4924,7 @@ struct EventReferencePreview: View {
     }
     .frame(maxWidth: .infinity, minHeight: replyContextTitle == nil ? 88 : 0, alignment: .leading)
     .embedCard()
-    .task(id: reference) {
+    .task(id: lookupTaskID) {
       await resolveReference()
     }
     .onDisappear {
@@ -4743,6 +4942,15 @@ struct EventReferencePreview: View {
         MentionedNoteSkeleton(accessibilityLabel: loadingTitle)
       case .notFound:
         statusLabel(missingTitle, systemImage: "doc")
+      case .externalRelayAuthorization(let relayURLs):
+        Button(action: authorizeExternalRelayRead) {
+          ExternalRelayApprovalCard(
+            relayURLs: relayURLs,
+            isAuthenticating: isAuthorizingExternalRelay
+          )
+        }
+        .buttonStyle(.plain)
+        .disabled(isAuthorizingExternalRelay)
       case .resolved(let preview):
         if shouldHide(preview.item) {
           statusLabel(unavailableTitle, systemImage: "eye.slash")
@@ -4945,10 +5153,17 @@ struct EventReferencePreview: View {
       return
     }
 
-    guard let item = await nostrData.fetchTextNoteEvent(reference: reference),
+    let allowsExternalRelayReads = externalRelayReadsAreAllowed
+    guard let item = await nostrData.fetchTextNoteEvent(
+      reference: reference,
+      allowsExternalRelayReads: allowsExternalRelayReads
+    ),
       !Task.isCancelled
     else {
       guard !Task.isCancelled else { return }
+      if !allowsExternalRelayReads, await requireExternalRelayAuthorizationIfNeeded() {
+        return
+      }
       if reference.kind == nil {
         await resolveLookupOnlyEvent()
       } else {
@@ -4963,18 +5178,24 @@ struct EventReferencePreview: View {
         profile: profileSnapshot(for: item.pubkey)
       )
     )
+    onResolvedTextNote?(item)
     requestQuotedAuthorProfileIfNeeded(for: item.pubkey)
   }
 
   @MainActor
   private func resolveLookupOnlyEvent() async {
+    let allowsExternalRelayReads = externalRelayReadsAreAllowed
     let event = await EmbeddedEventLookup.lookupOnlyEvent(
       for: reference,
       activeRelayURLs: nostrData.storedRelays.activeRelayAddresses.compactMap(URL.init(string:)),
-      modelContainer: nostrData.modelContainer
+      modelContainer: nostrData.modelContainer,
+      allowsExternalRelayReads: allowsExternalRelayReads
     )
     guard !Task.isCancelled else { return }
     guard let event else {
+      if !allowsExternalRelayReads, await requireExternalRelayAuthorizationIfNeeded() {
+        return
+      }
       phase = .notFound
       return
     }
@@ -4983,6 +5204,41 @@ struct EventReferencePreview: View {
       LookupOnlyPreviewModel(event: event, profile: profileSnapshot(for: event.publicKey))
     )
     requestQuotedAuthorProfileIfNeeded(for: event.publicKey)
+  }
+
+  private var lookupTaskID: String {
+    "\(reference.id):\(keyManager.selectedPublicKeyHex ?? "none"):\(keyManager.requiresAuthenticationForExternalRelayReads)"
+  }
+
+  private var externalRelayReadsAreAllowed: Bool {
+    !keyManager.requiresAuthenticationForExternalRelayReads
+      || externalRelayApprovalPublicKey == keyManager.selectedPublicKeyHex
+  }
+
+  @MainActor
+  private func requireExternalRelayAuthorizationIfNeeded() async -> Bool {
+    guard keyManager.requiresAuthenticationForExternalRelayReads else { return false }
+    let activeRelayURLs = nostrData.storedRelays.activeRelayAddresses.compactMap(URL.init(string:))
+    let plan = await EmbeddedEventLookup.relayReadPlan(
+      hints: reference.relayHints,
+      authorPublicKey: reference.publicKey,
+      activeRelayURLs: activeRelayURLs,
+      modelContainer: nostrData.modelContainer
+    )
+    guard !plan.externalRelayURLs.isEmpty else { return false }
+    phase = .externalRelayAuthorization(plan.externalRelayURLs)
+    return true
+  }
+
+  private func authorizeExternalRelayRead() {
+    guard !isAuthorizingExternalRelay else { return }
+    isAuthorizingExternalRelay = true
+    Task { @MainActor in
+      defer { isAuthorizingExternalRelay = false }
+      guard await keyManager.authorizeExternalRelayRead() else { return }
+      externalRelayApprovalPublicKey = keyManager.selectedPublicKeyHex
+      await resolveReference()
+    }
   }
 
   @MainActor
@@ -5633,22 +5889,45 @@ private struct EventMediaSkeleton: View {
 }
 
 private struct SensitiveContentUnavailableView: View {
+  var reason: String? = nil
+  var onViewAnyway: (() -> Void)? = nil
+
+  private var warningReason: String? {
+    guard let reason else { return nil }
+    let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+    return trimmed.isEmpty ? nil : trimmed
+  }
+
   var body: some View {
-    Label {
-      VStack(alignment: .leading, spacing: 3) {
-        Text("Sensitive Content Unavailable")
-          .font(.subheadline.weight(.semibold))
-        Text("This post is hidden by your sensitive-content settings or a's content policy.")
-          .font(.caption)
+    VStack(alignment: .leading, spacing: 10) {
+      Label {
+        VStack(alignment: .leading, spacing: 3) {
+          Text(onViewAnyway == nil ? "Sensitive Content Unavailable" : "Content Warning")
+            .font(.subheadline.weight(.semibold))
+          if onViewAnyway != nil, let warningReason {
+            Text("This post was marked as “\(warningReason)”.")
+              .font(.caption)
+              .foregroundStyle(.secondary)
+          } else {
+            Text("This post is hidden by your sensitive-content settings or a's content policy.")
+              .font(.caption)
+              .foregroundStyle(.secondary)
+          }
+        }
+      } icon: {
+        Image(systemName: "eye.slash")
           .foregroundStyle(.secondary)
       }
-    } icon: {
-      Image(systemName: "eye.slash")
-        .foregroundStyle(.secondary)
+      .accessibilityElement(children: .combine)
+
+      if let onViewAnyway {
+        Button("View Anyway", systemImage: "eye", action: onViewAnyway)
+          .buttonStyle(.bordered)
+          .accessibilityHint("Shows this post without changing sensitive-content settings")
+      }
     }
     .frame(maxWidth: .infinity, alignment: .leading)
     .padding(.vertical, 8)
-    .accessibilityElement(children: .combine)
   }
 }
 

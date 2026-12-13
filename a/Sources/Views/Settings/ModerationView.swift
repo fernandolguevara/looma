@@ -335,7 +335,7 @@ struct OfficialRecommendedRelaysView: View {
   }
 
   private func publish() {
-    guard let privateKeyHex = keys.selectedPrivateKeyHex, !isPublishing else {
+    guard keys.selectedPrivateKeyHex != nil, !isPublishing else {
       EfimerousManager.shared.showMessage("Select the a social media owner key")
       return
     }
@@ -343,6 +343,7 @@ struct OfficialRecommendedRelaysView: View {
     isPublishing = true
     Task { @MainActor in
       defer { isPublishing = false }
+      guard let privateKeyHex = await keys.authorizedPrivateKey(for: .moderation) else { return }
       do {
         let event = try OfficialRecommendedRelayPolicy.signedEvent(
           recommendations: recommendations,
@@ -521,7 +522,10 @@ private struct ModerationEvidenceSection: View {
 
   private func recover() async {
     let identity = keys.selectedKey
-    guard let signingKey = keys.selectedPrivateKeyHex else { recovering = false; return }
+    guard let signingKey = await keys.authorizedPrivateKey(for: .moderation) else {
+      recovering = false
+      return
+    }
     defer { recovering = false }
     do {
       let event = await AuthorOutboxLookup.fetchEvent(
@@ -627,7 +631,7 @@ private struct ModerationDecisionForm: View {
   }
 
   private func submit() async {
-    guard let key = keys.selectedPrivateKeyHex else { return }
+    guard let key = await keys.authorizedPrivateKey(for: .moderation) else { return }
     let identity = keys.selectedPublicKeyHex
     let principal = isOwner
     submitting = true
@@ -696,13 +700,14 @@ private struct ModerationReturnReviewForm: View {
   }
 
   private func submit() async {
+    guard let key = await keys.authorizedPrivateKey(for: .moderation) else { return }
     submitting = true
     defer { submitting = false }
     let identity = keys.selectedPublicKeyHex
     do {
       let body = try JSONEncoder().encode(["reviewID": review.id, "reason": reason])
       let _: ModerationAcknowledgement = try await moderation.client.request(
-        "admin/reports/\(review.reportId)/return-review", privateKey: keys.selectedPrivateKeyHex, method: "POST", body: body
+        "admin/reports/\(review.reportId)/return-review", privateKey: key, method: "POST", body: body
       )
       guard !Task.isCancelled, identity == keys.selectedPublicKeyHex else { return }
       await reload()
@@ -740,7 +745,7 @@ private struct ModerationOfficialMessagesView: View {
   }
 
   private func send(_ notification: ModerationOfficialNotification, reload: () async -> Void) async {
-    guard let key = keys.selectedPrivateKeyHex else { return }
+    guard let key = await keys.authorizedPrivateKey(for: .moderation) else { return }
     let identity = keys.selectedPublicKeyHex
     sending = true
     defer { sending = false }
@@ -845,12 +850,13 @@ private struct ModerationRoleForm: View {
       error = "Enter a valid public key."
       return
     }
+    guard let key = await keys.authorizedPrivateKey(for: .moderation) else { return }
     submitting = true
     defer { submitting = false }
     do {
       let body = try JSONEncoder().encode(["role": role == "revoke" ? nil : role])
       let _: ModerationAcknowledgement = try await moderation.client.request(
-        "admin/roles/\(target)", privateKey: keys.selectedPrivateKeyHex, method: "PUT", body: body
+        "admin/roles/\(target)", privateKey: key, method: "PUT", body: body
       )
       await reload()
       dismiss()
@@ -932,16 +938,17 @@ struct ModerationAppealForm: View {
   }
 
   private func submit() async {
+    guard let key = await keys.authorizedPrivateKey(for: .moderation) else { return }
     let identity = keys.selectedPublicKeyHex
     submitting = true
     defer { submitting = false }
     do {
       let body = try JSONEncoder().encode(["reportID": reportID, "context": context])
       let _: ModerationAcknowledgement = try await moderation.client.request(
-        "appeals", privateKey: keys.selectedPrivateKeyHex, method: "POST", body: body
+        "appeals", privateKey: key, method: "POST", body: body
       )
       guard keys.selectedPublicKeyHex == identity else { return }
-      await moderation.refreshAccountStatus(publicKey: identity, privateKey: keys.selectedPrivateKeyHex, force: true)
+      await moderation.refreshAccountStatus(publicKey: identity, privateKey: key, force: true)
       await reload()
       dismiss()
     } catch { self.error = error.localizedDescription }
@@ -1017,7 +1024,10 @@ struct ModerationReportView: View {
 
   private func loadEvidence() {
     guard let threadTarget else { return }
-    let repository = NostrThreadRepository(nostrData: nostrData)
+    let repository = NostrThreadRepository(
+      nostrData: nostrData,
+      allowsExternalRelayReads: !keys.requiresAuthenticationForExternalRelayReads
+    )
     if let raw = repository.cachedFocusedItem(for: threadTarget)?.rawEventJSON {
       evidence = try? JSONDecoder().decode(Event.self, from: Data(raw.utf8))
     }
@@ -1033,7 +1043,7 @@ struct ModerationReportView: View {
 
   private func submit() async {
     let identity = keys.selectedKey
-    guard let key = keys.selectedPrivateKeyHex else { return }
+    guard let key = await keys.authorizedPrivateKey(for: .publicReport) else { return }
     submitting = true
     defer { submitting = false }
     do {

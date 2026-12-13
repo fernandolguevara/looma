@@ -696,7 +696,9 @@ extension RootView {
       }
     case .relays:
       appNavigationStack {
-        RelayManager()
+        RelayChangesAccessGate {
+          RelayManager()
+        }
       }
     case .settings:
       appNavigationStack {
@@ -955,7 +957,17 @@ extension RootView {
     case .qr(let publicKey):
       QRView(publicKey: publicKey)
     case .editProfile(let publicKey):
-      EditProfileView(publicKey: publicKey)
+      if keyManager.canSignWithSelectedIdentity,
+        keyManager.selectedPublicKeyHex == publicKey
+      {
+        EditProfileView(publicKey: publicKey)
+      } else {
+        ContentUnavailableView(
+          "Private Key Required",
+          systemImage: "eye",
+          description: Text("This account is read-only and cannot edit its profile.")
+        )
+      }
     case .chat(let publicKey):
       ChatView(publicKey: publicKey)
     case .event(let reference):
@@ -973,11 +985,17 @@ extension RootView {
     case .keyDetail(let key):
       KeyDetailView(key: key)
     case .relays:
-      RelayManager()
+      RelayChangesAccessGate {
+        RelayManager()
+      }
     case .relayDetail(let relayID):
-      RelayDetailView(relayID: relayID)
+      RelayChangesAccessGate {
+        RelayDetailView(relayID: relayID)
+      }
     case .settings:
       SettingsView()
+    case .signingActionSettings:
+      SigningActionSettingsGate()
     case .mediaUpload:
       MediaUploadSettingsView()
     case .search:

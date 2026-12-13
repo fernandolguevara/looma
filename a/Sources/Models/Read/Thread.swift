@@ -973,11 +973,21 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
   private static let maximumCachedThreadEvents = 1_000
   private static let maximumSummarizedReplies = 600
   private let nostrData: NostrData
+  private(set) var allowsExternalRelayReads: Bool
   private let rawPageSize = 40
   private let maximumScansPerPage = 3
 
-  init(nostrData: NostrData) {
+  init(nostrData: NostrData, allowsExternalRelayReads: Bool) {
     self.nostrData = nostrData
+    self.allowsExternalRelayReads = allowsExternalRelayReads
+  }
+
+  func allowExternalRelayReadsForCurrentScreen() {
+    allowsExternalRelayReads = true
+  }
+
+  func setAllowsExternalRelayReads(_ value: Bool) {
+    allowsExternalRelayReads = value
   }
 
   func cachedFocusedItem(for target: ThreadTarget) -> ThreadItem? {
@@ -1138,6 +1148,10 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
       }
       Task { @MainActor [weak self] in
         guard let self else { return }
+        guard self.allowsExternalRelayReads else {
+          completion(.success(nil))
+          return
+        }
         let event = await AuthorOutboxLookup.fetchEvent(
           id: eventID,
           authorPublicKey: target.focused.publicKey,

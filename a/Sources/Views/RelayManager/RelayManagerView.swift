@@ -921,6 +921,25 @@ struct RelayDetailView: View {
   }
 }
 
+struct RelayChangesAccessGate<Content: View>: View {
+  let content: Content
+
+  init(@ViewBuilder content: () -> Content) {
+    self.content = content()
+  }
+
+  var body: some View {
+    SigningActionAccessGate(
+      action: .relayChanges,
+      title: "Unlock Relay Changes",
+      message: "Authenticate before viewing or changing this account's relay configuration.",
+      navigationTitle: "Relays"
+    ) {
+      content
+    }
+  }
+}
+
 struct RelayManager: View {
   @EnvironmentObject private var keyManager: KeyManager
   @EnvironmentObject private var nostrData: NostrData
@@ -1196,7 +1215,7 @@ struct RelayManager: View {
   }
 
   private func publishRelayLists() {
-    guard let privateKeyHex = keyManager.selectedPrivateKeyHex,
+    guard keyManager.selectedPrivateKeyHex != nil,
       let publicKey = keyManager.publicKeyHex(for: keyManager.selectedKey),
       !isPublishingLists
     else {
@@ -1207,8 +1226,11 @@ struct RelayManager: View {
     }
 
     isPublishingLists = true
-    Task {
+    Task { @MainActor in
       defer { isPublishingLists = false }
+      guard let privateKeyHex = await keyManager.authorizedPrivateKey(for: .relayChanges) else {
+        return
+      }
       do {
         try await PublishedRelayListCoordinator.shared.publishAdvertisedLists(
           privateKeyHex: privateKeyHex,

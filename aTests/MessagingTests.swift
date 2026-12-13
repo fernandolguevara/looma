@@ -710,6 +710,15 @@ final class MessagingTests: XCTestCase {
     )
   }
 
+  func testPageSwipeNeedsAMoreClearlySidewaysMovementThanSeeking() {
+    let slightlySideways = CGSize(width: 14, height: 10)
+    XCTAssertEqual(HorizontalPanPolicy.seek.direction(for: slightlySideways), .horizontal)
+    XCTAssertEqual(HorizontalPanPolicy.pageSwipe.direction(for: slightlySideways), .vertical)
+    XCTAssertEqual(HorizontalPanPolicy.pageSwipe.direction(for: CGSize(width: -40, height: 10)), .horizontal)
+    XCTAssertTrue(HorizontalPanPolicy.pageSwipe.cancelsTouchesInView)
+    XCTAssertFalse(HorizontalPanPolicy.seek.cancelsTouchesInView)
+  }
+
   func testVoiceMessageDurationUsesMinuteClockFormatting() {
     XCTAssertEqual(VoiceMessageRecordingPolicy.durationString(0), "0:00")
     XCTAssertEqual(VoiceMessageRecordingPolicy.durationString(9.9), "0:09")

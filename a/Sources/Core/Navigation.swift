@@ -61,6 +61,7 @@ final class AppNavigation: ObservableObject {
     case relays
     case relayDetail(relayID: String)
     case settings
+    case signingActionSettings
     case mediaUpload
     case search
     /// The Search reel of `source`, starting at one video note.
@@ -155,6 +156,7 @@ final class AppNavigation: ObservableObject {
       case .relays: return "relays"
       case .relayDetail: return "relay-detail"
       case .settings: return "settings"
+      case .signingActionSettings: return "signing-action-settings"
       case .mediaUpload: return "media-upload"
       case .search: return "search"
       case .videoReel: return "video-reel"

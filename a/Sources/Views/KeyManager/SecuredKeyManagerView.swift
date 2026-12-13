@@ -35,7 +35,8 @@ struct KeyManagerSecuredView: View {
     KeyAccessGate(
       title: "Unlock Keys",
       message: "Use Face ID, Touch ID, or your device passcode to manage saved keys.",
-      reason: "Unlock saved keys."
+      reason: "Unlock saved keys.",
+      navigationTitle: "Keys"
     ) {
       KeyManagerView()
     }
@@ -46,6 +47,7 @@ struct KeyAccessGate<Content: View>: View {
   let title: String
   let message: String
   let reason: String
+  let navigationTitle: String
   let content: Content
 
   @Environment(\.scenePhase) private var scenePhase
@@ -57,11 +59,13 @@ struct KeyAccessGate<Content: View>: View {
     title: String,
     message: String,
     reason: String,
+    navigationTitle: String,
     @ViewBuilder content: () -> Content
   ) {
     self.title = title
     self.message = message
     self.reason = reason
+    self.navigationTitle = navigationTitle
     self.content = content()
   }
 
@@ -122,7 +126,7 @@ struct KeyAccessGate<Content: View>: View {
     }
     .padding(28)
     .frame(maxWidth: .infinity, maxHeight: .infinity)
-    .navigationTitle("Keys")
+    .navigationTitle(navigationTitle)
     .navigationBarTitleDisplayMode(.inline)
   }
 
@@ -146,5 +150,105 @@ struct KeyAccessGate<Content: View>: View {
         authenticationMessage = didAuthenticate ? nil : "Authentication was canceled."
       }
     }
+  }
+}
+
+/// Protects an account-scoped editor with the policy of one signing action.
+/// Unlike a one-off signing prompt, this creates a transient KeyManager grant
+/// so child screens and the eventual save can share the same authentication.
+struct SigningActionAccessGate<Content: View>: View {
+  let action: SigningAction
+  let title: String
+  let message: String
+  let navigationTitle: String
+  let content: Content
+
+  @EnvironmentObject private var keyManager: KeyManager
+  @Environment(\.scenePhase) private var scenePhase
+  @State private var isAuthenticating = false
+  @State private var authenticationMessage: String?
+
+  init(
+    action: SigningAction,
+    title: String,
+    message: String,
+    navigationTitle: String,
+    @ViewBuilder content: () -> Content
+  ) {
+    self.action = action
+    self.title = title
+    self.message = message
+    self.navigationTitle = navigationTitle
+    self.content = content()
+  }
+
+  var body: some View {
+    Group {
+      if keyManager.hasAuthorizedAccess(for: action) {
+        content
+      } else {
+        lockedView
+      }
+    }
+    .task(id: authenticationContext) {
+      guard scenePhase == .active,
+        !keyManager.hasAuthorizedAccess(for: action)
+      else {
+        return
+      }
+      await authenticate()
+    }
+    .onChange(of: scenePhase) { _, phase in
+      if phase == .background {
+        keyManager.clearAuthorizedAccess(for: action)
+      }
+    }
+  }
+
+  private var authenticationContext: String {
+    "\(keyManager.selectedPublicKeyHex ?? "none"):\(keyManager.requiresAuthentication(for: action)):\(scenePhase == .active)"
+  }
+
+  private var lockedView: some View {
+    ContentUnavailableView {
+      Label(title, systemImage: "lock.shield")
+    } description: {
+      Text(message)
+    } actions: {
+      if isAuthenticating {
+        ProgressView("Unlocking")
+      } else {
+        Button("Unlock", action: requestAuthentication)
+          .buttonStyle(.borderedProminent)
+          .disabled(!KeyAccessAuthenticator.isAvailable)
+      }
+
+      if let authenticationMessage {
+        Text(authenticationMessage)
+          .font(.footnote)
+          .foregroundStyle(.secondary)
+      }
+    }
+    .navigationTitle(navigationTitle)
+    .navigationBarTitleDisplayMode(.inline)
+  }
+
+  private func requestAuthentication() {
+    Task { await authenticate() }
+  }
+
+  @MainActor
+  private func authenticate() async {
+    guard !isAuthenticating,
+      !keyManager.hasAuthorizedAccess(for: action)
+    else {
+      return
+    }
+
+    isAuthenticating = true
+    authenticationMessage = nil
+    let didAuthenticate = await keyManager.authorizeAccess(for: action)
+    isAuthenticating = false
+    authenticationMessage = didAuthenticate ? nil : "Authentication was canceled."
   }
 }

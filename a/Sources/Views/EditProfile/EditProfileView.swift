@@ -597,19 +597,25 @@ struct EditProfileView: View {
   private func saveProfile() async {
     guard canSave else { return }
 
-    guard let privateKeyHex = keyManager.selectedPrivateKeyHex else {
+    guard keyManager.selectedPrivateKeyHex != nil else {
       EfimerousManager.shared.showMessage("Private key required")
+      return
+    }
+
+    isSaving = true
+    guard let privateKeyHex = await keyManager.authorizedPrivateKey(for: .editProfile) else {
+      isSaving = false
       return
     }
 
     let relayUrls = selectedRelayURLs()
     guard !relayUrls.isEmpty else {
+      isSaving = false
       EfimerousManager.shared.showMessage("Select at least one relay")
       return
     }
 
     do {
-      isSaving = true
       let name = normalizedUsername
       let about = normalizedAbout
       let nip05 = normalizedNIP05

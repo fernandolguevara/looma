@@ -225,11 +225,8 @@ struct ChatView: View {
     return privkey_to_pubkey(privkey: privateKeyHex)
   }
 
-  private var currentSender: DirectMessageSender? {
-    DirectMessageSender(
-      privateKeyHex: keyManager.selectedPrivateKeyHex,
-      relayURLs: activeRelayURLs()
-    )
+  private func sender(privateKeyHex: String?) -> DirectMessageSender? {
+    DirectMessageSender(privateKeyHex: privateKeyHex, relayURLs: activeRelayURLs())
   }
 
   private var conversationScopeID: String {
@@ -633,19 +630,28 @@ struct ChatView: View {
       return
     }
 
-    guard let sender = currentSender else {
+    guard keyManager.selectedPrivateKeyHex != nil else {
       ComposerAttachmentFileStore.remove(attachment.sourceURL)
       keyManager.requestSigningKey { showKeyGenerator = true }
       return
     }
 
-    do {
-      try outbox.sendAttachments([attachment], to: publicKey, from: sender)
-      deliveryNotice = nil
-      UIImpactFeedbackGenerator(style: .light).impactOccurred()
-    } catch {
-      ComposerAttachmentFileStore.remove(attachment.sourceURL)
-      deliveryNotice = DirectMessageOutbox.userFacingMessage(for: error)
+    Task { @MainActor in
+      guard let privateKeyHex = await keyManager.authorizedPrivateKey(for: .newMessage),
+        let authorizedSender = sender(privateKeyHex: privateKeyHex)
+      else {
+        ComposerAttachmentFileStore.remove(attachment.sourceURL)
+        return
+      }
+
+      do {
+        try outbox.sendAttachments([attachment], to: publicKey, from: authorizedSender)
+        deliveryNotice = nil
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+      } catch {
+        ComposerAttachmentFileStore.remove(attachment.sourceURL)
+        deliveryNotice = DirectMessageOutbox.userFacingMessage(for: error)
+      }
     }
   }
 
@@ -682,11 +688,24 @@ struct ChatView: View {
   private func sendMessage() {
     guard canSend else { return }
 
-    guard let sender = currentSender else {
+    guard keyManager.selectedPrivateKeyHex != nil else {
       keyManager.requestSigningKey { showKeyGenerator = true }
       return
     }
 
+    Task { @MainActor in
+      guard let privateKeyHex = await keyManager.authorizedPrivateKey(for: .newMessage),
+        let authorizedSender = sender(privateKeyHex: privateKeyHex),
+        canSend
+      else {
+        return
+      }
+      sendMessage(from: authorizedSender)
+    }
+  }
+
+  @MainActor
+  private func sendMessage(from sender: DirectMessageSender) {
     let content = trimmedMessage
     let pendingAttachments = attachments
     deliveryNotice = nil
@@ -716,15 +735,26 @@ struct ChatView: View {
 
   @MainActor
   private func retryFailedMessage(_ failedMessage: ChatMessage) {
-    guard failedMessage.deliveryState == .failed,
-      let sender = currentSender,
-      failedMessage.authorPublicKey == sender.publicKey
-    else {
+    guard failedMessage.deliveryState == .failed else {
       return
     }
 
-    deliveryNotice = nil
-    outbox.retry(messageID: failedMessage.id, from: sender)
+    guard keyManager.selectedPrivateKeyHex != nil else {
+      keyManager.requestSigningKey { showKeyGenerator = true }
+      return
+    }
+
+    Task { @MainActor in
+      guard let privateKeyHex = await keyManager.authorizedPrivateKey(for: .newMessage),
+        let authorizedSender = sender(privateKeyHex: privateKeyHex),
+        failedMessage.authorPublicKey == authorizedSender.publicKey
+      else {
+        return
+      }
+
+      deliveryNotice = nil
+      outbox.retry(messageID: failedMessage.id, from: authorizedSender)
+    }
   }
 
   @MainActor
@@ -744,12 +774,26 @@ struct ChatView: View {
   }
 
   private func unblockPeer() {
+    guard keyManager.selectedPrivateKeyHex != nil else {
+      performUnblockPeer(privateKeyHex: nil)
+      return
+    }
+
+    Task { @MainActor in
+      guard let privateKeyHex = await keyManager.authorizedPrivateKey(for: .blockList) else {
+        return
+      }
+      performUnblockPeer(privateKeyHex: privateKeyHex)
+    }
+  }
+
+  private func performUnblockPeer(privateKeyHex: String?) {
     guard contentSafety.unblock(publicKey) else { return }
 
     NostrModerationService().reconcileAndPublishMuteList(
       mutation: .unblock(publicKey),
       localBlockedPublicKeys: contentSafety.blockedPublicKeys,
-      privateKeyHex: keyManager.selectedPrivateKeyHex,
+      privateKeyHex: privateKeyHex,
       nostrData: nostrData,
       relayURLs: nostrData.storedRelays.activeRelayAddresses.compactMap(URL.init(string:))
     ) { result in

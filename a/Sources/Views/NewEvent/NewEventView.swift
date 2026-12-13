@@ -985,10 +985,15 @@ struct NewEventView: View {
             "POST tapped textChars=\(trimmedEventContent.count) attachments=\(attachments.count) kinds=\(attachments.map { $0.kind.rawValue }.joined(separator: ","))"
         )
 
-        guard let privateKeyHex = keyManager.selectedPrivateKeyHex else {
+        guard keyManager.selectedPrivateKeyHex != nil else {
             let message = "Save a private key before posting."
             MediaUploadDebug.log(attemptID, "POST aborted reason=missing-private-key")
             presentComposerAlert(title: "Couldn't Post", message: message)
+            return
+        }
+
+        guard let privateKeyHex = await keyManager.authorizedPrivateKey(for: .newPost) else {
+            MediaUploadDebug.log(attemptID, "POST aborted reason=authentication")
             return
         }
 

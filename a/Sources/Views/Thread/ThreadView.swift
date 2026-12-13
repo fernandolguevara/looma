@@ -24,6 +24,8 @@ struct ThreadView: View {
   @State private var isImportingAttachments = false
   @State private var postingStatus: String?
   @State private var postTask: Task<Void, Never>?
+  @State private var externalRelayAccess: ThreadExternalRelayAccess = .checking
+  @State private var isAuthorizingExternalRelay = false
   @ObservedObject private var fileCloudProviders = FileCloudProviderStore.shared
 
   init(target: ThreadTarget) {
@@ -89,10 +91,8 @@ struct ThreadView: View {
         nostrData: nostrData
       )
     }
-    .onAppear {
-      let repository = repository ?? NostrThreadRepository(nostrData: nostrData)
-      self.repository = repository
-      controller.start(repository: repository)
+    .task(id: externalRelayPrivacyTaskID) {
+      await prepareThreadAccess()
     }
     .onDisappear {
       controller.cancel()
@@ -167,10 +167,19 @@ struct ThreadView: View {
     if controller.target.focused.eventID == nil {
       return .external(query: controller.target.focused.parentQueryValue)
     }
+    switch externalRelayAccess {
+    case .checking:
+      return .loading
+    case .authorizationRequired(let relayURLs):
+      return .externalRelayAuthorization(relayURLs)
+    case .allowed:
+      break
+    }
     return .unavailable(canRetry: controller.errorMessage != nil)
   }
 
   private var repliesFooter: ThreadRepliesFooter {
+    guard externalRelayAccess == .allowed else { return .end }
     if visibleReplies.isEmpty {
       if controller.isLoadingInitialReplies {
         return .loadingInitial
@@ -249,6 +258,17 @@ struct ThreadView: View {
     case .external(let query):
       externalTargetHeader(query: query)
         .padding(.horizontal, 16)
+    case .externalRelayAuthorization(let relayURLs):
+      Button(action: authorizeExternalRelayRead) {
+        ExternalRelayApprovalCard(
+          relayURLs: relayURLs,
+          isAuthenticating: isAuthorizingExternalRelay
+        )
+        .embedCard()
+      }
+      .buttonStyle(.plain)
+      .disabled(isAuthorizingExternalRelay)
+      .padding(.horizontal, 16)
     case .unavailable(let canRetry):
       Group {
         ContentUnavailableView(
@@ -267,6 +287,60 @@ struct ThreadView: View {
         }
       }
       .padding(.horizontal, 16)
+    }
+  }
+
+  private var externalRelayPrivacyTaskID: String {
+    "\(controller.target.focused.canonicalKey):\(keyManager.selectedPublicKeyHex ?? "none"):\(keyManager.requiresAuthenticationForExternalRelayReads)"
+  }
+
+  @MainActor
+  private func prepareThreadAccess() async {
+    controller.cancel()
+    externalRelayAccess = .checking
+
+    let requiresAuthentication = keyManager.requiresAuthenticationForExternalRelayReads
+    let repository = NostrThreadRepository(
+      nostrData: nostrData,
+      allowsExternalRelayReads: !requiresAuthentication
+    )
+    self.repository = repository
+
+    if !requiresAuthentication || repository.cachedFocusedItem(for: controller.target) != nil {
+      externalRelayAccess = .allowed
+      controller.start(repository: repository)
+      return
+    }
+
+    let activeRelayURLs = nostrData.storedRelays.activeRelayAddresses.compactMap(URL.init(string:))
+    let plan = await AuthorOutboxLookup.relayReadPlan(
+      authorPublicKey: controller.target.focused.publicKey,
+      hintRelayURLs: controller.target.focused.relayHints.compactMap(
+        PublishedRelayListPolicy.normalizedRelayURL
+      ),
+      trustedRelayURLs: activeRelayURLs,
+      discoveryRelayURLs: activeRelayURLs,
+      modelContainer: nostrData.modelContainer
+    )
+    guard !Task.isCancelled else { return }
+
+    if plan.externalRelayURLs.isEmpty {
+      externalRelayAccess = .allowed
+      controller.start(repository: repository)
+    } else {
+      externalRelayAccess = .authorizationRequired(plan.externalRelayURLs)
+    }
+  }
+
+  private func authorizeExternalRelayRead() {
+    guard !isAuthorizingExternalRelay else { return }
+    isAuthorizingExternalRelay = true
+    Task { @MainActor in
+      defer { isAuthorizingExternalRelay = false }
+      guard await keyManager.authorizeExternalRelayRead(), let repository else { return }
+      repository.allowExternalRelayReadsForCurrentScreen()
+      externalRelayAccess = .allowed
+      controller.start(repository: repository)
     }
   }
 
@@ -488,12 +562,26 @@ struct ThreadView: View {
   }
 
   private func unblock(_ publicKey: String) {
+    guard keyManager.selectedPrivateKeyHex != nil else {
+      performUnblock(publicKey, privateKeyHex: nil)
+      return
+    }
+
+    Task { @MainActor in
+      guard let privateKeyHex = await keyManager.authorizedPrivateKey(for: .blockList) else {
+        return
+      }
+      performUnblock(publicKey, privateKeyHex: privateKeyHex)
+    }
+  }
+
+  private func performUnblock(_ publicKey: String, privateKeyHex: String?) {
     guard contentSafety.unblock(publicKey) else { return }
 
     NostrModerationService().reconcileAndPublishMuteList(
       mutation: .unblock(publicKey),
       localBlockedPublicKeys: contentSafety.blockedPublicKeys,
-      privateKeyHex: keyManager.selectedPrivateKeyHex,
+      privateKeyHex: privateKeyHex,
       nostrData: nostrData,
       relayURLs: activeRelayURLs
     ) { result in
@@ -511,8 +599,11 @@ struct ThreadView: View {
   @MainActor
   private func postReply() async {
     guard canPost else { return }
-    guard let privateKeyHex = keyManager.selectedPrivateKeyHex else {
+    guard keyManager.selectedPrivateKeyHex != nil else {
       keyManager.requestSigningKey { eventPresenter.sheet = .keyGenerator }
+      return
+    }
+    guard let privateKeyHex = await keyManager.authorizedPrivateKey(for: .reply) else {
       return
     }
     guard !replyRelayURLs.isEmpty else {
@@ -773,7 +864,14 @@ private enum ThreadFocusState: Equatable {
   case hidden(eventID: String)
   case loading
   case external(query: String)
+  case externalRelayAuthorization([URL])
   case unavailable(canRetry: Bool)
+}
+
+private enum ThreadExternalRelayAccess: Equatable {
+  case checking
+  case allowed
+  case authorizationRequired([URL])
 }
 
 /// Everything the header cell reads: the focused note and the notes above it.

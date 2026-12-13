@@ -2,6 +2,7 @@
 
 import Kingfisher
 import SDWebImageSwiftUI
+import SwiftData
 import SwiftUI
 
 // MARK: - Settings View
@@ -26,6 +27,12 @@ struct SettingsView: View {
 
   var body: some View {
     List {
+
+      Section {
+        SelectedSettingsAccountRow()
+      } header: {
+        Text("Account")
+      }
 
       // Accessibility selection
       Section(header: Text("App Font Size")) {
@@ -108,6 +115,16 @@ struct SettingsView: View {
 
         NavigationLink(value: AppNavigation.Route.safety) {
           Label("Blocked & Hidden", systemImage: "hand.raised")
+        }
+      }
+
+      if keyManager.selectedPublicKeyHex != nil {
+        Section {
+          NavigationLink(value: AppNavigation.Route.signingActionSettings) {
+            Label("Advanced", systemImage: "gearshape.2")
+          }
+        } footer: {
+          Text("Advanced settings apply only to the selected account.")
         }
       }
 
@@ -417,6 +434,150 @@ struct SettingsView: View {
   }
 }
 
+/// Advanced account settings, behind device-owner authentication. A keypair
+/// configures which signing actions authenticate; every account, read-only
+/// included, configures relay read privacy, since reading also reveals the
+/// device's IP address to a relay.
+struct SigningActionSettingsGate: View {
+  @EnvironmentObject private var keyManager: KeyManager
+
+  @ViewBuilder
+  var body: some View {
+    if keyManager.selectedPublicKeyHex != nil {
+      KeyAccessGate(
+        title: "Unlock Advanced Settings",
+        message: "Authenticate before changing this account's security settings.",
+        reason: "Change this account's security settings.",
+        navigationTitle: "Advanced"
+      ) {
+        SigningActionSettingsView()
+      }
+    } else {
+      ContentUnavailableView(
+        "No Account Selected",
+        systemImage: "person.crop.circle.badge.questionmark",
+        description: Text("Add or select an account to change its settings.")
+      )
+      .navigationTitle("Advanced")
+      .navigationBarTitleDisplayMode(.inline)
+    }
+  }
+}
+
+private struct SigningActionSettingsView: View {
+  @EnvironmentObject private var keyManager: KeyManager
+
+  var body: some View {
+    List {
+      Section {
+        SelectedSettingsAccountRow()
+      } header: {
+        Text("Selected Account")
+      }
+
+      if keyManager.canSignWithSelectedIdentity {
+        Section {
+          ForEach(SigningAction.allCases) { action in
+            Toggle(isOn: authenticationBinding(for: action)) {
+              Label(action.title, systemImage: action.systemImage)
+            }
+            .disabled(!KeyAccessAuthenticator.isAvailable)
+          }
+        } header: {
+          Text("Require Authentication")
+        } footer: {
+          Text(
+            KeyAccessAuthenticator.isAvailable
+              ? "When enabled, Face ID, Touch ID, or the device passcode is required before this account signs the action. These choices are stored separately for each keypair."
+              : "Set a device passcode to configure action authentication."
+          )
+        }
+      }
+
+      Section {
+        Toggle(
+          "External Relay Reads",
+          isOn: Binding(
+            get: { keyManager.requiresAuthenticationForExternalRelayReads },
+            set: { keyManager.setRequiresAuthenticationForExternalRelayReads($0) }
+          )
+        )
+        .disabled(!KeyAccessAuthenticator.isAvailable)
+      } header: {
+        Text("Relay Privacy")
+      } footer: {
+        Text(
+          "When enabled, an event that is unavailable on this account's configured relays waits for Face ID, Touch ID, or the device passcode before contacting a relay named by the link or the author's relay list. That relay can see your IP address and the event you request."
+        )
+      }
+    }
+    .navigationTitle("Advanced")
+    .navigationBarTitleDisplayMode(.inline)
+  }
+
+  private func authenticationBinding(for action: SigningAction) -> Binding<Bool> {
+    Binding(
+      get: { keyManager.requiresAuthentication(for: action) },
+      set: { keyManager.setRequiresAuthentication($0, for: action) }
+    )
+  }
+}
+
+private struct SelectedSettingsAccountRow: View {
+  @EnvironmentObject private var keyManager: KeyManager
+  @EnvironmentObject private var nostrData: NostrData
+  @Query private var profiles: [RUserProfile]
+
+  private var publicKey: String? { keyManager.selectedPublicKeyHex }
+
+  private var profile: RUserProfile? {
+    guard let publicKey else { return nil }
+    return profiles.first { $0.publicKey == publicKey }
+  }
+
+  private var displayName: String {
+    guard let name = profile?.name, name.isValidName() else { return "Anonymous" }
+    return name
+  }
+
+  var body: some View {
+    Group {
+      if let publicKey {
+        HStack(spacing: 12) {
+          AvatarView(
+            publicKey: publicKey,
+            url: profile?.avatarUrl,
+            size: 44,
+            animatesFallbackEyes: false
+          )
+
+          VStack(alignment: .leading, spacing: 3) {
+            Text(displayName)
+              .font(.body.weight(.semibold))
+              .lineLimit(1)
+
+            StoredKeyCaption(
+              access: keyManager.canSignWithSelectedIdentity ? "Private Key" : "Read-only",
+              npub: (bech32_pubkey(publicKey) ?? publicKey).accordionString(index: 8)
+            )
+          }
+        }
+        .padding(.vertical, 3)
+      } else {
+        Label("No account selected", systemImage: "person.crop.circle.badge.questionmark")
+          .foregroundStyle(.secondary)
+      }
+    }
+    .task(id: publicKey) {
+      guard let publicKey else { return }
+      ProfileMetadataHydrator.shared.requestMissingProfiles(
+        publicKeys: [publicKey],
+        nostrData: nostrData
+      )
+    }
+  }
+}
+
 struct SafetySettingsView: View {
   @EnvironmentObject private var contentSafety: ContentSafetyStore
   @EnvironmentObject private var keyManager: KeyManager
@@ -494,12 +655,26 @@ struct SafetySettingsView: View {
   }
 
   private func unblock(_ publicKey: String) {
+    guard keyManager.selectedPrivateKeyHex != nil else {
+      performUnblock(publicKey, privateKeyHex: nil)
+      return
+    }
+
+    Task { @MainActor in
+      guard let privateKeyHex = await keyManager.authorizedPrivateKey(for: .blockList) else {
+        return
+      }
+      performUnblock(publicKey, privateKeyHex: privateKeyHex)
+    }
+  }
+
+  private func performUnblock(_ publicKey: String, privateKeyHex: String?) {
     guard contentSafety.unblock(publicKey) else { return }
 
     NostrModerationService().reconcileAndPublishMuteList(
       mutation: .unblock(publicKey),
       localBlockedPublicKeys: contentSafety.blockedPublicKeys,
-      privateKeyHex: keyManager.selectedPrivateKeyHex,
+      privateKeyHex: privateKeyHex,
       nostrData: nostrData,
       relayURLs: activeRelayURLs
     ) { result in

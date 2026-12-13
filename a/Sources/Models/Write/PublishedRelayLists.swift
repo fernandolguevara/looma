@@ -1274,6 +1274,23 @@ enum NostrOneShotQuery {
 /// Outbox model (NIP-65) for reads this device's relays cannot answer: find the
 /// author's write relays from their kind 10002 and ask those directly, without
 /// adding them to the shared relay pool and its feed subscriptions.
+struct RelayReadPlan: Equatable, Sendable {
+  let trustedRelayURLs: [URL]
+  let externalRelayURLs: [URL]
+
+  var allRelayURLs: [URL] {
+    PublishedRelayListPolicy.uniqueURLs(trustedRelayURLs + externalRelayURLs)
+  }
+
+  static func classify(trustedRelayURLs: [URL], candidateRelayURLs: [URL]) -> RelayReadPlan {
+    let trusted = PublishedRelayListPolicy.uniqueURLs(trustedRelayURLs)
+    let trustedKeys = Set(trusted.map { $0.absoluteString.lowercased() })
+    let external = PublishedRelayListPolicy.uniqueURLs(candidateRelayURLs)
+      .filter { !trustedKeys.contains($0.absoluteString.lowercased()) }
+    return RelayReadPlan(trustedRelayURLs: trusted, externalRelayURLs: external)
+  }
+}
+
 enum AuthorOutboxLookup {
   static let maximumWriteRelays = 4
   private static let requestTimeout: TimeInterval = 8
@@ -1306,6 +1323,28 @@ enum AuthorOutboxLookup {
   }
 
   @MainActor
+  static func relayReadPlan(
+    authorPublicKey: String?,
+    hintRelayURLs: [URL],
+    trustedRelayURLs: [URL],
+    discoveryRelayURLs: [URL],
+    modelContainer: ModelContainer
+  ) async -> RelayReadPlan {
+    var candidates = Array(hintRelayURLs.prefix(maximumWriteRelays))
+    if let authorPublicKey {
+      candidates += await writeRelayURLs(
+        for: authorPublicKey,
+        discoveryRelayURLs: discoveryRelayURLs,
+        modelContainer: modelContainer
+      )
+    }
+    return RelayReadPlan.classify(
+      trustedRelayURLs: trustedRelayURLs,
+      candidateRelayURLs: candidates
+    )
+  }
+
+  @MainActor
   static func fetchEvent(
     id eventID: String,
     authorPublicKey: String?,
@@ -1315,15 +1354,14 @@ enum AuthorOutboxLookup {
     modelContainer: ModelContainer
   ) async -> Event? {
     let excluded = Set(excludingRelayURLs.map { $0.absoluteString.lowercased() })
-    var candidates = Array(hintRelayURLs.prefix(maximumWriteRelays))
-    if let authorPublicKey {
-      candidates += await writeRelayURLs(
-        for: authorPublicKey,
-        discoveryRelayURLs: discoveryRelayURLs,
-        modelContainer: modelContainer
-      )
-    }
-    let relays = PublishedRelayListPolicy.uniqueURLs(candidates)
+    let plan = await relayReadPlan(
+      authorPublicKey: authorPublicKey,
+      hintRelayURLs: hintRelayURLs,
+      trustedRelayURLs: excludingRelayURLs,
+      discoveryRelayURLs: discoveryRelayURLs,
+      modelContainer: modelContainer
+    )
+    let relays = plan.externalRelayURLs
       .filter { !excluded.contains($0.absoluteString.lowercased()) }
     guard !relays.isEmpty else { return nil }
 
@@ -1362,6 +1400,7 @@ struct AuthorOutboxRelayGroup: Equatable, Sendable {
 enum AuthorOutboxFeed {
   static let maximumRelayConnections = 8
   static let maximumWriteRelaysPerAuthor = 4
+  static let maximumAuthorsPerQuery = 160
   static let maximumDiscoveryRelays = 4
   static let discoveryAuthorChunkSize = 80
   static let discoveryRefreshInterval: TimeInterval = 60 * 10
@@ -1407,11 +1446,16 @@ enum AuthorOutboxFeed {
         if $0.value.count == $1.value.count { return $0.key < $1.key }
         return $0.value.count > $1.value.count
       }
-      .prefix(maximumRelayConnections)
       .compactMap { relayKey, authors in
         guard let relayURL = urlByKey[relayKey] else { return nil }
         return AuthorOutboxRelayGroup(relayURL: relayURL, authors: authors.sorted())
       }
+  }
+
+  static func authorChunks(_ authors: [String]) -> [[String]] {
+    stride(from: 0, to: authors.count, by: maximumAuthorsPerQuery).map { start in
+      Array(authors[start..<min(start + maximumAuthorsPerQuery, authors.count)])
+    }
   }
 
   @MainActor
@@ -1457,27 +1501,31 @@ enum AuthorOutboxFeed {
 
     let timestamp = until.map(Timestamp.init(date:))
     let events = await withTaskGroup(of: [Event].self) { group in
-      for relayGroup in groups {
+      var pendingGroups = groups.makeIterator()
+      for _ in 0..<min(maximumRelayConnections, groups.count) {
+        guard let relayGroup = pendingGroups.next() else { break }
         group.addTask {
-          let result = await NostrOneShotQuery.events(
-            matching: EventFilter(
-              authors: relayGroup.authors,
-              eventKinds: [.textNote, .custom(6)],
-              until: timestamp,
-              limit: limit
-            ),
-            from: relayGroup.relayURL,
-            timeout: requestTimeout
+          await fetchEvents(
+            for: relayGroup,
+            until: timestamp,
+            limit: limit
           )
-          let expectedAuthors = Set(relayGroup.authors)
-          return result.events.filter { expectedAuthors.contains($0.publicKey.lowercased()) }
         }
       }
 
       var eventsByID: [String: Event] = [:]
-      for await relayEvents in group {
+      while let relayEvents = await group.next() {
         for event in relayEvents {
           eventsByID[event.id] = event
+        }
+        if let relayGroup = pendingGroups.next() {
+          group.addTask {
+            await fetchEvents(
+              for: relayGroup,
+              until: timestamp,
+              limit: limit
+            )
+          }
         }
       }
       return Array(eventsByID.values)
@@ -1495,6 +1543,32 @@ enum AuthorOutboxFeed {
       FeedCursor(until: max(0, $0.createdAtTimestamp - 1))
     }
     return FeedPage(items: pageItems, cursor: cursor, exhausted: items.isEmpty)
+  }
+
+  private static func fetchEvents(
+    for relayGroup: AuthorOutboxRelayGroup,
+    until timestamp: Timestamp?,
+    limit: Int
+  ) async -> [Event] {
+    var eventsByID: [String: Event] = [:]
+    for authors in authorChunks(relayGroup.authors) {
+      guard !Task.isCancelled else { break }
+      let result = await NostrOneShotQuery.events(
+        matching: EventFilter(
+          authors: authors,
+          eventKinds: [.textNote, .custom(6)],
+          until: timestamp,
+          limit: limit
+        ),
+        from: relayGroup.relayURL,
+        timeout: requestTimeout
+      )
+      let expectedAuthors = Set(authors)
+      for event in result.events where expectedAuthors.contains(event.publicKey.lowercased()) {
+        eventsByID[event.id] = event
+      }
+    }
+    return Array(eventsByID.values)
   }
 
   @MainActor
@@ -1544,6 +1618,25 @@ enum AuthorOutboxFeed {
         modelContainer: modelContainer
       )
     }
+  }
+
+  @MainActor
+  static func prepareRelayListsIfNeeded(
+    authors: [String],
+    discoveryRelayURLs: [URL],
+    modelContainer: ModelContainer
+  ) async {
+    let availableAuthors = authors.filter {
+      !discoveryAuthorsInFlight.contains($0)
+    }
+    guard !availableAuthors.isEmpty else { return }
+    discoveryAuthorsInFlight.formUnion(availableAuthors)
+    defer { discoveryAuthorsInFlight.subtract(availableAuthors) }
+    await refreshRelayListsIfNeeded(
+      authors: availableAuthors,
+      discoveryRelayURLs: discoveryRelayURLs,
+      modelContainer: modelContainer
+    )
   }
 
   @MainActor
