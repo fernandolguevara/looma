@@ -8,7 +8,7 @@ An account following 2,000 people keeps all 2,000 in Crew. All 2,000 can contrib
 
 Crew shows the active account’s matching saved circle while checking freshness. On first use, it shows direct follows while the circle loads. When membership changes, the feed keeps the first surviving visible post at the same screen position. Switching accounts or sections starts at the first row.
 
-When people join Crew while the reading window is kept, their posts are filled in from now down to the oldest visible post: stored posts first, then relay pages until a relay reaches that post’s time or runs out. If the fill stops early, rows older than the covered range are dropped, so loading older posts restarts there instead of skipping the gap. People leaving Crew need no fill.
+When people join Crew while the reading window is kept, their posts are filled in from now down to the oldest visible post: stored posts first, then relay pages until a relay reaches that post’s time or runs out. If the fill stops early, rows older than the covered range are dropped, so loading older posts restarts there instead of skipping the gap. An empty page counts as the end only when the relays report exhaustion; a fill that returns nothing drops no row and is retried on the next Crew update. People leaving Crew need no fill.
 
 ### Crew settings
 

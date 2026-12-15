@@ -1760,6 +1760,52 @@ final class HomeFeedBackpressureTests: XCTestCase {
     XCTAssertEqual(merged.map(\.id), ["v1", "n1", "v2", "n2"])
   }
 
+  @MainActor
+  func testCrewGapFillTreatsOnlyAFloorOrExhaustedRelaysAsComplete() {
+    let floor = Date(timeIntervalSince1970: 500)
+    let cursor = FeedCursor(until: 699)
+
+    // Reaching the floor, or relays with nothing older, covers the range.
+    XCTAssertEqual(
+      HomeFeedController.crewGapStep(
+        after: FeedPage(items: [item("a", at: 400)], cursor: cursor, exhausted: false),
+        floor: floor
+      ),
+      .complete
+    )
+    XCTAssertEqual(
+      HomeFeedController.crewGapStep(
+        after: FeedPage(items: [], cursor: nil, exhausted: true),
+        floor: floor
+      ),
+      .complete
+    )
+    // A page above the floor with a cursor continues.
+    XCTAssertEqual(
+      HomeFeedController.crewGapStep(
+        after: FeedPage(items: [item("b", at: 700)], cursor: cursor, exhausted: false),
+        floor: floor
+      ),
+      .next(cursor)
+    )
+    // An empty page that did not reach the end (a timeout, no network) or a
+    // page without a cursor proves nothing about the range below it.
+    XCTAssertEqual(
+      HomeFeedController.crewGapStep(
+        after: FeedPage(items: [], cursor: nil, exhausted: false),
+        floor: floor
+      ),
+      .stopped
+    )
+    XCTAssertEqual(
+      HomeFeedController.crewGapStep(
+        after: FeedPage(items: [item("c", at: 700)], cursor: nil, exhausted: false),
+        floor: floor
+      ),
+      .stopped
+    )
+  }
+
   private func admit(
     _ eventID: String,
     at timestamp: Int64,

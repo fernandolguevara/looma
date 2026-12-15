@@ -967,6 +967,7 @@ final class RMessagingGiftWrapReceipt {
   var recipientPublicKey: String
   var createdAt: Date
   var rumorID: String?
+  var lastOpenAttemptVersion: Int?
   var relayURLsText: String
 
   init(
@@ -974,7 +975,8 @@ final class RMessagingGiftWrapReceipt {
     recipientPublicKey: String,
     createdAt: Date,
     rumorID: String?,
-    relayURLs: [String]
+    relayURLs: [String],
+    lastOpenAttemptVersion: Int? = nil
   ) {
     self.id = Self.receiptID(
       recipientPublicKey: recipientPublicKey,
@@ -984,6 +986,7 @@ final class RMessagingGiftWrapReceipt {
     self.recipientPublicKey = recipientPublicKey
     self.createdAt = createdAt
     self.rumorID = rumorID
+    self.lastOpenAttemptVersion = lastOpenAttemptVersion
     self.relayURLsText = Self.encodedRelayURLs(relayURLs)
   }
 

@@ -5,6 +5,10 @@
 - A verified NIP-17 sender copy with no other `p` recipient is a self-chat,
   whether the rumor tags its author or omits the author. A different author
   must still explicitly address the active account in the rumor.
+- A gift-wrap receipt records the opener version that processed it. A failed
+  wrap is retried at most once when that version changes, so newly supported
+  messages can be recovered after an upgrade without repeatedly decrypting a
+  permanently invalid wrap on every relay delivery.
 - Each relay owns its completion state and cursor for a subscription.
 - A page is complete only after the query's explicit completion condition,
   normally EOSE for every participating relay or a documented relay failure.
@@ -172,7 +176,11 @@ protection is enabled.
   posts from now down to the oldest visible row (stored posts, then relay
   pages until a relay reports the floor or exhaustion). If the fill stops
   early, drop rows older than the covered range so the older cursor restarts
-  there instead of skipping the gap.
+  there instead of skipping the gap. Only the floor or relays reporting
+  exhaustion complete a fill: an empty page that did not reach the end (a
+  timeout, no network) or a page without a cursor stops it. A fill that
+  returned nothing covers no range, so it drops no row and keeps the gap
+  recorded for the next Crew update.
 
 ## Outbox coverage
 
