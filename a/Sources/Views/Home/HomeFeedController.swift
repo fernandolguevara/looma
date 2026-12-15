@@ -1142,25 +1142,58 @@ final class HomeFeedController: ObservableObject {
       var fetched: [FeedItem] = []
       var cursor: FeedCursor?
       var complete = false
-      for _ in 0..<Self.maximumCrewGapPages {
+      pages: for _ in 0..<Self.maximumCrewGapPages {
         let page = cursor == nil
           ? await nostrData.fetchLatestFeedPage(scope: gapScope, limit: pageSize)
           : await nostrData.fetchOlderFeedPage(scope: gapScope, cursor: cursor, limit: pageSize)
         guard !Task.isCancelled else { return }
         fetched += page.items
-        let reachedFloor = page.items.contains { $0.createdAt < floor }
-        guard !page.exhausted, !reachedFloor, let next = page.cursor, !page.items.isEmpty else {
+        switch Self.crewGapStep(after: page, floor: floor) {
+        case .complete:
           complete = true
-          break
+          break pages
+        case .stopped:
+          break pages
+        case .next(let next):
+          cursor = next
         }
-        cursor = next
       }
-      let coveredThrough = complete ? nil : fetched.map(\.createdAt).min()
       guard let self, generation == self.feedGeneration else { return }
       self.crewGapTask = nil
+      guard complete || !fetched.isEmpty else {
+        // Nothing came back, so no range is covered and no row may be dropped.
+        // The gap stays recorded; the next Crew update fills it again.
+        self.logDebug("crew gap fill returned nothing; kept for the next update")
+        return
+      }
       self.crewGap = nil
-      self.applyCrewGap(fetched, floor: floor, coveredThrough: coveredThrough)
+      self.applyCrewGap(
+        fetched,
+        floor: floor,
+        coveredThrough: complete ? nil : fetched.map(\.createdAt).min()
+      )
     }
+  }
+
+  enum CrewGapStep: Equatable {
+    /// The page reached the window's floor, or the relays have nothing older.
+    case complete
+    /// The fill cannot tell what lies below this page: it came back empty
+    /// without reaching the end, or without a cursor to continue from.
+    case stopped
+    case next(FeedCursor)
+  }
+
+  /// What one relay page proves about the range a Crew gap fill must cover.
+  /// An empty page is not proof of an empty range unless the relays say they
+  /// are exhausted: a relay that timed out or the network being off also
+  /// return no rows.
+  static func crewGapStep(after page: FeedPage<FeedItem>, floor: Date) -> CrewGapStep {
+    if page.exhausted || page.items.contains(where: { $0.createdAt < floor }) {
+      return .complete
+    }
+    guard !page.items.isEmpty, let cursor = page.cursor else { return .stopped }
+    return .next(cursor)
   }
 
   private func applyCrewGap(_ items: [FeedItem], floor: Date, coveredThrough: Date?) {

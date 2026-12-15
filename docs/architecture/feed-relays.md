@@ -176,7 +176,11 @@ protection is enabled.
   posts from now down to the oldest visible row (stored posts, then relay
   pages until a relay reports the floor or exhaustion). If the fill stops
   early, drop rows older than the covered range so the older cursor restarts
-  there instead of skipping the gap.
+  there instead of skipping the gap. Only the floor or relays reporting
+  exhaustion complete a fill: an empty page that did not reach the end (a
+  timeout, no network) or a page without a cursor stops it. A fill that
+  returned nothing covers no range, so it drops no row and keeps the gap
+  recorded for the next Crew update.
 
 ## Outbox coverage
 
