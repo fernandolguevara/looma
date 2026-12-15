@@ -6686,7 +6686,9 @@ private final class EventInlineVideoController: ObservableObject {
         let asset = item.asset
         Task { [weak self] in
           let pictureFailure = await VideoTrackCheck.failure(in: asset)
-          await MainActor.run {
+          // Its own capture list, so the main-actor hop copies the weak
+          // reference instead of sharing the task's captured variable.
+          await MainActor.run { [weak self] in
             guard let self, self.loadedURL == url else { return }
             if let pictureFailure {
               self.fail(pictureFailure, url: url)

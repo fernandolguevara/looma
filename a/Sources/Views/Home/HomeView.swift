@@ -1778,7 +1778,7 @@ struct CrewSettingsContent: View {
               }
             }
           }
-          LabeledContent("Lists available") {
+          LabeledContent("Lists read") {
             if let snapshot {
               Text("\(snapshot.sources.count) of \(total)")
             } else {
@@ -1827,7 +1827,7 @@ struct CrewSettingsContent: View {
       } else if graph.failed {
         Label("Couldn’t update the circle. Try again.", systemImage: "exclamationmark.triangle")
       } else if let pending = graph.snapshot?.pending.count, pending > 0 {
-        Text("^[\(pending) follow list](inflect: true) awaiting refresh")
+        Text("^[\(pending) follow list](inflect: true) not confirmed yet")
       }
     } else {
       Text("Waiting for your follow list.")

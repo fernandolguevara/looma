@@ -182,19 +182,20 @@ actor CrewGraphStore {
         try Task.checkCancellation()
         refreshed += completed.count
         pending.subtract(completed)
-        if !completed.isEmpty {
-          let updated = ModelContext(container)
-          for list in try lists(Array(completed), in: updated, metadataOnly: true) {
-            sources[list.publicKey] = source(list)
-          }
+        // Read every requested list back: a confirmed one, and one received
+        // but not confirmed yet, which the ranking can already use.
+        let updated = ModelContext(container)
+        for list in try lists(stale, in: updated, metadataOnly: true) {
+          sources[list.publicKey] = source(list)
         }
       }
       await progress(start + authors.count)
     }
 
     try Task.checkCancellation()
-    let manualFailure = force && refreshed == 0
     let changed = previous?.sources.mapValues(\.version) != sources.mapValues(\.version)
+    // A manual pass failed only when it confirmed nothing and read nothing new.
+    let manualFailure = force && refreshed == 0 && !changed
     var snapshot: CrewSnapshot
     // Fewer stored lists than the saved ranking used keeps that ranking, unless
     // a surviving source changed or a manual pass refreshed something.
@@ -281,24 +282,36 @@ actor CrewGraphStore {
     }
     let result = await NIP02FollowListBatchFetcher.fetch(queries: queries, onSettled: onSettled)
     try Task.checkCancellation()
+    // Confirmed: every planned relay answered and the author's relays are known.
     let completed = result.completedPublicKeys.intersection(discovered)
-    guard !completed.isEmpty else { return [] }
+    // Received but not confirmed: used for the ranking now, without being
+    // marked checked, so the author stays pending until confirmed.
+    let unconfirmed = Set(result.receivedSnapshotsByPublicKey.keys)
+      .intersection(authors)
+      .subtracting(completed)
+    guard !completed.isEmpty || !unconfirmed.isEmpty else { return [] }
     let context = ModelContext(container)
-    let keys = Array(completed)
+    let keys = Array(completed.union(unconfirmed))
     let lists = try context.fetch(FetchDescriptor<RContactList>(
       predicate: #Predicate { keys.contains($0.publicKey) }
     ))
     let stored = Dictionary(uniqueKeysWithValues: lists.map { ($0.publicKey, $0) })
     let date = Date()
-    for key in completed {
+    for key in keys {
       let list = stored[key] ?? RContactList.createEmpty(withPublicKey: key)
       if stored[key] == nil { context.insert(list) }
-      if let snapshot = result.snapshotsByPublicKey[key] {
+      if completed.contains(key) {
+        if let snapshot = result.snapshotsByPublicKey[key] {
+          _ = list.applyFollowingSnapshot(
+            snapshot, refreshedAt: date, in: context, materializesProfiles: false
+          )
+        } else {
+          list.followingRefreshedAt = date
+        }
+      } else if let snapshot = result.receivedSnapshotsByPublicKey[key] {
         _ = list.applyFollowingSnapshot(
-          snapshot, refreshedAt: date, in: context, materializesProfiles: false
+          snapshot, refreshedAt: nil, in: context, materializesProfiles: false
         )
-      } else {
-        list.followingRefreshedAt = date
       }
     }
     try Task.checkCancellation()

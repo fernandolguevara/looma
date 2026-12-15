@@ -125,6 +125,12 @@
   hour. A regular refresh skips pending lists until their retry is due. Save
   the retry even if the first pass yields no usable lists. Full success clears
   the backoff. Offline time counts toward both deadlines.
+- A list is confirmed when every relay in its plan answered and the author's
+  relays are known. The newest list received from the relays that did answer
+  is stored and ranked at once, without being marked checked, so the source
+  stays pending until it is confirmed; a newer version found then replaces it.
+  A slow relay never discards a list that arrived. Settings shows these as
+  "Lists read" and "N follow lists not confirmed yet".
 - When membership, coverage and source versions are unchanged, reuse the ranking
   and its calculation time. Committed changes to active sources trigger one
   coalesced validation that reads stored lists only: it contacts no relay,
