@@ -357,6 +357,7 @@ private final class InMemorySecureKeyStore: SecureKeyStore {
   var refusedSetKeys: Set<String> = []
   var refusesAllSets = false
   var refusesDeletes = false
+  var refusedDeleteKeys: Set<String> = []
 
   var allKeys: [String] { Array(items.keys) }
 
@@ -369,7 +370,7 @@ private final class InMemorySecureKeyStore: SecureKeyStore {
   }
 
   func delete(_ key: String) -> Bool {
-    guard !refusesDeletes else { return false }
+    guard !refusesDeletes, !refusedDeleteKeys.contains(key) else { return false }
     items[key] = nil
     return true
   }
@@ -447,5 +448,51 @@ final class KeyManagerPersistenceTests: XCTestCase {
     XCTAssertFalse(manager.deleteKey(key))
     XCTAssertEqual(store.items[key], key)
     XCTAssertEqual(manager.storedKeys, [key])
+  }
+
+  func testDeleteAllRemovesEveryKeyAndTheIndex() throws {
+    let store = InMemorySecureKeyStore()
+    let manager = KeyManager(keychain: store)
+    XCTAssertTrue(manager.saveKey(try makeKey()))
+    XCTAssertTrue(manager.saveKey(try makeKey()))
+
+    XCTAssertTrue(manager.deleteAllKeys())
+    XCTAssertEqual(manager.storedKeys, [])
+    XCTAssertEqual(manager.selectedKey, "")
+    XCTAssertTrue(store.items.isEmpty)
+    XCTAssertEqual(KeyManager(keychain: store).storedKeys, [])
+  }
+
+  func testDeleteAllKeepsTheKeysTheKeychainRefusedToDelete() throws {
+    let store = InMemorySecureKeyStore()
+    let first = try makeKey()
+    let second = try makeKey()
+    let manager = KeyManager(keychain: store)
+    XCTAssertTrue(manager.saveKey(first))
+    XCTAssertTrue(manager.saveKey(second))
+
+    store.refusedDeleteKeys = [first]
+    XCTAssertFalse(manager.deleteAllKeys())
+    XCTAssertEqual(manager.storedKeys, [first])
+    XCTAssertEqual(manager.selectedKey, first)
+    XCTAssertNil(store.items[second])
+    XCTAssertEqual(KeyManager(keychain: store).storedKeys, [first])
+  }
+
+  func testIndexFailureDuringDeleteAllChangesNothing() throws {
+    let store = InMemorySecureKeyStore()
+    let first = try makeKey()
+    let second = try makeKey()
+    let manager = KeyManager(keychain: store)
+    XCTAssertTrue(manager.saveKey(first))
+    XCTAssertTrue(manager.saveKey(second))
+
+    store.refusedDeleteKeys = ["keys"]
+    XCTAssertFalse(manager.deleteAllKeys())
+    XCTAssertEqual(manager.storedKeys, [first, second])
+    XCTAssertEqual(manager.selectedKey, second)
+    XCTAssertEqual(store.items[first], first)
+    XCTAssertEqual(store.items[second], second)
+    XCTAssertEqual(KeyManager(keychain: store).storedKeys, [first, second])
   }
 }

@@ -14,7 +14,10 @@ private key and sign before consulting this owner.
   under the public key in UserDefaults.
 - A key is listed only after Keychain accepted both its item and the stored-key
   index. When Keychain refuses a write, `saveKey` and `deleteKey` return false
-  and leave the list unchanged, so a key never exists only in memory. Every
+  and leave the list unchanged, so a key never exists only in memory.
+  `deleteAllKeys` keeps listed every key Keychain refused to delete, and
+  changes nothing if the index cannot follow. Relay configuration and saved
+  Crew circles are removed only for accounts whose keys are gone. Every
   build, Mac Catalyst included, must carry the app's own
   `keychain-access-groups` entitlement (`a/a.entitlements`); without it the
   data protection keychain refuses every write.

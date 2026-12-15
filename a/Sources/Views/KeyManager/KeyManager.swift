@@ -210,20 +210,44 @@ class KeyManager: ObservableObject {
     normalizedKey(key) != nil
   }
 
-  /// Delete all keys from keychain and update de list
-  func deleteAllKeys() {
+  /// Delete every stored key from the keychain and the list. Returns false
+  /// when the keychain refuses any change: the keys it kept stay listed, and
+  /// if the index cannot follow, nothing changes at all.
+  @discardableResult
+  func deleteAllKeys() -> Bool {
     let previousSelectedKey = selectedKey
-    for key in storedKeys {
-      _ = keychain.delete(key)
+    let keys = storedKeys
+    let remainingKeys = keys.filter { !keychain.delete($0) }
+    let deletedKeys = keys.filter { !remainingKeys.contains($0) }
+
+    /// The index holds every stored key too, so it must drop the deleted ones.
+    /// If it cannot, restore their items so the index and the items agree.
+    let indexUpdated = remainingKeys.isEmpty
+      ? keychain.delete(Self.storedKeysIndexKey)
+      : persistStoredKeysIndex(remainingKeys)
+    guard indexUpdated else {
+      for key in deletedKeys {
+        _ = keychain.set(key, forKey: key)
+      }
+      return false
     }
-    _ = keychain.delete(Self.storedKeysIndexKey)
-    _ = keychain.delete(Self.selectedKeychainKey)
+
+    let updatedSelectedKey = remainingKeys.contains(selectedKey) ? selectedKey : remainingKeys.first ?? ""
+    /// The selection is a preference: `loadKeys` falls back to the first key.
+    if updatedSelectedKey.isEmpty {
+      _ = keychain.delete(Self.selectedKeychainKey)
+    } else {
+      _ = keychain.set(updatedSelectedKey, forKey: Self.selectedKeychainKey)
+    }
 
     objectWillChange.send()
-    storedKeys = []
-    pendingKeypair = generate_new_keypair()
-    setSelectedKey("")
+    storedKeys = remainingKeys
+    if remainingKeys.isEmpty {
+      pendingKeypair = generate_new_keypair()
+    }
+    setSelectedKey(updatedSelectedKey)
     logStateChange(action: "delete-all", previousSelectedKey: previousSelectedKey)
+    return remainingKeys.isEmpty
   }
 
   /// Delete a key from the keychain and the storedKeys published object array.

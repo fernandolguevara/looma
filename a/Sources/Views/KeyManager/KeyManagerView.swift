@@ -84,9 +84,7 @@ struct KeyManagerView: View {
         guard keyManager.storedKeys.contains(key) else { return }
         deleteStoredKey(key, keyManager: keyManager, nostrData: nostrData)
       case .all:
-        nostrData.storedRelays.deleteAllSnapshots()
-        nostrData.crewGraph.remove(owner: nil)
-        keyManager.deleteAllKeys()
+        deleteAllStoredKeys(keyManager: keyManager, nostrData: nostrData)
       }
     }
   }
@@ -144,6 +142,23 @@ private func deleteStoredKey(_ key: String, keyManager: KeyManager, nostrData: N
   if let owner, !keyManager.storedPublicKeyHexes.contains(owner) {
     nostrData.crewGraph.remove(owner: owner.lowercased())
   }
+}
+
+/// Deletes every stored key. Relay configuration and saved Crew circles go
+/// with them only for accounts whose keys are really gone; a refused Keychain
+/// change keeps those keys and their data, and says so.
+@MainActor
+private func deleteAllStoredKeys(keyManager: KeyManager, nostrData: NostrData) {
+  let owners = Set(keyManager.storedPublicKeyHexes)
+  guard keyManager.deleteAllKeys() else {
+    EfimerousManager.shared.showMessage("Could not delete all keys")
+    for owner in owners.subtracting(keyManager.storedPublicKeyHexes) {
+      nostrData.crewGraph.remove(owner: owner.lowercased())
+    }
+    return
+  }
+  nostrData.storedRelays.deleteAllSnapshots()
+  nostrData.crewGraph.remove(owner: nil)
 }
 
 private extension View {
