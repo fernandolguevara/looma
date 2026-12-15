@@ -398,8 +398,17 @@ struct KeyDetailView: View {
     Form {
       Section {
         VStack(spacing: 12) {
-          AvatarView(publicKey: publicKey, url: avatarURL, size: 112)
-            .padding(.top, 10)
+          // The account's own picture when it has one; otherwise the same 3D
+          // identity shown when the key was created or imported.
+          Group {
+            if let avatarURL {
+              AvatarView(publicKey: publicKey, url: avatarURL, size: 112)
+            } else {
+              KeyIdentityAvatar3DView(identity: publicKey, isPlaceholder: false)
+                .frame(width: 112, height: 112)
+            }
+          }
+          .padding(.top, 10)
 
           VStack(spacing: 4) {
             HStack(spacing: 5) {

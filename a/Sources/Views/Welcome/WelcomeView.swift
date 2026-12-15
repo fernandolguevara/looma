@@ -358,92 +358,83 @@ struct WelcomeView: View {
     .accessibilityAddTraits(isSelected ? .isSelected : [])
   }
 
+  /// One stage for both modes: the avatar keeps its place in the view tree
+  /// when the mode changes, so its 3D scene is not torn down and rebuilt.
   private var pendingIdentityView: some View {
-    Group {
+    VStack(spacing: 16) {
+      pendingIdentityAvatar
+        .frame(width: 84, height: 84)
+
       if identityMode == .generate {
-        VStack(spacing: 16) {
-          AvatarView(publicKey: generatedPublicKey, size: 84)
+        HStack(spacing: 8) {
+          Text(generatedPublicKey.accordionString(index: 12))
+            .font(.system(size: 18, weight: .semibold, design: .monospaced))
+            .foregroundStyle(.primary)
+            .lineLimit(1)
+            .minimumScaleFactor(0.7)
 
-          HStack(spacing: 8) {
-            Text(generatedPublicKey.accordionString(index: 12))
-              .font(.system(size: 18, weight: .semibold, design: .monospaced))
+          Button {
+            rotatePendingKey()
+          } label: {
+            Image(systemName: "arrow.clockwise")
+              .font(.body.weight(.semibold))
               .foregroundStyle(.primary)
-              .lineLimit(1)
-              .minimumScaleFactor(0.7)
-
-            Button {
-              rotatePendingKey()
-            } label: {
-              Image(systemName: "arrow.clockwise")
-                .font(.body.weight(.semibold))
-                .foregroundStyle(.primary)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Generate Another Key")
           }
-
-          Spacer(minLength: 0)
+          .buttonStyle(.plain)
+          .accessibilityLabel("Generate Another Key")
         }
-        .padding(.top, 36)
-        .padding(.horizontal)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
       } else {
-        VStack(spacing: 16) {
-          importedIdentityAvatar
-            .frame(width: 84, height: 84)
-
-          HStack(spacing: 8) {
-            Group {
-              if showsImportedKey {
-                TextField("npub1... or nsec1...", text: $importKey)
-              } else {
-                SecureField("npub1... or nsec1...", text: $importKey)
-              }
+        HStack(spacing: 8) {
+          Group {
+            if showsImportedKey {
+              TextField("npub1... or nsec1...", text: $importKey)
+            } else {
+              SecureField("npub1... or nsec1...", text: $importKey)
             }
-            .textInputAutocapitalization(.never)
-            .autocorrectionDisabled()
-            .focused($importFieldIsFocused)
+          }
+          .textInputAutocapitalization(.never)
+          .autocorrectionDisabled()
+          .focused($importFieldIsFocused)
 
-            if !importKey.isEmpty {
-              Button {
-                importKey = ""
-              } label: {
-                Image(systemName: "xmark.circle.fill")
-                  .foregroundStyle(.secondary)
-              }
-              .buttonStyle(.plain)
-              .accessibilityLabel("Clear Key")
-            }
-
+          if !importKey.isEmpty {
             Button {
-              showsImportedKey.toggle()
+              importKey = ""
             } label: {
-              Image(systemName: showsImportedKey ? "eye.slash" : "eye")
-                .foregroundStyle(.primary)
+              Image(systemName: "xmark.circle.fill")
+                .foregroundStyle(.secondary)
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(showsImportedKey ? "Hide Key" : "Show Key")
+            .accessibilityLabel("Clear Key")
           }
-          .padding(.horizontal, 12)
-          .frame(minHeight: 50)
-          .background(
-            Color(.secondarySystemBackground),
-            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-          )
 
-          Text("Use an nsec private key to interact. An npub public key creates a read-only identity.")
-            .font(.footnote)
-            .foregroundStyle(.secondary)
-            .multilineTextAlignment(.center)
-            .fixedSize(horizontal: false, vertical: true)
-
-          Spacer(minLength: 0)
+          Button {
+            showsImportedKey.toggle()
+          } label: {
+            Image(systemName: showsImportedKey ? "eye.slash" : "eye")
+              .foregroundStyle(.primary)
+          }
+          .buttonStyle(.plain)
+          .accessibilityLabel(showsImportedKey ? "Hide Key" : "Show Key")
         }
-        .padding(.top, 36)
-        .padding(.horizontal)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(.horizontal, 12)
+        .frame(minHeight: 50)
+        .background(
+          Color(.secondarySystemBackground),
+          in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+        )
+
+        Text("Use an nsec private key to interact. An npub public key creates a read-only identity.")
+          .font(.footnote)
+          .foregroundStyle(.secondary)
+          .multilineTextAlignment(.center)
+          .fixedSize(horizontal: false, vertical: true)
       }
+
+      Spacer(minLength: 0)
     }
+    .padding(.top, 36)
+    .padding(.horizontal)
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
     .navigationTitle("Identity")
     .navigationBarTitleDisplayMode(.inline)
     .toolbar {
@@ -538,20 +529,26 @@ struct WelcomeView: View {
     )
   }
 
+  /// The account's own picture once an imported key's profile is found;
+  /// otherwise the same 3D identity as Add Key, gray until a valid key is
+  /// entered. Both modes reach the 3D view through the same branch, so
+  /// switching modes only updates it.
   @ViewBuilder
-  private var importedIdentityAvatar: some View {
-    if let publicKey = selectedIdentityPublicKeyHex {
-      AvatarView(
-        publicKey: publicKey,
-        url: selectedIdentityProfile?.avatarUrl,
-        size: 84
-      )
+  private var pendingIdentityAvatar: some View {
+    if identityMode == .importExisting,
+       let publicKey = selectedIdentityPublicKeyHex,
+       let url = selectedIdentityProfile?.avatarUrl {
+      AvatarView(publicKey: publicKey, url: url, size: 84)
     } else {
-      IdentityFaceAvatarView(identity: "welcome-placeholder", animatesEyes: false)
-        .grayscale(1)
-        .clipShape(Circle())
-        .accessibilityHidden(true)
+      KeyIdentityAvatar3DView(
+        identity: pending3DIdentity ?? "welcome-placeholder",
+        isPlaceholder: pending3DIdentity == nil
+      )
     }
+  }
+
+  private var pending3DIdentity: String? {
+    identityMode == .generate ? generatedPublicKey : selectedIdentityPublicKeyHex
   }
 
   private var identityFooterCaption: String {

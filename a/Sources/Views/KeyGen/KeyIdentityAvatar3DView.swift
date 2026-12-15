@@ -2,8 +2,10 @@ import RealityKit
 import SwiftUI
 import UIKit
 
-/// A small, non-interactive 3D identity stage used only by Key Manager.
-/// The rest of the app keeps the lightweight 2D identity renderer.
+/// A small, non-interactive 3D identity stage for the key screens: Welcome,
+/// Add Key and a stored key's detail. Feeds and lists keep the lightweight 2D
+/// identity renderer. It fills the frame it is given; the ground shadow scales
+/// with that frame.
 struct KeyIdentityAvatar3DView: View {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.scenePhase) private var scenePhase
@@ -32,11 +34,7 @@ struct KeyIdentityAvatar3DView: View {
 
   var body: some View {
     ZStack {
-      Ellipse()
-        .fill(.black.opacity(0.16))
-        .frame(width: 72, height: 13)
-        .blur(radius: 5)
-        .offset(y: 43)
+      GroundShadow()
 
       RealityView { content in
         content.camera = .virtual
@@ -78,6 +76,23 @@ private extension KeyIdentityAvatar3DView {
   struct IdleAnimationID: Hashable {
     let identity: String
     let shouldAnimate: Bool
+  }
+
+  /// The soft contact shadow under the character, drawn for a 112-point
+  /// stage and scaled to the stage it sits in.
+  struct GroundShadow: View {
+    private static let designSide: CGFloat = 112
+
+    var body: some View {
+      GeometryReader { proxy in
+        let scale = min(proxy.size.width, proxy.size.height) / Self.designSide
+        Ellipse()
+          .fill(.black.opacity(0.16))
+          .frame(width: 72 * scale, height: 13 * scale)
+          .blur(radius: 5 * scale)
+          .position(x: proxy.size.width / 2, y: proxy.size.height / 2 + 43 * scale)
+      }
+    }
   }
 }
 
