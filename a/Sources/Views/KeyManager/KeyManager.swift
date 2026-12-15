@@ -4,6 +4,7 @@ import Combine
 import Foundation
 import KeychainSwift
 /// Keychain Swift Library for safe key storage
+import Security
 import SwiftUI
 
 // MARK: - Key Manager Module
@@ -126,6 +127,49 @@ struct RelayReadPrivacyPolicyStore {
   }
 }
 
+/// Persistent storage for stored keys. Every write reports whether it was
+/// persisted: a build without a keychain entitlement (for example a Mac
+/// Catalyst build signed without a provisioning profile) refuses every write,
+/// and the key list must not pretend otherwise.
+protocol SecureKeyStore: AnyObject {
+  var allKeys: [String] { get }
+  func get(_ key: String) -> String?
+  func set(_ value: String, forKey key: String) -> Bool
+  /// True when no item remains for `key`, including when none existed.
+  func delete(_ key: String) -> Bool
+}
+
+/// The app's Keychain, through KeychainSwift.
+final class KeychainSecureKeyStore: SecureKeyStore {
+  private let keychain = KeychainSwift()
+
+  var allKeys: [String] { keychain.allKeys }
+
+  func get(_ key: String) -> String? {
+    keychain.get(key)
+  }
+
+  func set(_ value: String, forKey key: String) -> Bool {
+    let didSet = keychain.set(value, forKey: key)
+    if !didSet { logFailure("set") }
+    return didSet
+  }
+
+  func delete(_ key: String) -> Bool {
+    if keychain.delete(key) || keychain.lastResultCode == errSecItemNotFound {
+      return true
+    }
+    logFailure("delete")
+    return false
+  }
+
+  private func logFailure(_ operation: String) {
+    #if DEBUG
+      print("[KeyManager] keychain-\(operation)-failed status=\(keychain.lastResultCode)")
+    #endif
+  }
+}
+
 class KeyManager: ObservableObject {
 
   private struct AuthorizedActionAccess: Hashable {
@@ -145,16 +189,17 @@ class KeyManager: ObservableObject {
   private var cachedSelectedPrivateKeyHex: String?
   private(set) var selectedPublicKeyHex: String?
 
-  /// Initialize KeychainSwift instance
-  private let keychain = KeychainSwift()
+  private let keychain: SecureKeyStore
   private let signingActionPolicyStore: SigningActionPolicyStore
   private let relayReadPrivacyPolicyStore: RelayReadPrivacyPolicyStore
   private var authorizedActionAccesses: Set<AuthorizedActionAccess> = []
 
   init(
+    keychain: SecureKeyStore = KeychainSecureKeyStore(),
     signingActionPolicyStore: SigningActionPolicyStore = SigningActionPolicyStore(),
     relayReadPrivacyPolicyStore: RelayReadPrivacyPolicyStore = RelayReadPrivacyPolicyStore()
   ) {
+    self.keychain = keychain
     self.signingActionPolicyStore = signingActionPolicyStore
     self.relayReadPrivacyPolicyStore = relayReadPrivacyPolicyStore
     loadKeys()
@@ -165,37 +210,70 @@ class KeyManager: ObservableObject {
     normalizedKey(key) != nil
   }
 
-  /// Delete all keys from keychain and update de list
-  func deleteAllKeys() {
+  /// Delete every stored key from the keychain and the list. Returns false
+  /// when the keychain refuses any change: the keys it kept stay listed, and
+  /// if the index cannot follow, nothing changes at all.
+  @discardableResult
+  func deleteAllKeys() -> Bool {
     let previousSelectedKey = selectedKey
-    for key in storedKeys {
-      keychain.delete(key)
+    let keys = storedKeys
+    let remainingKeys = keys.filter { !keychain.delete($0) }
+    let deletedKeys = keys.filter { !remainingKeys.contains($0) }
+
+    /// The index holds every stored key too, so it must drop the deleted ones.
+    /// If it cannot, restore their items so the index and the items agree.
+    let indexUpdated = remainingKeys.isEmpty
+      ? keychain.delete(Self.storedKeysIndexKey)
+      : persistStoredKeysIndex(remainingKeys)
+    guard indexUpdated else {
+      for key in deletedKeys {
+        _ = keychain.set(key, forKey: key)
+      }
+      return false
     }
-    keychain.delete(Self.storedKeysIndexKey)
-    keychain.delete(Self.selectedKeychainKey)
+
+    let updatedSelectedKey = remainingKeys.contains(selectedKey) ? selectedKey : remainingKeys.first ?? ""
+    /// The selection is a preference: `loadKeys` falls back to the first key.
+    if updatedSelectedKey.isEmpty {
+      _ = keychain.delete(Self.selectedKeychainKey)
+    } else {
+      _ = keychain.set(updatedSelectedKey, forKey: Self.selectedKeychainKey)
+    }
 
     objectWillChange.send()
-    storedKeys = []
-    pendingKeypair = generate_new_keypair()
-    setSelectedKey("")
+    storedKeys = remainingKeys
+    if remainingKeys.isEmpty {
+      pendingKeypair = generate_new_keypair()
+    }
+    setSelectedKey(updatedSelectedKey)
     logStateChange(action: "delete-all", previousSelectedKey: previousSelectedKey)
+    return remainingKeys.isEmpty
   }
 
-  /// Delete a key from the keychain and the storedKeys published object array
-  func deleteKey(_ key: String) {
+  /// Delete a key from the keychain and the storedKeys published object array.
+  /// Returns false, and keeps the key listed, when the keychain refuses the
+  /// change.
+  @discardableResult
+  func deleteKey(_ key: String) -> Bool {
+    guard storedKeys.contains(key) else { return true }
     let previousSelectedKey = selectedKey
     let updatedKeys = storedKeys.filter { $0 != key }
     let updatedSelectedKey = selectedKey == key ? updatedKeys.first ?? "" : selectedKey
 
-    /// Remove the key from the keychain
-    keychain.delete(key)
-    /// Update the storedKeys array in the keychain
-    persistStoredKeysIndex(updatedKeys)
+    /// Remove the key's own item first: while it fails, nothing has changed.
+    guard keychain.delete(key) else { return false }
+    /// The index holds every stored key, so it must drop this one too. If it
+    /// cannot, restore the item so the index and the items stay consistent.
+    guard persistStoredKeysIndex(updatedKeys) else {
+      _ = keychain.set(key, forKey: key)
+      return false
+    }
 
+    /// The selection is a preference: `loadKeys` falls back to the first key.
     if updatedSelectedKey.isEmpty {
-      keychain.delete(Self.selectedKeychainKey)
+      _ = keychain.delete(Self.selectedKeychainKey)
     } else {
-      keychain.set(updatedSelectedKey, forKey: Self.selectedKeychainKey)
+      _ = keychain.set(updatedSelectedKey, forKey: Self.selectedKeychainKey)
     }
 
     objectWillChange.send()
@@ -205,6 +283,7 @@ class KeyManager: ObservableObject {
     }
     setSelectedKey(updatedSelectedKey)
     logStateChange(action: "delete", previousSelectedKey: previousSelectedKey)
+    return true
   }
 
   /// Load stored keys
@@ -222,7 +301,7 @@ class KeyManager: ObservableObject {
         .filter { normalizedKey($0) != nil }
     }
 
-    persistStoredKeysIndex(loadedKeys)
+    _ = persistStoredKeysIndex(loadedKeys)
 
     let loadedSelectedKey: String
     if let selectedKey = keychain.get(Self.selectedKeychainKey),
@@ -232,9 +311,9 @@ class KeyManager: ObservableObject {
     } else {
       loadedSelectedKey = loadedKeys.first ?? ""
       if loadedSelectedKey.isEmpty {
-        keychain.delete(Self.selectedKeychainKey)
+        _ = keychain.delete(Self.selectedKeychainKey)
       } else {
-        keychain.set(loadedSelectedKey, forKey: Self.selectedKeychainKey)
+        _ = keychain.set(loadedSelectedKey, forKey: Self.selectedKeychainKey)
       }
     }
 
@@ -249,7 +328,9 @@ class KeyManager: ObservableObject {
     logStateChange(action: "load", previousSelectedKey: previousSelectedKey)
   }
 
-  /// Store keys in keychain as a single string
+  /// Store a key in the keychain and select it. Returns false, and changes
+  /// nothing, when the keychain refuses the key or the index; the key is never
+  /// listed only in memory, where the next `loadKeys` would drop it.
   @discardableResult
   func saveKey(_ key: String) -> Bool {
     /// Delete empty spaces, and lowercase the string
@@ -260,20 +341,20 @@ class KeyManager: ObservableObject {
 
     let previousSelectedKey = selectedKey
     var updatedKeys = storedKeys
+    let isNewKey = !updatedKeys.contains(newKey)
 
-    /// Check to avoid duplication
-    if !updatedKeys.contains(where: { $0 == newKey }) {
-      /// Append new key to the keys array
+    if isNewKey {
       updatedKeys.append(newKey)
       /// Saves the new key as a value under its own keychain key
-      keychain.set(newKey, forKey: newKey)
-    } else {
-      /// Duplicated public key
-      print("Key already exist")
+      guard keychain.set(newKey, forKey: newKey) else { return false }
     }
 
-    persistStoredKeysIndex(updatedKeys)
-    keychain.set(newKey, forKey: Self.selectedKeychainKey)
+    guard persistStoredKeysIndex(updatedKeys) else {
+      if isNewKey { _ = keychain.delete(newKey) }
+      return false
+    }
+    /// The selection is a preference: `loadKeys` falls back to the first key.
+    _ = keychain.set(newKey, forKey: Self.selectedKeychainKey)
 
     objectWillChange.send()
     storedKeys = updatedKeys
@@ -285,7 +366,7 @@ class KeyManager: ObservableObject {
   func selectKey(_ key: String) {
     let previousSelectedKey = selectedKey
     guard !key.isEmpty else {
-      keychain.delete(Self.selectedKeychainKey)
+      _ = keychain.delete(Self.selectedKeychainKey)
       guard !selectedKey.isEmpty else {
         logStateChange(action: "select-empty-no-change", previousSelectedKey: previousSelectedKey)
         return
@@ -301,7 +382,7 @@ class KeyManager: ObservableObject {
       logStateChange(action: "select-no-change", previousSelectedKey: previousSelectedKey)
       return
     }
-    keychain.set(key, forKey: Self.selectedKeychainKey)
+    _ = keychain.set(key, forKey: Self.selectedKeychainKey)
     objectWillChange.send()
     setSelectedKey(key)
     logStateChange(action: "select", previousSelectedKey: previousSelectedKey)
@@ -616,8 +697,8 @@ class KeyManager: ObservableObject {
     }
   }
 
-  private func persistStoredKeysIndex(_ keys: [String]? = nil) {
-    keychain.set((keys ?? storedKeys).joined(separator: ","), forKey: Self.storedKeysIndexKey)
+  private func persistStoredKeysIndex(_ keys: [String]) -> Bool {
+    keychain.set(keys.joined(separator: ","), forKey: Self.storedKeysIndexKey)
   }
 
   private func logStateChange(action: String, previousSelectedKey: String) {
