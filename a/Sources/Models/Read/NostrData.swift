@@ -367,6 +367,7 @@ class NostrData: ObservableObject {
   private lazy var relayPersistenceActor = RelayPersistenceActor(modelContainer: modelContainer)
   private lazy var zapReceiptValidator = ZapReceiptValidator(modelContainer: modelContainer)
   private var profileCacheMaintenanceTask: Task<Void, Never>?
+  @MainActor lazy var crewGraph = CrewGraphCoordinator(container: modelContainer)
   static let shared = NostrData()
 
   private init() {
@@ -423,6 +424,7 @@ class NostrData: ObservableObject {
       for: RTextNote.self,
       RUserProfile.self,
       RContactList.self,
+      RCrewSnapshot.self,
       RReaction.self,
       RZapReceipt.self,
       RRepost.self,
@@ -2068,7 +2070,9 @@ class NostrData: ObservableObject {
   }
 
   @discardableResult
+  @MainActor
   func wipeLocalDataPreservingKeysAndRelays() -> Bool {
+    crewGraph.select(nil)
     disconnect()
     nostrRelays.removeAll()
     contactListFetchDates.removeAll()
@@ -2089,6 +2093,7 @@ class NostrData: ObservableObject {
       try deleteAll(RTextNote.self, in: context)
       try deleteAll(RThreadEvent.self, in: context)
       try deleteAll(RContactList.self, in: context)
+      try deleteAll(RCrewSnapshot.self, in: context)
       try deleteAll(RReaction.self, in: context)
       try deleteAll(RZapReceipt.self, in: context)
       try deleteAll(RRepost.self, in: context)

@@ -7,10 +7,12 @@ import SwiftUI
 struct AccountFollowing: Equatable {
   let ownerPublicKey: String
   let publicKeys: [String]
-  private let publicKeySet: Set<String>
+  let publicKeySet: Set<String>
+  let isResolved: Bool
 
   init(ownerPublicKey: String, publicKeys: [String]?) {
     self.ownerPublicKey = ownerPublicKey
+    isResolved = publicKeys != nil
     self.publicKeys = publicKeys ?? []
     publicKeySet = Set(self.publicKeys.map { $0.lowercased() })
   }
@@ -40,10 +42,15 @@ struct AccountFollowingObserver: View {
     _lists = Query(descriptor)
   }
 
+  private var resolvedKeys: [String]? {
+    guard let list = lists.first, list.hasResolvedFollowing else { return nil }
+    return list.effectiveFollowingPublicKeys
+  }
+
   var body: some View {
     Color.clear
       .accessibilityHidden(true)
-      .onChange(of: lists.first?.effectiveFollowingPublicKeys, initial: true) { _, publicKeys in
+      .onChange(of: resolvedKeys, initial: true) { _, publicKeys in
         onChange(AccountFollowing(ownerPublicKey: publicKey, publicKeys: publicKeys))
       }
   }

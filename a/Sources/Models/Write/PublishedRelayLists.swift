@@ -1406,7 +1406,9 @@ enum AuthorOutboxFeed {
   static let discoveryRefreshInterval: TimeInterval = 60 * 10
   private static let requestTimeout: TimeInterval = 8
   @MainActor private static var lastDiscoveryDates: [String: Date] = [:]
-  @MainActor private static var discoveryAuthorsInFlight = Set<String>()
+  static let discoveryRetryInterval: TimeInterval = 60
+  @MainActor private static var lastDiscoveryAttempts: [String: Date] = [:]
+  @MainActor private static var discoveryTasks: [String: Task<Set<String>, Never>] = [:]
 
   static func authors(for scope: FeedScope) -> [String] {
     let authors: Set<String>
@@ -1478,11 +1480,20 @@ enum AuthorOutboxFeed {
       modelContainer: modelContainer
     )
     if groups.isEmpty {
-      await refreshRelayListsIfNeeded(
-        authors: authors,
+      // A cold page waits for one discovery chunk only. The configured relays
+      // still serve every author; the rest gain outbox routes in the background.
+      await prepareRelayListsIfNeeded(
+        authors: Array(authors.prefix(discoveryAuthorChunkSize)),
         discoveryRelayURLs: discoveryRelayURLs,
         modelContainer: modelContainer
       )
+      if authors.count > discoveryAuthorChunkSize {
+        refreshRelayListsInBackgroundIfNeeded(
+          authors: Array(authors.dropFirst(discoveryAuthorChunkSize)),
+          discoveryRelayURLs: discoveryRelayURLs,
+          modelContainer: modelContainer
+        )
+      }
       groups = storedRelayGroups(
         authors: authors,
         excludingRelayURLs: excludingRelayURLs,
@@ -1604,108 +1615,124 @@ enum AuthorOutboxFeed {
     discoveryRelayURLs: [URL],
     modelContainer: ModelContainer
   ) {
-    let availableAuthors = authors.filter {
-      !discoveryAuthorsInFlight.contains($0)
-    }
-    guard !availableAuthors.isEmpty else { return }
-
-    discoveryAuthorsInFlight.formUnion(availableAuthors)
     Task { @MainActor in
-      defer { discoveryAuthorsInFlight.subtract(availableAuthors) }
-      await refreshRelayListsIfNeeded(
-        authors: availableAuthors,
-        discoveryRelayURLs: discoveryRelayURLs,
-        modelContainer: modelContainer
+      await prepareRelayListsIfNeeded(
+        authors: authors, discoveryRelayURLs: discoveryRelayURLs, modelContainer: modelContainer
       )
     }
   }
 
+  /// Share discovery with the feed. A graph batch must wait for its authors’
+  /// routes before planning kind-3 queries. Never launch every chunk at once.
+  /// Returns the authors whose relay list is known, or known to be absent.
   @MainActor
+  @discardableResult
   static func prepareRelayListsIfNeeded(
     authors: [String],
     discoveryRelayURLs: [URL],
     modelContainer: ModelContainer
-  ) async {
-    let availableAuthors = authors.filter {
-      !discoveryAuthorsInFlight.contains($0)
+  ) async -> Set<String> {
+    var completed = Set<String>()
+    for start in stride(from: 0, to: authors.count, by: discoveryAuthorChunkSize) {
+      guard !Task.isCancelled else { break }
+      let end = min(start + discoveryAuthorChunkSize, authors.count)
+      var pending: [String: Task<Set<String>, Never>] = [:]
+      var stale: [String] = []
+      let now = Date()
+      for author in authors[start..<end] {
+        if let task = discoveryTasks[author] {
+          pending[author] = task
+        } else if let date = lastDiscoveryDates[author],
+          now.timeIntervalSince(date) < discoveryRefreshInterval {
+          completed.insert(author)
+        } else if let attempt = lastDiscoveryAttempts[author],
+          now.timeIntervalSince(attempt) < discoveryRetryInterval {
+          continue // Every relay failed moments ago; the caller retries later.
+        } else {
+          stale.append(author)
+        }
+      }
+      if !stale.isEmpty {
+        let task = Task { @MainActor [stale] in
+          let found = await discover(
+            authors: stale, discoveryRelayURLs: discoveryRelayURLs, modelContainer: modelContainer
+          )
+          let date = Date()
+          for author in stale {
+            discoveryTasks[author] = nil
+            if found.contains(author) {
+              lastDiscoveryDates[author] = date
+              lastDiscoveryAttempts[author] = nil
+            } else {
+              lastDiscoveryAttempts[author] = date
+            }
+          }
+          return found
+        }
+        for author in stale {
+          discoveryTasks[author] = task
+          pending[author] = task
+        }
+      }
+      for (author, task) in pending {
+        if await task.value.contains(author) { completed.insert(author) }
+      }
     }
-    guard !availableAuthors.isEmpty else { return }
-    discoveryAuthorsInFlight.formUnion(availableAuthors)
-    defer { discoveryAuthorsInFlight.subtract(availableAuthors) }
-    await refreshRelayListsIfNeeded(
-      authors: availableAuthors,
-      discoveryRelayURLs: discoveryRelayURLs,
-      modelContainer: modelContainer
-    )
+    return completed
   }
 
-  @MainActor
-  private static func refreshRelayListsIfNeeded(
+  /// An author is discovered when any relay returned their relay list, or when
+  /// at least one relay completed its query: a completed query without a list
+  /// means the author has none. Without either, the author stays unresolved.
+  static func discoveredAuthors(
+    results: [(didComplete: Bool, events: [PublishedRelayListEvent])],
+    expected: Set<String>
+  ) -> Set<String> {
+    if results.contains(where: \.didComplete) { return expected }
+    return Set(results.flatMap(\.events).map { $0.publicKey.lowercased() })
+      .intersection(expected)
+  }
+
+  private static func discover(
     authors: [String],
     discoveryRelayURLs: [URL],
     modelContainer: ModelContainer
-  ) async {
-    let now = Date()
-    let staleAuthors = authors.filter { author in
-      guard let lastDiscoveryDate = lastDiscoveryDates[author] else { return true }
-      return now.timeIntervalSince(lastDiscoveryDate) >= discoveryRefreshInterval
-    }
-    guard !staleAuthors.isEmpty else { return }
-
-    let discoveryRelays = Array(
-      PublishedRelayListPolicy.uniqueURLs(
-        PublishedRelayListPolicy.indexerRelayURLs + discoveryRelayURLs
-      )
-      .prefix(maximumDiscoveryRelays)
-    )
-    guard !discoveryRelays.isEmpty else { return }
-
-    let chunks = stride(from: 0, to: staleAuthors.count, by: discoveryAuthorChunkSize).map {
-      Array(staleAuthors[$0..<min($0 + discoveryAuthorChunkSize, staleAuthors.count)])
-    }
-    let discovery = await withTaskGroup(
+  ) async -> Set<String> {
+    let relays = PublishedRelayListPolicy.uniqueURLs(
+      PublishedRelayListPolicy.indexerRelayURLs + discoveryRelayURLs
+    ).prefix(maximumDiscoveryRelays)
+    guard !relays.isEmpty else { return [] }
+    let expected = Set(authors)
+    let results = await withTaskGroup(
       of: (didComplete: Bool, events: [PublishedRelayListEvent]).self
     ) { group in
-      for relayURL in discoveryRelays {
-        for chunk in chunks {
-          group.addTask {
-            let result = await NostrOneShotQuery.events(
-              matching: EventFilter(
-                authors: chunk,
-                eventKinds: [.custom(PublishedRelayListPolicy.outboxKind)],
-                limit: chunk.count
-              ),
-              from: relayURL,
-              timeout: requestTimeout
-            )
-            let expectedAuthors = Set(chunk)
-            return (
-              result.didComplete,
-              result.events
-                .filter { expectedAuthors.contains($0.publicKey.lowercased()) }
-                .compactMap(PublishedRelayListPolicy.parsedEvent(from:))
-            )
-          }
+      for url in relays {
+        group.addTask {
+          let result = await NostrOneShotQuery.events(
+            matching: EventFilter(
+              authors: authors, eventKinds: [.custom(PublishedRelayListPolicy.outboxKind)],
+              limit: authors.count
+            ),
+            from: url, timeout: requestTimeout
+          )
+          return (result.didComplete, result.events
+            .filter { expected.contains($0.publicKey.lowercased()) }
+            .compactMap(PublishedRelayListPolicy.parsedEvent(from:)))
         }
       }
-
-      var eventsByID: [String: PublishedRelayListEvent] = [:]
-      var didComplete = false
-      for await result in group {
-        didComplete = didComplete || result.didComplete
-        for event in result.events { eventsByID[event.eventID] = event }
+      var collected: [(didComplete: Bool, events: [PublishedRelayListEvent])] = []
+      for await result in group { collected.append(result) }
+      return collected
+    }
+    var events: [String: PublishedRelayListEvent] = [:]
+    for event in results.flatMap(\.events) { events[event.eventID] = event }
+    do {
+      if !events.isEmpty {
+        try PublishedRelayListStore.persist(Array(events.values), in: ModelContext(modelContainer))
       }
-      return (didComplete, Array(eventsByID.values))
-    }
-
-    if !discovery.1.isEmpty {
-      try? PublishedRelayListStore.persist(
-        discovery.1,
-        in: ModelContext(modelContainer)
-      )
-    }
-    if discovery.0 {
-      for author in staleAuthors { lastDiscoveryDates[author] = now }
+      return discoveredAuthors(results: results, expected: expected)
+    } catch {
+      return []
     }
   }
 }

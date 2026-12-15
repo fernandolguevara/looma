@@ -20,6 +20,21 @@ enum HomeLatestRefreshOutcome: Equatable {
   case unavailable
 }
 
+/// Crew membership can change while the reader stays in the same account
+/// and section. The relay scope still includes the complete author set.
+enum HomeFeedListIdentity: Hashable {
+  case crew(owner: String?)
+  case other(FeedScope, owner: String?)
+
+  init(scope: FeedScope, owner: String?) {
+    if case .crew = scope {
+      self = .crew(owner: owner)
+    } else {
+      self = .other(scope, owner: owner)
+    }
+  }
+}
+
 private struct HomeFeedScopedPresentation {
   let visibleItems: [FeedItem]
   let pendingNewerIDs: Set<String>
@@ -182,6 +197,7 @@ final class HomeFeedController: ObservableObject {
   private var homeLiveObserverID: UUID?
   /// The committed scope whose rows `visibleItems` holds.
   private(set) var scope: FeedScope = .global
+  private(set) var listIdentity = HomeFeedListIdentity(scope: .global, owner: nil)
   private var feedGeneration = 0
   private var olderLoadSequence = 0
   private var latestScrollOffsetPoints = 0
@@ -191,6 +207,10 @@ final class HomeFeedController: ObservableObject {
   private var latestBootstrapTask: Task<Void, Never>?
   private var sectionPreviews = HomeFeedSectionPreviews<FeedItem>()
   private var sectionPreviewTask: Task<Void, Never>?
+  /// Authors who joined Crew while the reading window was kept, and the oldest
+  /// visible time their posts must be filled down to.
+  private var crewGap: (authors: Set<String>, floor: Date)?
+  private var crewGapTask: Task<Void, Never>?
   /// Changes whenever a section preview page does, for supplement hydration.
   @Published private(set) var sectionPreviewRevision = 0
 
@@ -202,6 +222,7 @@ final class HomeFeedController: ObservableObject {
   private let latestRelayFetchPageSize = 24
   private let maximumPendingNewerNotes = 100
   private let maximumAutomaticBoundaryAdvances = 1
+  static let maximumCrewGapPages = 8
   private let debugLoggingEnabled = true
 
   var oldestVisible: Date? {
@@ -284,17 +305,45 @@ final class HomeFeedController: ObservableObject {
   }
 
   @discardableResult
-  func setScope(_ scope: FeedScope, bootstrapImmediately: Bool = true) -> Bool {
-    guard self.scope != scope else { return false }
+  func setScope(
+    _ scope: FeedScope, owner: String? = nil, bootstrapImmediately: Bool = true
+  ) -> Bool {
+    let identity = HomeFeedListIdentity(scope: scope, owner: owner)
+    guard self.scope != scope || listIdentity != identity else { return false }
 
-    saveCurrentPresentation()
+    let updatingCrew = identity == listIdentity && !visibleItems.isEmpty
+    let previousScope = self.scope
+    let previousGap = crewGap
+    cancelCrewGapFill()
+    if !updatingCrew { saveCurrentPresentation() }
+    listIdentity = identity
     feedGeneration += 1
     self.scope = scope
     isLoadingOlder = false
     isLoadingNewer = false
     nostrData?.resetHomeLiveCollection(collecting: true)
 
-    if let presentation = scopedPresentations.value(for: scope) {
+    if updatingCrew {
+      // Preserve the full reading window, even beyond the first cached page.
+      // Old buffers and pending counts belong to the previous relay query.
+      let filter = scope.textNoteFeedScope
+      let retained = visibleItems.filter { filter.matches($0) }
+      visibleItems = Self.uniqued(retained + savedFirstPage(for: scope))
+        .sorted(by: Self.sortNewestFirst)
+      visibleIds = Set(visibleItems.map(\.id))
+      clearOlderBuffer()
+      clearPendingNewer()
+      hasReachedOlderEnd = false
+      updateOlderCursor()
+      // Posts by new members inside the kept window are older than their first
+      // saved page. Fill that range before it can be skipped by the cursor.
+      if case .crew(let authors) = scope, let oldest = visibleItems.last?.createdAt {
+        let added = Self.addedCrewAuthors(from: previousScope, to: scope)
+          .union(previousGap?.authors ?? []).intersection(authors)
+        let floor = min(oldest, previousGap?.floor ?? oldest)
+        if !added.isEmpty { startCrewGapFill(authors: added, floor: floor) }
+      }
+    } else if let presentation = scopedPresentations.value(for: scope) {
       restore(presentation)
     } else {
       clearCurrentPresentation()
@@ -507,6 +556,7 @@ final class HomeFeedController: ObservableObject {
   }
 
   func reset(bootstrapImmediately: Bool = true) {
+    cancelCrewGapFill()
     scopedPresentations.removeAll()
     bootstrapQueue.clearPending()
     feedGeneration += 1
@@ -520,7 +570,9 @@ final class HomeFeedController: ObservableObject {
   }
 
   func resetForIdentityChange() {
-    reset()
+    // Home applies the new account's scope immediately after this reset.
+    sectionPreviews = HomeFeedSectionPreviews()
+    reset(bootstrapImmediately: false)
   }
 
   private func saveCurrentPresentation() {
@@ -1042,6 +1094,124 @@ final class HomeFeedController: ObservableObject {
     return appendedCount
   }
 
+  // MARK: Crew gap fill
+
+  static func addedCrewAuthors(from old: FeedScope, to new: FeedScope) -> Set<String> {
+    guard case .crew(let before) = old, case .crew(let after) = new else { return [] }
+    return after.subtracting(before)
+  }
+
+  /// Merges posts by new Crew members into the kept window. Posts older than
+  /// the window's floor belong to older pagination. When the fill stopped
+  /// before the floor, rows older than the covered range are dropped so the
+  /// older cursor restarts where coverage ends instead of skipping the gap.
+  static func mergeCrewGap(
+    visible: [FeedItem], fetched: [FeedItem], floor: Date, coveredThrough: Date?
+  ) -> [FeedItem] {
+    let lowest = coveredThrough.map { max($0, floor) } ?? floor
+    let inside = fetched.filter { $0.createdAt >= lowest }
+    let kept = coveredThrough == nil ? visible : visible.filter { $0.createdAt >= lowest }
+    return uniqued(kept + inside).sorted(by: sortNewestFirst)
+  }
+
+  private func cancelCrewGapFill() {
+    crewGapTask?.cancel()
+    crewGapTask = nil
+    crewGap = nil
+  }
+
+  private func startCrewGapFill(authors: Set<String>, floor: Date) {
+    crewGap = (authors, floor)
+    let gapScope = FeedScope.crew(pubkeys: authors)
+    let generation = feedGeneration
+    if let modelContainer {
+      let stored = Self.cachedItems(
+        in: modelContainer, scope: gapScope,
+        through: Date().addingTimeInterval(TextNoteFeedPolicy.maximumFutureSkew),
+        limit: relayFetchPageSize * Self.maximumCrewGapPages,
+        fetchLimit: Self.fetchLimit(forPageSize: relayFetchPageSize * Self.maximumCrewGapPages, scope: gapScope)
+      )
+      applyCrewGap(stored, floor: floor, coveredThrough: nil)
+    }
+    guard let nostrData, nostrData.isNetworkEnabled else {
+      crewGap = nil
+      return
+    }
+    let pageSize = relayFetchPageSize
+    crewGapTask = Task { [weak self] in
+      var fetched: [FeedItem] = []
+      var cursor: FeedCursor?
+      var complete = false
+      pages: for _ in 0..<Self.maximumCrewGapPages {
+        let page = cursor == nil
+          ? await nostrData.fetchLatestFeedPage(scope: gapScope, limit: pageSize)
+          : await nostrData.fetchOlderFeedPage(scope: gapScope, cursor: cursor, limit: pageSize)
+        guard !Task.isCancelled else { return }
+        fetched += page.items
+        switch Self.crewGapStep(after: page, floor: floor) {
+        case .complete:
+          complete = true
+          break pages
+        case .stopped:
+          break pages
+        case .next(let next):
+          cursor = next
+        }
+      }
+      guard let self, generation == self.feedGeneration else { return }
+      self.crewGapTask = nil
+      guard complete || !fetched.isEmpty else {
+        // Nothing came back, so no range is covered and no row may be dropped.
+        // The gap stays recorded; the next Crew update fills it again.
+        self.logDebug("crew gap fill returned nothing; kept for the next update")
+        return
+      }
+      self.crewGap = nil
+      self.applyCrewGap(
+        fetched,
+        floor: floor,
+        coveredThrough: complete ? nil : fetched.map(\.createdAt).min()
+      )
+    }
+  }
+
+  enum CrewGapStep: Equatable {
+    /// The page reached the window's floor, or the relays have nothing older.
+    case complete
+    /// The fill cannot tell what lies below this page: it came back empty
+    /// without reaching the end, or without a cursor to continue from.
+    case stopped
+    case next(FeedCursor)
+  }
+
+  /// What one relay page proves about the range a Crew gap fill must cover.
+  /// An empty page is not proof of an empty range unless the relays say they
+  /// are exhausted: a relay that timed out or the network being off also
+  /// return no rows.
+  static func crewGapStep(after page: FeedPage<FeedItem>, floor: Date) -> CrewGapStep {
+    if page.exhausted || page.items.contains(where: { $0.createdAt < floor }) {
+      return .complete
+    }
+    guard !page.items.isEmpty, let cursor = page.cursor else { return .stopped }
+    return .next(cursor)
+  }
+
+  private func applyCrewGap(_ items: [FeedItem], floor: Date, coveredThrough: Date?) {
+    let eligible = items.filter { scope.accepts($0) && scope.textNoteFeedScope.matches($0) }
+    let merged = Self.mergeCrewGap(
+      visible: visibleItems, fetched: eligible, floor: floor, coveredThrough: coveredThrough
+    )
+    guard merged.map(\.id) != visibleItems.map(\.id) else { return }
+    visibleItems = merged
+    visibleIds = Set(merged.map(\.id))
+    if coveredThrough != nil {
+      clearOlderBuffer()
+      hasReachedOlderEnd = false
+    }
+    updateOlderCursor()
+    logDebug("crew gap merged rows=\(eligible.count) complete=\(coveredThrough == nil)")
+  }
+
   private func updateOlderCursor() {
 
     if let oldest = visibleItems.last {
@@ -1071,6 +1241,7 @@ final class HomeFeedController: ObservableObject {
   }
 
   private func applyMemoryPressureReset() {
+    cancelCrewGapFill()
     feedGeneration += 1
     isLoadingOlder = false
     isLoadingNewer = false

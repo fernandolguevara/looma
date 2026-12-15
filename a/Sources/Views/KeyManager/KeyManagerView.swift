@@ -74,6 +74,7 @@ struct KeyManagerView: View {
         message: Text("This removes every saved key and local relay configuration from this device. Make sure you have a backup before deleting private keys."),
         primaryButton: .destructive(Text("Delete All")) {
           nostrData.storedRelays.deleteAllSnapshots()
+          nostrData.crewGraph.remove(owner: nil)
           keyManager.deleteAllKeys()
         },
         secondaryButton: .cancel()
@@ -83,9 +84,13 @@ struct KeyManagerView: View {
 
   private func deleteKeys(at offsets: IndexSet) {
     let keysToDelete = offsets.map { keyManager.storedKeys[$0] }
+    let owners = Set(keysToDelete.compactMap { keyManager.publicKeyHex(for: $0) })
     let failedDeletions = keysToDelete.filter { !keyManager.deleteKey($0) }
     if !failedDeletions.isEmpty {
       EfimerousManager.shared.showMessage("Could not delete key")
+    }
+    for owner in owners.subtracting(keyManager.storedPublicKeyHexes) {
+      nostrData.crewGraph.remove(owner: owner.lowercased())
     }
   }
 
