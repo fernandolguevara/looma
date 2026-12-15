@@ -1,5 +1,6 @@
 import AVFoundation
 import NostrKit
+import SwiftUI
 import XCTest
 
 @testable import a
@@ -12,6 +13,156 @@ final class EmbeddedEventTests: XCTestCase {
   private let bob = String(repeating: "b2", count: 32)
   private let carol = String(repeating: "c3", count: 32)
   private let pollID = String(repeating: "5", count: 64)
+
+  /// Measure unattached hosts so no appearance task can resolve the quote
+  /// before its first sizing pass. Recreating the host simulates cell reuse.
+  @MainActor
+  func testRecreatedQuoteMeasuresCachedMediaBeforeAppearance() throws {
+    let suite = "quote-sizing-\(UUID().uuidString)"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let safety = ContentSafetyStore(defaults: defaults)
+    let coordinator = Coordinator(defaults: defaults)
+    let keyManager = KeyManager()
+    let data = NostrData.shared
+    let id = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased() + alice.prefix(32)
+    let url = "https://example.invalid/chart.png"
+    let item = FeedItem(
+      id: id, pubkey: alice, createdAt: .now, createdAtTimestamp: 123,
+      content: "One chart\nTwo lines\nThree lines\n\(url)",
+      tags: [NostrTag(id: "imeta", values: ["url \(url)", "dim 600x400"])],
+      replyTo: nil, rootEventId: nil, hashtags: [], isSensitiveContent: false,
+      sensitiveContentReason: ""
+    )
+
+    func height(_ eventID: String, source: String = "") -> CGFloat {
+      let card = EventReferencePreview(
+        reference: NostrEventReference(id: eventID), sourceEventID: source
+      )
+      .environmentObject(data)
+      .environmentObject(keyManager)
+      .environmentObject(safety)
+      .environmentObject(coordinator)
+      .environmentObject(AppNavigation())
+      .environmentObject(EventMediaPresenter())
+      return UIHostingController(rootView: card)
+        .sizeThatFits(in: CGSize(width: 340, height: 2000)).height
+    }
+
+    let placeholder = height(id)
+    data.rememberTextNote(item)
+    let resolved = height(id)
+    XCTAssertGreaterThan(resolved, placeholder + 100)
+    XCTAssertEqual(height(id), resolved, accuracy: 0.5)
+    XCTAssertEqual(height(bob), placeholder, accuracy: 0.5)
+    XCTAssertEqual(height(id, source: id), placeholder, accuracy: 0.5)
+    XCTAssertTrue(safety.hideEvent(id))
+    XCTAssertLessThan(height(id), resolved)
+
+    // A `note` link (no kind) to a remembered poll measures the poll too.
+    let pollEventID = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+      + alice.prefix(32)
+    let poll = try XCTUnwrap(LookupOnlyEvent(event: try event(
+      id: pollEventID, kind: LookupOnlyEventKind.poll, publicKey: alice,
+      tags: [["option", "a", "Yes"], ["option", "b", "No"], ["option", "c", "Later"]],
+      content: "Ship it?"
+    )))
+    EmbeddedEventLookup.remember(poll)
+    XCTAssertGreaterThan(height(pollEventID), placeholder + 40)
+  }
+
+  /// A card that stays alive across disappear and reappear (a retained cell)
+  /// keeps its resolved quote even after the session cache evicted it, so it
+  /// never collapses to the placeholder and grows again.
+  @MainActor
+  func testRetainedQuoteKeepsItsHeightAcrossReappearance() throws {
+    let suite = "quote-retained-\(UUID().uuidString)"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let data = NostrData.shared
+    let id = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased() + alice.prefix(32)
+    let url = "https://example.invalid/retained.png"
+    let item = FeedItem(
+      id: id, pubkey: alice, createdAt: .now, createdAtTimestamp: 123,
+      content: "Retained\n\(url)",
+      tags: [NostrTag(id: "imeta", values: ["url \(url)", "dim 600x400"])],
+      replyTo: nil, rootEventId: nil, hashtags: [], isSensitiveContent: false,
+      sensitiveContentReason: ""
+    )
+    data.rememberTextNote(item)
+    defer { data.forgetTextNote(eventID: id) }
+
+    let host = UIHostingController(rootView: AnyView(
+      EventReferencePreview(reference: NostrEventReference(id: id), sourceEventID: "")
+        .environmentObject(data)
+        .environmentObject(KeyManager())
+        .environmentObject(ContentSafetyStore(defaults: defaults))
+        .environmentObject(Coordinator(defaults: defaults))
+        .environmentObject(AppNavigation())
+        .environmentObject(EventMediaPresenter())
+    ))
+    let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 340, height: 2000))
+    func height() -> CGFloat {
+      host.sizeThatFits(in: CGSize(width: 340, height: 2000)).height
+    }
+    func settle() {
+      host.view.setNeedsLayout()
+      host.view.layoutIfNeeded()
+      RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+    }
+
+    window.rootViewController = host
+    window.isHidden = false
+    settle()
+    let resolved = height()
+    XCTAssertGreaterThan(resolved, 200, "The quote and its image, not the placeholder")
+
+    // Disappear, lose the cache entry, then appear again with the same state.
+    window.rootViewController = nil
+    settle()
+    data.forgetTextNote(eventID: id)
+    XCTAssertNil(data.cachedQuote(for: NostrEventReference(id: id)))
+    window.rootViewController = host
+    XCTAssertEqual(height(), resolved, accuracy: 0.5)
+    settle()
+    XCTAssertEqual(height(), resolved, accuracy: 0.5)
+    window.isHidden = true
+  }
+
+  /// The first layout pass and the lookup agree on what a reference names.
+  @MainActor
+  func testCachedQuoteRoutesLikeTheLookup() throws {
+    let data = NostrData.shared
+    let noteID = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+      + bob.prefix(32)
+    let pollEventID = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+      + carol.prefix(32)
+    let note = FeedItem(
+      id: noteID, pubkey: bob, createdAt: .now, createdAtTimestamp: 1,
+      content: "hi", tags: [], replyTo: nil, rootEventId: nil, hashtags: [],
+      isSensitiveContent: false, sensitiveContentReason: ""
+    )
+    let poll = try XCTUnwrap(LookupOnlyEvent(event: try event(
+      id: pollEventID, kind: LookupOnlyEventKind.poll, publicKey: carol,
+      tags: [["option", "a", "Yes"], ["option", "b", "No"]], content: "?"
+    )))
+
+    XCTAssertNil(data.cachedQuote(for: NostrEventReference(id: noteID)))
+    XCTAssertNil(data.cachedQuote(for: NostrEventReference(id: pollEventID)))
+    data.rememberTextNote(note)
+    EmbeddedEventLookup.remember(poll)
+
+    // A kindless reference is a note first, then a lookup-only event.
+    XCTAssertEqual(data.cachedQuote(for: NostrEventReference(id: noteID)), .note(note))
+    XCTAssertEqual(data.cachedQuote(for: NostrEventReference(id: pollEventID)), .lookupOnly(poll))
+    // A named kind is only ever that role: never a note in place of a poll.
+    XCTAssertEqual(
+      data.cachedQuote(for: NostrEventReference(id: pollEventID, kind: LookupOnlyEventKind.poll)),
+      .lookupOnly(poll)
+    )
+    XCTAssertNil(data.cachedQuote(for: NostrEventReference(id: pollEventID, kind: 1)))
+    XCTAssertNil(data.cachedQuote(for: NostrEventReference(id: noteID, kind: LookupOnlyEventKind.poll)))
+  }
 
   // MARK: naddr
 

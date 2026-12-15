@@ -10,6 +10,7 @@
 		00B66C012EB70000007FF8F2 /* ThreadProtocolTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00B66C002EB70000007FF8F2 /* ThreadProtocolTests.swift */; };
 		A0C0DE000000000000000029 /* EmbeddedEventTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE000000000000000028 /* EmbeddedEventTests.swift */; };
 		00B66D112EB80000007FF8F2 /* ProfileSearchTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00B66D102EB80000007FF8F2 /* ProfileSearchTests.swift */; };
+		C7A1B2C3D4E5F60718293A41 /* CrewGraphTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C7A1B2C3D4E5F60718293A42 /* CrewGraphTests.swift */; };
 		00B66E112EB90000007FF8F2 /* HomeFeedBackpressureTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00B66E102EB90000007FF8F2 /* HomeFeedBackpressureTests.swift */; };
 		00B66F012EBA0000007FF8F2 /* LinkPreviewCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00B66F002EBA0000007FF8F2 /* LinkPreviewCard.swift */; };
 		A0C0DE000000000000000027 /* EventEmbedViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE000000000000000026 /* EventEmbedViews.swift */; };
@@ -180,6 +181,7 @@
 		A0C0DE0000000000000000F7 /* VideoReelView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE0000000000000000F6 /* VideoReelView.swift */; };
 		A0C0DE000000000000000002 /* EventContent.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE000000000000000001 /* EventContent.swift */; };
 		14CDB25A2A046378003D6787 /* ContactList.swift in Sources */ = {isa = PBXBuildFile; fileRef = 14CDB1AE2A046376003D6787 /* ContactList.swift */; };
+		BC9C2E6C430E485780AE01A1 /* CrewGraph.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC9C2E6C430E485780AE01A2 /* CrewGraph.swift */; };
 		00B66B112EAFD8A7007FF8F2 /* Reaction.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00B66B102EAFD8A7007FF8F2 /* Reaction.swift */; };
 		00B679012EC40000007FF8F2 /* ZapReceipt.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00B679002EC40000007FF8F2 /* ZapReceipt.swift */; };
 		00B66B312EB10000007FF8F2 /* DirectMessage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00B66B302EB10000007FF8F2 /* DirectMessage.swift */; };
@@ -324,6 +326,7 @@
 		00B66C022EB70000007FF8F2 /* aTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = aTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		A0C0DE000000000000000028 /* EmbeddedEventTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EmbeddedEventTests.swift; sourceTree = "<group>"; };
 		00B66D102EB80000007FF8F2 /* ProfileSearchTests.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = ProfileSearchTests.swift; sourceTree = "<group>"; };
+		C7A1B2C3D4E5F60718293A42 /* CrewGraphTests.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = CrewGraphTests.swift; sourceTree = "<group>"; };
 		00B66E102EB90000007FF8F2 /* HomeFeedBackpressureTests.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = HomeFeedBackpressureTests.swift; sourceTree = "<group>"; };
 		00B66F002EBA0000007FF8F2 /* LinkPreviewCard.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = LinkPreviewCard.swift; sourceTree = "<group>"; };
 		A0C0DE000000000000000026 /* EventEmbedViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EventEmbedViews.swift; sourceTree = "<group>"; };
@@ -491,6 +494,7 @@
 		A0C0DE0000000000000000F6 /* VideoReelView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VideoReelView.swift; sourceTree = "<group>"; };
 		A0C0DE000000000000000001 /* EventContent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EventContent.swift; sourceTree = "<group>"; };
 		14CDB1AE2A046376003D6787 /* ContactList.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = ContactList.swift; sourceTree = "<group>"; };
+		BC9C2E6C430E485780AE01A2 /* CrewGraph.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = CrewGraph.swift; sourceTree = "<group>"; };
 		00B66B102EAFD8A7007FF8F2 /* Reaction.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = Reaction.swift; sourceTree = "<group>"; };
 		00B679002EC40000007FF8F2 /* ZapReceipt.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = ZapReceipt.swift; sourceTree = "<group>"; };
 		00B66B302EB10000007FF8F2 /* DirectMessage.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = DirectMessage.swift; sourceTree = "<group>"; };
@@ -672,6 +676,7 @@
 				A0C0DE000000000000000022 /* LookupOnlyEvents.swift */,
 				A0C0DE000000000000000020 /* NostrAddressReference.swift */,
 				14CDB1AE2A046376003D6787 /* ContactList.swift */,
+				BC9C2E6C430E485780AE01A2 /* CrewGraph.swift */,
 				00B66B102EAFD8A7007FF8F2 /* Reaction.swift */,
 				00B679002EC40000007FF8F2 /* ZapReceipt.swift */,
 				00B66B302EB10000007FF8F2 /* DirectMessage.swift */,
@@ -984,6 +989,7 @@
 				00B66C002EB70000007FF8F2 /* ThreadProtocolTests.swift */,
 				00B66D102EB80000007FF8F2 /* ProfileSearchTests.swift */,
 				A0C0DE000000000000000028 /* EmbeddedEventTests.swift */,
+				C7A1B2C3D4E5F60718293A42 /* CrewGraphTests.swift */,
 				00B66E102EB90000007FF8F2 /* HomeFeedBackpressureTests.swift */,
 				00B66F102EBA0000007FF8F2 /* LinkPreviewTests.swift */,
 				00B673102EBE0000007FF8F2 /* IdentityCodecTests.swift */,
@@ -1675,6 +1681,7 @@
 				00B66C012EB70000007FF8F2 /* ThreadProtocolTests.swift in Sources */,
 				00B66D112EB80000007FF8F2 /* ProfileSearchTests.swift in Sources */,
 				A0C0DE000000000000000029 /* EmbeddedEventTests.swift in Sources */,
+				C7A1B2C3D4E5F60718293A41 /* CrewGraphTests.swift in Sources */,
 				00B66E112EB90000007FF8F2 /* HomeFeedBackpressureTests.swift in Sources */,
 				00B66F112EBA0000007FF8F2 /* LinkPreviewTests.swift in Sources */,
 				00B673112EBE0000007FF8F2 /* IdentityCodecTests.swift in Sources */,
@@ -1788,6 +1795,7 @@
 				00B67B012EC60000007FF8F2 /* DirectMessageOutbox.swift in Sources */,
 				00B67C012EC70000007FF8F2 /* PublishedRelayLists.swift in Sources */,
 				14CDB25A2A046378003D6787 /* ContactList.swift in Sources */,
+				BC9C2E6C430E485780AE01A1 /* CrewGraph.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -1986,7 +1994,9 @@
 				DEVELOPMENT_TEAM = PWL88685ZN;
 				ENABLE_APP_SANDBOX = YES;
 				ENABLE_HARDENED_RUNTIME = YES;
+				ENABLE_OUTGOING_NETWORK_CONNECTIONS = YES;
 				ENABLE_PREVIEWS = YES;
+				ENABLE_RESOURCE_ACCESS_AUDIO_INPUT = YES;
 				ENABLE_USER_SELECTED_FILES = readonly;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
@@ -2008,13 +2018,13 @@
 				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
 				LD_RUNPATH_SEARCH_PATHS = "@executable_path/Frameworks";
 				"LD_RUNPATH_SEARCH_PATHS[sdk=macosx*]" = "@executable_path/../Frameworks";
-				MACOSX_DEPLOYMENT_TARGET = 26.0;
 				MARKETING_VERSION = 1.3.4;
 				PRODUCT_BUNDLE_IDENTIFIER = a.logicomnipresence.com;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				PROVISIONING_PROFILE_SPECIFIER = "";
-				SDKROOT = auto;
-				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator macosx";
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = YES;
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
 				SWIFT_VERSION = 5.0;
@@ -2038,7 +2048,9 @@
 				DEVELOPMENT_TEAM = PWL88685ZN;
 				ENABLE_APP_SANDBOX = YES;
 				ENABLE_HARDENED_RUNTIME = YES;
+				ENABLE_OUTGOING_NETWORK_CONNECTIONS = YES;
 				ENABLE_PREVIEWS = YES;
+				ENABLE_RESOURCE_ACCESS_AUDIO_INPUT = YES;
 				ENABLE_USER_SELECTED_FILES = readonly;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
@@ -2060,13 +2072,13 @@
 				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
 				LD_RUNPATH_SEARCH_PATHS = "@executable_path/Frameworks";
 				"LD_RUNPATH_SEARCH_PATHS[sdk=macosx*]" = "@executable_path/../Frameworks";
-				MACOSX_DEPLOYMENT_TARGET = 26.0;
 				MARKETING_VERSION = 1.3.4;
 				PRODUCT_BUNDLE_IDENTIFIER = a.logicomnipresence.com;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				PROVISIONING_PROFILE_SPECIFIER = "";
-				SDKROOT = auto;
-				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator macosx";
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = YES;
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = "1,2";

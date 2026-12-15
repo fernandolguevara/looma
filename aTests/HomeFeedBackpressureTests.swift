@@ -66,63 +66,6 @@ final class HomeFeedBackpressureTests: XCTestCase {
     XCTAssertEqual(Set(groups.flatMap(\.authors)), Set(authors))
   }
 
-  func testCrewGraphNormalizesFollowsWithoutTheOwner() {
-    let owner = String(repeating: "0", count: 64)
-    let alice = String(repeating: "a", count: 64)
-    let bob = String(repeating: "b", count: 64)
-
-    XCTAssertEqual(
-      CrewGraphPolicy.normalizedKeys([alice.uppercased(), bob, alice, owner], excluding: owner),
-      [alice, bob]
-    )
-  }
-
-  func testCircleOfTrustKeepsAccountsSeveralFollowsAgreeOnMostSharedFirst() {
-    let owner = String(repeating: "0", count: 64)
-    let alice = String(repeating: "a", count: 64)
-    let bob = String(repeating: "b", count: 64)
-    let carol = String(repeating: "c", count: 64)
-    let dave = String(repeating: "d", count: 64)
-    let erin = String(repeating: "e", count: 64)
-    let frank = String(repeating: "f", count: 64)
-
-    let trusted = CircleOfTrustPolicy.trustedAccounts(
-      sources: [alice, bob, carol],
-      followingByAuthor: [
-        // A list repeating an account still vouches for it once.
-        alice: [owner, bob, dave, dave, erin, frank.uppercased()],
-        bob: [dave, erin],
-        carol: [dave, frank],
-      ],
-      excluding: [alice, bob, carol],
-      ownerPublicKey: owner
-    )
-
-    // dave: 3 sources; erin, frank: 2; the owner and direct follows never count.
-    XCTAssertEqual(trusted, [dave, erin, frank])
-  }
-
-  func testCircleOfTrustNeedsAtLeastTwoSourcesAndIsCapped() {
-    let owner = String(repeating: "0", count: 64)
-    let sources = ["1", "2"].map { String(repeating: $0, count: 64) }
-    let shared = (0..<(CircleOfTrustPolicy.maximumTrustedAccounts + 10)).map {
-      String(format: "%064x", $0 + 100)
-    }
-    let single = String(repeating: "9", count: 64)
-
-    let trusted = CircleOfTrustPolicy.trustedAccounts(
-      sources: sources,
-      followingByAuthor: [sources[0]: shared + [single], sources[1]: shared],
-      excluding: Set(sources),
-      ownerPublicKey: owner
-    )
-
-    XCTAssertEqual(CircleOfTrustPolicy.minimumSharedFollows, 2)
-    XCTAssertEqual(trusted.count, CircleOfTrustPolicy.maximumTrustedAccounts)
-    XCTAssertFalse(trusted.contains(single))
-    XCTAssertEqual(trusted, Array(shared.sorted().prefix(CircleOfTrustPolicy.maximumTrustedAccounts)))
-  }
-
   func testAuthorOutboxChunksLargeAuthorGroupsWithoutDroppingCoverage() {
     let authors = (0..<401).map { String(format: "%064x", $0 + 1) }
     let chunks = AuthorOutboxFeed.authorChunks(authors)
@@ -1776,6 +1719,47 @@ final class HomeFeedBackpressureTests: XCTestCase {
     XCTAssertEqual(visibleIDs, Set(originalIDs))
   }
 
+  @MainActor
+  func testCrewMembershipGrowthReportsOnlyAddedAuthors() {
+    XCTAssertEqual(
+      HomeFeedController.addedCrewAuthors(from: .crew(pubkeys: ["a", "b"]), to: .crew(pubkeys: ["b", "c"])),
+      ["c"]
+    )
+    XCTAssertTrue(
+      HomeFeedController.addedCrewAuthors(from: .crew(pubkeys: ["a", "b"]), to: .crew(pubkeys: ["a"])).isEmpty
+    )
+    XCTAssertTrue(HomeFeedController.addedCrewAuthors(from: .global, to: .crew(pubkeys: ["a"])).isEmpty)
+  }
+
+  @MainActor
+  func testCrewGapFillMergesNewMembersInsideTheKeptWindow() {
+    let visible = [item("v1", at: 1_000), item("v2", at: 800), item("v3", at: 500)]
+    let floor = Date(timeIntervalSince1970: 500)
+    let fetched = [item("n1", at: 900), item("n2", at: 600), item("n3", at: 400), item("v2", at: 800)]
+
+    let merged = HomeFeedController.mergeCrewGap(
+      visible: visible, fetched: fetched, floor: floor, coveredThrough: nil
+    )
+
+    // n3 is older than the window and belongs to older pagination.
+    XCTAssertEqual(merged.map(\.id), ["v1", "n1", "v2", "n2", "v3"])
+  }
+
+  @MainActor
+  func testIncompleteCrewGapFillRestartsTheCursorWhereCoverageEnds() {
+    let visible = [item("v1", at: 1_000), item("v2", at: 800), item("v3", at: 500)]
+    let floor = Date(timeIntervalSince1970: 500)
+    let fetched = [item("n1", at: 900), item("n2", at: 700)]
+
+    let merged = HomeFeedController.mergeCrewGap(
+      visible: visible, fetched: fetched, floor: floor,
+      coveredThrough: Date(timeIntervalSince1970: 700)
+    )
+
+    // Rows below the covered range are dropped rather than leaving a gap.
+    XCTAssertEqual(merged.map(\.id), ["v1", "n1", "v2", "n2"])
+  }
+
   private func admit(
     _ eventID: String,
     at timestamp: Int64,
@@ -1944,6 +1928,223 @@ final class FeedCollectionScrollingTests: XCTestCase {
       collectionView.layoutAttributesForItem(at: IndexPath(item: index, section: 0))?.frame
     )
     return frame.minY - collectionView.contentOffset.y
+  }
+
+  func testTrustedAccountsUsesSavedRankingAndEmptiesOnAccountChange() async throws {
+    let schema = Schema([RCrewSnapshot.self, RContactList.self, RUserProfile.self])
+    let container = try ModelContainer(
+      for: schema, configurations: [ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)]
+    )
+    let context = ModelContext(container)
+    let alice = String(repeating: "a", count: 64)
+    let bob = String(repeating: "b", count: 64)
+    context.insert(RUserProfile(publicKey: alice, name: "Alice"))
+    for key in ["one", "two"] {
+      let list = RContactList(publicKey: key)
+      list.followingEventID = key
+      list.followingPublicKeys = [alice, bob]
+      list.followingRefreshedAt = Date()
+      context.insert(list)
+    }
+    try context.save()
+    let graph = CrewGraphCoordinator(container: container, refresh: { _, _, _, _ in
+      XCTFail("Viewing trusted accounts must use saved lists")
+      return []
+    })
+    let request = CrewRequest(owner: "owner", following: ["one", "two"], relayAddresses: [], online: true)
+    graph.select(request)
+    await graph.job?.value
+    let saved = try XCTUnwrap(graph.snapshot)
+    XCTAssertEqual(saved.entries.map(\.publicKey), [alice, bob])
+    let safety = ContentSafetyStore(storageKey: UUID().uuidString)
+    defer { safety.unblock(bob) }
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+    let window = UIWindow(windowScene: scene)
+    let host = UIHostingController(rootView: NavigationStack {
+      TrustedAccountsView(owner: request.owner)
+    }
+    .environment(graph)
+    .modelContainer(container)
+    .environmentObject(safety)
+    .environmentObject(NostrData.shared))
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer { window.isHidden = true }
+    try await settle()
+    let list = try XCTUnwrap(host.view.firstFeedSubview(ofType: UICollectionView.self))
+    XCTAssertEqual(list.numberOfItems(inSection: 0), 2)
+    safety.block(bob)
+    try await settle()
+    XCTAssertEqual(list.numberOfItems(inSection: 0), 1)
+    XCTAssertEqual(graph.snapshot, saved)
+    graph.select(nil)
+    try await settle()
+    XCTAssertNil(host.view.firstFeedSubview(ofType: UICollectionView.self))
+  }
+
+  func testCrewSettingsKeepsActionInPlaceThroughRefreshAndDismissal() async throws {
+    let schema = Schema([RCrewSnapshot.self, RContactList.self, RUserProfile.self, VerseWatcher.self])
+    let container = try ModelContainer(
+      for: schema, configurations: [ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)]
+    )
+    let context = ModelContext(container)
+    for key in ["a", "b"] {
+      let list = RContactList(publicKey: key)
+      list.followingEventID = "version-\(key)"
+      list.followingPublicKeys = ["shared"]
+      list.followingRefreshedAt = Date()
+      context.insert(list)
+    }
+    try context.save()
+    let (gate, release) = AsyncStream<Void>.makeStream()
+    defer { release.finish() }
+    let graph = CrewGraphCoordinator(container: container, refresh: { keys, _, _, _ in
+      for await _ in gate { break }
+      return Set(keys)
+    })
+    let request = CrewRequest(owner: "owner", following: ["a", "b"], relayAddresses: [], online: true)
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+    let window = UIWindow(windowScene: scene)
+    let root = UIViewController()
+    window.rootViewController = root
+    window.makeKeyAndVisible()
+    defer { window.isHidden = true }
+
+    let safety = ContentSafetyStore()
+    func settings(_ reach: CrewReach, _ section: FeedSettingsSection = .crew) -> some View {
+      FeedSettingsView(
+        ownerPublicKey: request.owner, selection: .constant(section),
+        crewReach: .constant(reach), graph: graph, followingCount: 2, onVerseChange: {}
+      ).modelContainer(container).environmentObject(safety)
+    }
+    let sheet = UIHostingController(rootView: settings(.following))
+    root.present(sheet, animated: false)
+    try await settle()
+    graph.select(request)
+    sheet.rootView = settings(.circleOfTrust)
+    await graph.job?.value
+    try await settle()
+    let saved = try XCTUnwrap(graph.snapshot)
+    XCTAssertEqual(saved.entries.count, 1)
+
+    func actionPosition() throws -> CGFloat {
+      let list = try XCTUnwrap(sheet.view.firstFeedSubview(ofType: UICollectionView.self))
+      let status = list.numberOfSections - 1
+      XCTAssertGreaterThanOrEqual(status, 0)
+      XCTAssertEqual(list.numberOfItems(inSection: status), 5)
+      let action = IndexPath(item: 4, section: status)
+      return try XCTUnwrap(list.layoutAttributesForItem(at: action)).frame.minY
+    }
+    let restingY = try actionPosition()
+    graph.recalculate()
+    try await settle()
+    XCTAssertEqual(try actionPosition(), restingY, accuracy: 0.5)
+    sheet.rootView = settings(.circleOfTrust, .verse)
+    try await settle()
+    sheet.rootView = settings(.circleOfTrust)
+    try await settle()
+    XCTAssertEqual(graph.snapshot, saved)
+    root.dismiss(animated: false)
+    try await settle()
+    XCTAssertNil(root.presentedViewController)
+    XCTAssertNotNil(graph.progress)
+    release.yield()
+    await graph.job?.value
+    XCTAssertNil(graph.progress)
+    XCTAssertFalse(graph.failed)
+    XCTAssertEqual(graph.snapshot?.entries, saved.entries)
+    sheet.overrideUserInterfaceStyle = .dark
+    sheet.rootView = settings(.circleOfTrust)
+    root.present(sheet, animated: false)
+    try await settle()
+    XCTAssertEqual(try actionPosition(), restingY, accuracy: 0.5)
+    root.dismiss(animated: false)
+    graph.select(nil)
+  }
+
+  private struct CrewHarness: View {
+    @ObservedObject var controller: HomeFeedController
+
+    var body: some View {
+      FeedCollectionView(
+        rows: controller.visibleItems,
+        footer: controller.olderPageState,
+        contentIdentity: controller.listIdentity,
+        rowSpacing: 10,
+        contentInsets: .zero,
+        rowContent: { _ in Color.blue.frame(height: 120) },
+        footerContent: { _ in Color.clear.frame(height: 44) },
+        onNearEnd: {}
+      )
+    }
+  }
+
+  func testCrewRefreshPreservesDeepReadingRowAndSkipsRemovedAnchor() async throws {
+    let schema = Schema([RTextNote.self, RRepost.self, RUserProfile.self])
+    let config = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
+    let container = try ModelContainer(for: schema, configurations: [config])
+    let context = ModelContext(container)
+    let now = Date()
+    let authors = (0..<50).map { String(format: "%064x", $0 + 1) }
+    for (index, author) in authors.enumerated() {
+      context.insert(RTextNote(
+        eventId: "row-\(index)", publicKey: author, content: "Crew post \(index)",
+        createdAt: now.addingTimeInterval(-Double(index))
+      ))
+    }
+    try context.save()
+
+    let controller = HomeFeedController()
+    controller.configure(modelContainer: container, nostrData: .shared)
+    var crew = Set(authors.dropFirst())
+    controller.setScope(.crew(pubkeys: crew), owner: "alice")
+    controller.loadOlder()
+    XCTAssertGreaterThan(controller.visibleItems.count, 24)
+    let identity = controller.listIdentity
+    let host = UIHostingController(rootView: CrewHarness(controller: controller))
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+    let window = UIWindow(windowScene: scene)
+    window.frame = CGRect(x: 0, y: 0, width: 390, height: 700)
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer { window.isHidden = true }
+    try await settle()
+    let view = try XCTUnwrap(host.view.firstFeedSubview(ofType: UICollectionView.self))
+    view.scrollToItem(at: IndexPath(item: 16, section: 0), at: .top, animated: false)
+    try await settle()
+
+    func position(_ id: String) throws -> CGFloat {
+      let index = try XCTUnwrap(controller.visibleItems.firstIndex { $0.id == id })
+      let frame = try XCTUnwrap(view.layoutAttributesForItem(at: IndexPath(item: index, section: 0)))
+      return frame.frame.minY - view.contentOffset.y
+    }
+    let top = view.contentOffset.y + view.adjustedContentInset.top
+    let first = try XCTUnwrap(view.indexPathsForVisibleItems.sorted().first {
+      (view.layoutAttributesForItem(at: $0)?.frame.maxY ?? 0) > top
+    })
+    XCTAssertGreaterThan(first.item, controller.initialPageSize)
+    let removed = controller.visibleItems[first.item]
+    let retained = controller.visibleItems[first.item + 1]
+    let originalY = try position(retained.id)
+    crew.remove(removed.actorPublicKey)
+    controller.setScope(.crew(pubkeys: crew), owner: "alice")
+    try await settle()
+    XCTAssertEqual(identity, controller.listIdentity)
+    XCTAssertFalse(controller.visibleItems.contains { $0.id == removed.id })
+    XCTAssertEqual(try position(retained.id), originalY, accuracy: 0.5)
+
+    crew.insert(authors[0])
+    controller.setScope(.crew(pubkeys: crew), owner: "alice")
+    try await settle()
+    XCTAssertEqual(controller.visibleItems.first?.id, "row-0")
+    XCTAssertEqual(try position(retained.id), originalY, accuracy: 0.5)
+
+    controller.resetForIdentityChange()
+    controller.setScope(.crew(pubkeys: crew), owner: "bob")
+    try await settle()
+    XCTAssertNotEqual(identity, controller.listIdentity)
+    XCTAssertEqual(view.contentOffset.y, -view.adjustedContentInset.top, accuracy: 0.5)
+    XCTAssertNotEqual(controller.listIdentity, HomeFeedListIdentity(scope: .global, owner: "bob"))
   }
 
   func testFeedKeepsTheReadingRowAcrossPagesAndLoadsAheadOnce() async throws {

@@ -131,13 +131,25 @@ is a typed model with a parser, a renderer fallback, fixtures and tests.
   relays. A relay limit bounds how many run at once, never which are asked.
   Replaceable articles are selected (newest wins) after every relay has
   answered or timed out; an id names one event, so the first valid answer wins.
-  Results are kept in bounded session caches, never in SwiftData.
+  Results are kept in bounded session caches, never in SwiftData: one
+  `NSCache` each for articles, other addressable events and lookup-only
+  events, at most 200 entries each (`EmbeddedEventLookup.bounded`).
 - **Quotes**: a `nevent` that names a lookup-only kind goes straight to
   `EmbeddedEventLookup`. A `note` or a `nevent` without a kind is a note until
-  no note answers, then it is tried as lookup-only. A quoted poll or voice
-  message follows the same safety rules as a quoted note (content warnings,
-  blocked authors, hidden events) and has no thread to open, so its author line
-  opens the author's profile.
+  no note answers, then it is tried as lookup-only. When a quoted note or
+  lookup-only event is in a bounded session cache, a recreated feed cell
+  measures the actual quote on its first layout pass. `NostrData.cachedQuote`
+  reads those caches with the same routing as the lookup and returns a typed
+  `CachedQuote`; views never repeat that routing. Every note a quote resolves
+  is remembered in `NostrData.lookedUpTextNotes`, at most 200 entries. The
+  system may evict any of these caches earlier under memory pressure. A
+  recreated cell whose quote was evicted measures the placeholder first and
+  grows once the lookup answers; layout never reads SwiftData to avoid that.
+  A retained card keeps its resolved content when it reappears, even after
+  eviction. Both paths apply current content safety and attachment settings.
+  A quoted poll or voice message follows the same safety rules as a quoted
+  note (content warnings, blocked authors, hidden events) and has no thread
+  to open, so its author line opens the author's profile.
 - **Articles** have no reader in the app: the card opens the article's public
   page. Only published articles get a card, never drafts.
 - **Polls** count votes the NIP-88 way (`NostrPollTally`): one response per

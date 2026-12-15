@@ -93,11 +93,17 @@ relay outside that set, the card or thread shows `Authenticate and Load` before
 opening the external socket. Successful device-owner authentication approves
 only that visible lookup. When disabled, the existing automatic lookup remains.
 
-Every lookup that can reach an external relay takes `allowsExternalRelayReads`
+Every event reference lookup that can reach an external relay takes
+`allowsExternalRelayReads`
 explicitly; none defaults to allowing it, so a new call site has to decide.
 The protection covers event references (cards, quotes, polls and threads,
 including a report's evidence). Opening a profile feed and hydrating missing
 profile metadata still read an author's NIP-65 write relays automatically.
+
+[Circle of Trust and Crew feed reads](feed-relays.md#circle-of-trust-and-relay-privacy)
+run automatically with either setting. This includes relay discovery, fetching
+follow lists for the ranking and fetching Crew posts. Event references inside
+those posts still follow the active account’s authentication preference.
 
 ## Regression contract
 

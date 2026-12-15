@@ -229,7 +229,8 @@ struct FeedCollectionView<
         // Rows inserted above the reading position (a refresh while scrolled
         // down) leave the rows being read where they are.
         // Another list's rows have no place in this one's reading position.
-        let anchor = structureChanged && !isNewList && !isAtTop ? visibleAnchor() : nil
+        let anchor = structureChanged && !isNewList && !isAtTop
+          ? visibleAnchor(surviving: newRowsByID) : nil
         hasApplied = true
         self.header = header
         rowsByID = newRowsByID
@@ -286,12 +287,12 @@ struct FeedCollectionView<
       return collectionView.contentOffset.y + collectionView.adjustedContentInset.top <= 1
     }
 
-    private func visibleAnchor() -> Anchor? {
+    private func visibleAnchor(surviving rows: [String: Row]) -> Anchor? {
       guard let collectionView, let dataSource else { return nil }
       let viewportTop = collectionView.contentOffset.y + collectionView.adjustedContentInset.top
       for indexPath in collectionView.indexPathsForVisibleItems.sorted() {
         guard let item = dataSource.itemIdentifier(for: indexPath),
-          case .row = item,
+          case .row(let id) = item, rows[id] != nil,
           let attributes = collectionView.layoutAttributesForItem(at: indexPath),
           attributes.frame.maxY > viewportTop
         else {
