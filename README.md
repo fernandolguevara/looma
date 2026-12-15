@@ -75,12 +75,12 @@ documented in
 - `web/` contains the Astro 7 public website and legal pages.
 - `docs/` contains implementation plans and internal product policies.
 
-## Build the iOS app
+## Run on iOS or Mac
 
 Requirements:
 
 - A current stable version of Xcode.
-- An iOS simulator or configured development device.
+- An iOS simulator, a configured iOS device, or a Mac running macOS 26 or later.
 
 Clone and open the project:
 
@@ -90,7 +90,7 @@ cd a
 open a.xcodeproj
 ```
 
-Select the `a` scheme and run it from Xcode.
+Select the `a` scheme in Xcode. For Mac, choose **My Mac (Mac Catalyst)** so the app can use UIKit. For iOS, choose an iPhone or iPad simulator or device. Press **⌘R** to run.
 
 ## Run the public website
 
