@@ -548,9 +548,10 @@ extension RootView {
       )
     ) {
       HStack(spacing: 12) {
-        Image(systemName: nostrData.isNetworkEnabled ? "power.circle.fill" : "power.circle")
+      Circle()
+          .fill(nostrData.isNetworkEnabled ? Color.green : Color.gray)
+          .frame(width: 12, height: 12)
           .frame(minWidth: 20)
-          .foregroundStyle(nostrData.isNetworkEnabled ? .green : .secondary)
 
         VStack(alignment: .leading, spacing: 2) {
           Text(nostrData.isNetworkEnabled ? "Online" : "Offline")

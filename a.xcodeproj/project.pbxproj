@@ -143,6 +143,7 @@
 		14CDB10C2A04059F003D6787 /* HexCoding.swift in Sources */ = {isa = PBXBuildFile; fileRef = 14CDB10B2A04059F003D6787 /* HexCoding.swift */; };
 		14CDB1182A045B41003D6787 /* IdentityKeys.swift in Sources */ = {isa = PBXBuildFile; fileRef = 14CDB1172A045B41003D6787 /* IdentityKeys.swift */; };
 		14CDB11B2A046138003D6787 /* KeyGenView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 14CDB11A2A046138003D6787 /* KeyGenView.swift */; };
+		14A3D0022A20000100000001 /* KeyIdentityAvatar3DView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 14A3D0012A20000100000001 /* KeyIdentityAvatar3DView.swift */; };
 		14CDB11E2A04624C003D6787 /* SDWebImageSVGCoder in Frameworks */ = {isa = PBXBuildFile; productRef = 14CDB11D2A04624C003D6787 /* SDWebImageSVGCoder */; };
 		14CDB1212A046274003D6787 /* SDWebImageSwiftUI in Frameworks */ = {isa = PBXBuildFile; productRef = 14CDB1202A046274003D6787 /* SDWebImageSwiftUI */; };
 		14CDB1DE2A046377003D6787 /* ReactionsBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = 14CDB1262A046375003D6787 /* ReactionsBar.swift */; };
@@ -458,6 +459,7 @@
 		14CDB10B2A04059F003D6787 /* HexCoding.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HexCoding.swift; sourceTree = "<group>"; };
 		14CDB1172A045B41003D6787 /* IdentityKeys.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IdentityKeys.swift; sourceTree = "<group>"; };
 		14CDB11A2A046138003D6787 /* KeyGenView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyGenView.swift; sourceTree = "<group>"; };
+		14A3D0012A20000100000001 /* KeyIdentityAvatar3DView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyIdentityAvatar3DView.swift; sourceTree = "<group>"; };
 		14CDB1262A046375003D6787 /* ReactionsBar.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = ReactionsBar.swift; sourceTree = "<group>"; };
 		14CDB1272A046375003D6787 /* ReactionsBarView.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = ReactionsBarView.swift; sourceTree = "<group>"; };
 		14CDB12A2A046375003D6787 /* ButtonStyles.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = ButtonStyles.swift; sourceTree = "<group>"; };
@@ -947,6 +949,7 @@
 		141E6B9E2A181B6E0082DA2A /* KeyGen */ = {
 			isa = PBXGroup;
 			children = (
+				14A3D0012A20000100000001 /* KeyIdentityAvatar3DView.swift */,
 				14CDB11A2A046138003D6787 /* KeyGenView.swift */,
 				141E6BA12A181B9C0082DA2A /* KeyGen.swift */,
 			);
@@ -1738,6 +1741,7 @@
 				14CDB26B2A046378003D6787 /* UserProfileListViewRow.swift in Sources */,
 				14CDB1E12A046377003D6787 /* ButtonStyles.swift in Sources */,
 				14CDB11B2A046138003D6787 /* KeyGenView.swift in Sources */,
+				14A3D0022A20000100000001 /* KeyIdentityAvatar3DView.swift in Sources */,
 				14CDB2612A046378003D6787 /* HomeView.swift in Sources */,
 				00B66B512EB30000007FF8F2 /* HomeFeedController.swift in Sources */,
 				14CDB1DE2A046377003D6787 /* ReactionsBar.swift in Sources */,

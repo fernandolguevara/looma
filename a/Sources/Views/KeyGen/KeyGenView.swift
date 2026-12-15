@@ -355,17 +355,10 @@ struct KeyGen: View {
   private var identityPreview: some View {
     VStack(spacing: 12) {
       Group {
-        if let activePublicKey {
-          AvatarView(publicKey: activePublicKey, size: Self.identityPreviewSize)
-        } else {
-          IdentityFaceAvatarView(
-            identity: "key-manager-placeholder",
-            animatesEyes: true
-          )
-          .grayscale(1)
-          .clipShape(Circle())
-          .accessibilityHidden(true)
-        }
+        KeyIdentityAvatar3DView(
+          identity: activePublicKey ?? "key-manager-placeholder",
+          isPlaceholder: activePublicKey == nil
+        )
       }
       .frame(
         width: Self.identityPreviewSize,

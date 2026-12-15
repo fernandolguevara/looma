@@ -8,57 +8,67 @@ import SwiftUI
 struct KeyManagerView: View {
   @EnvironmentObject var keyManager: KeyManager
   @EnvironmentObject private var nostrData: NostrData
+  @EnvironmentObject private var navigation: AppNavigation
 
-  @State private var showDeleteAllKeysAlert = false
+  @State private var pendingDeletion: StoredKeyDeletion?
 
   var body: some View {
     Form {
-        Section {
-          NavigationLink(value: AppNavigation.Route.addKey(mode: .generate)) {
-            Label("Create New Key", systemImage: "plus.circle")
-          }
-
-          NavigationLink(value: AppNavigation.Route.addKey(mode: .importExisting)) {
-            Label("Import Existing Key", systemImage: "square.and.arrow.down")
-          }
-        } footer: {
-          Text("Keys are saved in this device's Keychain.")
-        }
-
-        Section {
-          if keyManager.storedKeys.isEmpty {
-            Label("No saved keys", systemImage: "key")
-              .foregroundColor(.secondary)
-          } else {
-            ForEach(keyManager.storedKeys, id: \.self) { key in
-              NavigationLink(value: AppNavigation.Route.keyDetail(key: key)) {
-                StoredKeyRow(key: key)
+      Section {
+        if keyManager.storedKeys.isEmpty {
+          Label("No saved keys", systemImage: "key")
+            .foregroundStyle(.secondary)
+        } else {
+          ForEach(keyManager.storedKeys, id: \.self) { key in
+            NavigationLink(value: AppNavigation.Route.keyDetail(key: key)) {
+              StoredKeyRow(key: key)
+            }
+            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+              // The row stays in place while the alert awaits confirmation.
+              Button {
+                pendingDeletion = .single(key)
+              } label: {
+                Label("Delete", systemImage: "trash")
               }
+              .tint(.red)
             }
-            .onDelete(perform: deleteKeys)
           }
-        } header: {
-          Text("Stored Keys")
-        } footer: {
-          Text("Open a key to view details or make it active. Swipe left or use Edit to delete.")
         }
+      } header: {
+        Text("Stored Keys")
+      } footer: {
+        Text("Keys are saved in this device's Keychain.")
+      }
 
-        if !keyManager.storedKeys.isEmpty {
-          Section {
-            Button(role: .destructive) {
-              showDeleteAllKeysAlert = true
-            } label: {
-              Label("Delete All Keys", systemImage: "trash")
-            }
+      if !keyManager.storedKeys.isEmpty {
+        Section {
+          Button(role: .destructive) {
+            pendingDeletion = .all
+          } label: {
+            Label("Delete All Keys", systemImage: "trash")
           }
         }
+      }
     }
     .navigationTitle("Keys")
     .navigationBarTitleDisplayMode(.inline)
     .toolbar {
-      ToolbarItem(placement: .navigationBarTrailing) {
-        if !keyManager.storedKeys.isEmpty {
-          EditButton()
+      ToolbarItem(placement: .topBarTrailing) {
+        Menu {
+          Button {
+            navigation.push(.addKey(mode: .generate))
+          } label: {
+            Label("Create New Key", systemImage: "plus.circle")
+          }
+
+          Button {
+            navigation.push(.addKey(mode: .importExisting))
+          } label: {
+            Label("Import Existing Key", systemImage: "square.and.arrow.down")
+          }
+        } label: {
+          Label("Add Key", systemImage: "plus")
+            .labelStyle(.iconOnly)
         }
       }
     }
@@ -68,26 +78,16 @@ struct KeyManagerView: View {
     .refreshable {
       await refreshProfiles(force: true)
     }
-    .alert(isPresented: $showDeleteAllKeysAlert) {
-      Alert(
-        title: Text("Delete All Keys?"),
-        message: Text("This removes every saved key and local relay configuration from this device. Make sure you have a backup before deleting private keys."),
-        primaryButton: .destructive(Text("Delete All")) {
-          nostrData.storedRelays.deleteAllSnapshots()
-          nostrData.crewGraph.remove(owner: nil)
-          keyManager.deleteAllKeys()
-        },
-        secondaryButton: .cancel()
-      )
-    }
-  }
-
-  private func deleteKeys(at offsets: IndexSet) {
-    let keysToDelete = offsets.map { keyManager.storedKeys[$0] }
-    let owners = Set(keysToDelete.compactMap { keyManager.publicKeyHex(for: $0) })
-    keysToDelete.forEach { keyManager.deleteKey($0) }
-    for owner in owners.subtracting(keyManager.storedPublicKeyHexes) {
-      nostrData.crewGraph.remove(owner: owner.lowercased())
+    .confirmStoredKeyDeletion($pendingDeletion) { deletion in
+      switch deletion {
+      case .single(let key):
+        guard keyManager.storedKeys.contains(key) else { return }
+        deleteStoredKey(key, keyManager: keyManager, nostrData: nostrData)
+      case .all:
+        nostrData.storedRelays.deleteAllSnapshots()
+        nostrData.crewGraph.remove(owner: nil)
+        keyManager.deleteAllKeys()
+      }
     }
   }
 
@@ -99,6 +99,66 @@ struct KeyManagerView: View {
       nostrData: nostrData,
       force: force
     )
+  }
+}
+
+private enum StoredKeyDeletion {
+  case single(String)
+  case all
+
+  var title: LocalizedStringKey {
+    switch self {
+    case .single: "Delete Key?"
+    case .all: "Delete All Keys?"
+    }
+  }
+
+  var actionTitle: LocalizedStringKey {
+    switch self {
+    case .single: "Delete Key"
+    case .all: "Delete All"
+    }
+  }
+
+  var message: LocalizedStringKey {
+    switch self {
+    case .single:
+      "This removes the saved key from this device. Make sure you have a backup before deleting a private key."
+    case .all:
+      "This removes every saved key and local relay configuration from this device. Make sure you have a backup before deleting private keys."
+    }
+  }
+}
+
+/// Deletes one stored key. A saved Crew circle belongs to the account, not the
+/// key, so it is removed only once no stored key has that public key.
+@MainActor
+private func deleteStoredKey(_ key: String, keyManager: KeyManager, nostrData: NostrData) {
+  let owner = keyManager.publicKeyHex(for: key)
+  keyManager.deleteKey(key)
+  if let owner, !keyManager.storedPublicKeyHexes.contains(owner) {
+    nostrData.crewGraph.remove(owner: owner.lowercased())
+  }
+}
+
+private extension View {
+  func confirmStoredKeyDeletion(
+    _ deletion: Binding<StoredKeyDeletion?>,
+    onConfirm: @escaping (StoredKeyDeletion) -> Void
+  ) -> some View {
+    alert(
+      deletion.wrappedValue?.title ?? "Delete Key?",
+      isPresented: Binding(
+        get: { deletion.wrappedValue != nil },
+        set: { if !$0 { deletion.wrappedValue = nil } }
+      ),
+      presenting: deletion.wrappedValue
+    ) { request in
+      Button(request.actionTitle, role: .destructive) { onConfirm(request) }
+      Button("Cancel", role: .cancel) {}
+    } message: { request in
+      Text(request.message)
+    }
   }
 }
 
@@ -256,6 +316,7 @@ struct KeyDetailView: View {
   @State private var copiedTarget: StoredKeyCopyTarget?
   @State private var isSelectingKey = false
   @State private var isAuthenticatingPrivateKey = false
+  @State private var pendingDeletion: StoredKeyDeletion?
 
   init(key: String) {
     self.key = key
@@ -304,7 +365,36 @@ struct KeyDetailView: View {
     return false
   }
 
+  private var isStored: Bool {
+    keyManager.storedKeys.contains(key)
+  }
+
   var body: some View {
+    Group {
+      if isStored {
+        keyForm
+          .task(id: nip05VerificationTaskID) {
+            await verifyNIP05IfNeeded()
+          }
+      } else {
+        ContentUnavailableView("Key Unavailable", systemImage: "key")
+      }
+    }
+    .navigationTitle("Key")
+    .navigationBarTitleDisplayMode(.inline)
+    .confirmStoredKeyDeletion($pendingDeletion) { deletion in
+      guard case .single(let confirmedKey) = deletion, confirmedKey == key, isStored else { return }
+      deleteStoredKey(confirmedKey, keyManager: keyManager, nostrData: nostrData)
+    }
+    .onChange(of: isStored) { _, stillStored in
+      guard !stillStored else { return }
+      showsPrivateKey = false
+      pendingDeletion = nil
+      dismiss()
+    }
+  }
+
+  private var keyForm: some View {
     Form {
       Section {
         VStack(spacing: 12) {
@@ -407,11 +497,15 @@ struct KeyDetailView: View {
         .foregroundColor(isSelected || isSelectingKey ? .secondary : .accentColor)
         .disabled(isSelected || isSelectingKey)
       }
-    }
-    .navigationTitle("Key")
-    .navigationBarTitleDisplayMode(.inline)
-    .task(id: nip05VerificationTaskID) {
-      await verifyNIP05IfNeeded()
+
+      Section {
+        Button(role: .destructive) {
+          pendingDeletion = .single(key)
+        } label: {
+          Label("Delete Key", systemImage: "trash")
+        }
+        .disabled(isSelectingKey || isAuthenticatingPrivateKey)
+      }
     }
   }
 
@@ -488,6 +582,7 @@ struct KeyDetailView: View {
 
       await MainActor.run {
         isSelectingKey = false
+        guard isStored else { return }
 
         guard didAuthenticate else {
           EfimerousManager.shared.showMessage("Authentication canceled")
@@ -523,6 +618,7 @@ struct KeyDetailView: View {
 
       await MainActor.run {
         isAuthenticatingPrivateKey = false
+        guard isStored else { return }
 
         guard didAuthenticate else {
           EfimerousManager.shared.showMessage("Authentication canceled")
@@ -552,6 +648,7 @@ struct KeychainView_Previews: PreviewProvider {
     NavigationStack {
       KeyManagerView()
         .environmentObject(KeyManager())
+        .environmentObject(AppNavigation())
         .environmentObject(NostrData.shared)
     }
     .modelContainer(NostrData.shared.modelContainer)
