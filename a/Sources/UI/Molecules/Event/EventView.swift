@@ -6664,7 +6664,9 @@ private final class EventInlineVideoController: ObservableObject {
       object: player.currentItem,
       queue: .main
     ) { [weak self] _ in
-      Task { @MainActor in
+      // The capture list copies the weak reference, so the task never reads
+      // the observer closure's captured `self` from another context.
+      Task { @MainActor [weak self] in
         self?.pause()
         self?.onEnded?()
       }
@@ -6676,7 +6678,7 @@ private final class EventInlineVideoController: ObservableObject {
       switch item.status {
       case .failed:
         let error = item.error
-        Task { @MainActor in
+        Task { @MainActor [weak self] in
           guard let self, self.loadedURL == url else { return }
           self.fail(error ?? URLError(.unknown), url: url)
         }

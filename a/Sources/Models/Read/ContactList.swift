@@ -81,11 +81,13 @@ class RContactList {
   /// followed profiles is materialized for the screens that show this list;
   /// `materializesProfiles: false` is for lists read only to walk the social
   /// graph (Crew's wider circles), where hundreds of lists would otherwise
-  /// insert empty profiles for every account they follow.
+  /// insert empty profiles for every account they follow. A nil `refreshedAt`
+  /// stores a list that is not confirmed yet without marking it checked, so it
+  /// stays due for the confirmation that can still bring a newer version.
   @discardableResult
   func applyFollowingSnapshot(
     _ snapshot: NIP02FollowListSnapshot,
-    refreshedAt: Date,
+    refreshedAt: Date?,
     in context: ModelContext,
     materializesProfiles: Bool = true
   ) -> Bool {
@@ -97,7 +99,7 @@ class RContactList {
         createdAt: followingEventCreatedAt
       )
       guard snapshot.version.isNewer(than: stored) else {
-        self.followingRefreshedAt = refreshedAt
+        if let refreshedAt { self.followingRefreshedAt = refreshedAt }
         return false
       }
     }
@@ -107,7 +109,7 @@ class RContactList {
     followingTagsData = try? JSONEncoder().encode(snapshot.tags)
     followingEventID = snapshot.eventID
     followingEventCreatedAt = snapshot.createdAt
-    followingRefreshedAt = refreshedAt
+    if let refreshedAt { followingRefreshedAt = refreshedAt }
 
     guard materializesProfiles else {
       // Keep only the cached profiles that are still in the list.
@@ -465,14 +467,20 @@ struct NIP02FollowListRelayQuery: Sendable {
 }
 
 struct NIP02FollowListBatchFetchResult {
+  /// The newest list of each confirmed author: every relay query in its plan
+  /// completed, so no relay can still hold a newer one.
   let snapshotsByPublicKey: [String: NIP02FollowListSnapshot]
   let completedPublicKeys: Set<String>
+  /// The newest list received for every author, confirmed or not. A relay
+  /// that did not answer may still hold a newer one.
+  var receivedSnapshotsByPublicKey: [String: NIP02FollowListSnapshot] = [:]
 }
 
 /// Fetches replaceable kind-3 events for many authors without opening one
-/// socket per author. Each author is accepted only when every relay query in
+/// socket per author. An author is confirmed only when every relay query in
 /// that author's plan completed, so global replaceable-event ordering remains
-/// valid even when another relay times out.
+/// valid even when another relay times out. The newest list received so far is
+/// reported for every author, so a slow relay does not discard what arrived.
 enum NIP02FollowListBatchFetcher {
   static let maximumConcurrentQueries = 6
   private static let requestTimeout: TimeInterval = 10
@@ -537,15 +545,15 @@ enum NIP02FollowListBatchFetcher {
     let completedPublicKeys = Set(expectedQueryCounts.compactMap { publicKey, expectedCount in
       collected.0[publicKey] == expectedCount ? publicKey : nil
     })
-    let snapshotsByPublicKey = Dictionary(
-      grouping: collected.1.filter { completedPublicKeys.contains($0.publicKey) },
-      by: \.publicKey
-    )
-    .compactMapValues(NIP02FollowListSnapshot.newest(in:))
+    let receivedSnapshotsByPublicKey = Dictionary(grouping: collected.1, by: \.publicKey)
+      .compactMapValues(NIP02FollowListSnapshot.newest(in:))
 
     return NIP02FollowListBatchFetchResult(
-      snapshotsByPublicKey: snapshotsByPublicKey,
-      completedPublicKeys: completedPublicKeys
+      snapshotsByPublicKey: receivedSnapshotsByPublicKey.filter {
+        completedPublicKeys.contains($0.key)
+      },
+      completedPublicKeys: completedPublicKeys,
+      receivedSnapshotsByPublicKey: receivedSnapshotsByPublicKey
     )
   }
 

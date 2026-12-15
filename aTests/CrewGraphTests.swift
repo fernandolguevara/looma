@@ -18,17 +18,21 @@ final class CrewGraphTests: XCTestCase {
   private actor CrewRelayStub {
     var batches: [[String]] = []
     var missing = Set<String>()
+    /// Lists that arrive but are not confirmed: a relay in their plan did
+    /// not answer, so they are stored without being marked checked.
+    var unconfirmed = Set<String>()
     var date = Date(timeIntervalSince1970: 1_800_000_000)
 
-    func reset(missing: Set<String> = [], date: Date) {
+    func reset(missing: Set<String> = [], unconfirmed: Set<String> = [], date: Date) {
       batches = []
       self.missing = missing
+      self.unconfirmed = unconfirmed
       self.date = date
     }
 
     func refresh(_ authors: [String], in container: ModelContainer) throws -> Set<String> {
       batches.append(authors)
-      let completed = Set(authors).subtracting(missing)
+      let completed = Set(authors).subtracting(missing).subtracting(unconfirmed)
       let context = ModelContext(container)
       let existing = try context.fetch(FetchDescriptor<RContactList>(
         predicate: #Predicate { authors.contains($0.publicKey) }
@@ -46,9 +50,35 @@ final class CrewGraphTests: XCTestCase {
         }
         list.followingRefreshedAt = date
       }
+      for author in Set(authors).intersection(unconfirmed) where stored[author] == nil {
+        let list = RContactList(publicKey: author)
+        context.insert(list)
+        list.followingEventID = "version-\(author)"
+        list.followingPublicKeys = ["0001", "owner", "trusted"]
+      }
       try context.save()
       return completed
     }
+  }
+
+  func testCrewGraphRanksAListThatArrivedButIsNotConfirmedYet() async throws {
+    let container = try crewContainer()
+    let relay = CrewRelayStub()
+    let store = CrewGraphStore(container: container) { keys, _, container, _ in try await relay.refresh(keys, in: container) }
+    let request = CrewRequest(owner: "owner", following: ["0001", "0501"], relayAddresses: [], online: true)
+    let now = await relay.date
+    await relay.reset(unconfirmed: ["0501"], date: now)
+
+    let result = try await store.resolve(request, previous: nil, force: false, now: { now }) { _ in }
+    let saved = try XCTUnwrap(result)
+
+    // 0501's list counts for the ranking at once (trusted: 0001 and 0501)...
+    XCTAssertEqual(saved.sources.count, 2)
+    XCTAssertEqual(saved.entries, [.init(publicKey: "trusted", sharedCount: 2)])
+    // ...but stays pending, unchecked, until every relay in its plan answers.
+    XCTAssertEqual(saved.pending, ["0501"])
+    XCTAssertNil(saved.sources["0501"]?.checked)
+    XCTAssertNotNil(saved.schedule?.nextRetryAt)
   }
 
   func testCrewGraphBatchesEverySourceAndReusesFreshRanking() async throws {

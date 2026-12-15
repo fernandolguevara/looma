@@ -1194,6 +1194,37 @@ final class HomeFeedBackpressureTests: XCTestCase {
   }
 
   @MainActor
+  func testUnconfirmedFollowListIsStoredWithoutBeingMarkedChecked() throws {
+    let schema = Schema([RUserProfile.self, RContactList.self])
+    let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
+    let container = try ModelContainer(for: schema, configurations: [configuration])
+    let context = ModelContext(container)
+    let owner = String(repeating: "a", count: 64)
+    let followed = String(repeating: "b", count: 64)
+    let list = RContactList.createEmpty(withPublicKey: owner)
+    context.insert(list)
+    let snapshot = NIP02FollowListSnapshot(
+      eventID: String(repeating: "e", count: 64),
+      publicKey: owner,
+      createdAt: Date(timeIntervalSince1970: 1_000),
+      tags: [EventTag(id: "p", otherInformation: followed, "", "")]
+    )
+
+    XCTAssertTrue(
+      list.applyFollowingSnapshot(snapshot, refreshedAt: nil, in: context, materializesProfiles: false)
+    )
+    XCTAssertEqual(list.effectiveFollowingPublicKeys, [followed])
+    XCTAssertNil(list.followingRefreshedAt)
+
+    // The same version confirmed later marks it checked.
+    let confirmedAt = Date(timeIntervalSince1970: 2_000)
+    XCTAssertFalse(
+      list.applyFollowingSnapshot(snapshot, refreshedAt: confirmedAt, in: context, materializesProfiles: false)
+    )
+    XCTAssertEqual(list.followingRefreshedAt, confirmedAt)
+  }
+
+  @MainActor
   func testFullScanDropsUnfollowersWhileIncrementalRefreshOnlyAdds() throws {
     let schema = Schema([RUserProfile.self, RContactList.self])
     let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
