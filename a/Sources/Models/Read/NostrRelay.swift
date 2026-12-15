@@ -3217,10 +3217,11 @@ final class NostrRelay: NSObject, @unchecked Sendable {
       context.insert(contactList)
     }
 
-    _ = contactList.applyFollowingSnapshot(snapshot, refreshedAt: Date(), in: context)
+    let changed = contactList.applyFollowingSnapshot(snapshot, refreshedAt: Date(), in: context)
 
     do {
       try context.save()
+      if changed { contactList.notifyCrewSourceChange(in: modelContainer) }
     } catch {
       print("Error saving contact list: \(error)")
     }

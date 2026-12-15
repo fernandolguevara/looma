@@ -74,6 +74,7 @@ struct KeyManagerView: View {
         message: Text("This removes every saved key and local relay configuration from this device. Make sure you have a backup before deleting private keys."),
         primaryButton: .destructive(Text("Delete All")) {
           nostrData.storedRelays.deleteAllSnapshots()
+          nostrData.crewGraph.remove(owner: nil)
           keyManager.deleteAllKeys()
         },
         secondaryButton: .cancel()
@@ -83,7 +84,11 @@ struct KeyManagerView: View {
 
   private func deleteKeys(at offsets: IndexSet) {
     let keysToDelete = offsets.map { keyManager.storedKeys[$0] }
+    let owners = Set(keysToDelete.compactMap { keyManager.publicKeyHex(for: $0) })
     keysToDelete.forEach { keyManager.deleteKey($0) }
+    for owner in owners.subtracting(keyManager.storedPublicKeyHexes) {
+      nostrData.crewGraph.remove(owner: owner.lowercased())
+    }
   }
 
   /// Names and pictures of the stored keys. The rows read the cache, so this

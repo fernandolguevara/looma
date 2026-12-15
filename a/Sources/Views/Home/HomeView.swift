@@ -14,20 +14,13 @@ enum HomeSessionLifecycle {
   }
 }
 
-private enum FeedSettingsSection: String, CaseIterable, Identifiable {
+enum FeedSettingsSection: String, CaseIterable, Identifiable {
   case crew = "Crew"
   case verse = "My Verse"
 
   var id: String { rawValue }
 }
 
-private struct CrewResolutionRequest: Hashable {
-  let ownerPublicKey: String
-  let reach: CrewReach
-  let directFollowing: [String]
-  let relayAddresses: [String]
-  let allowsNetwork: Bool
-}
 // MARK: - Home View
 
 struct HomeView: View {
@@ -69,9 +62,6 @@ struct HomeView: View {
   @State private var showFeedSettings = false
   @State private var feedSettingsSection: FeedSettingsSection = .crew
   @State private var crewReach: CrewReach = .following
-  @State private var crewResolution: CrewGraphResolution?
-  @State private var resolvedCrewRequest: CrewResolutionRequest?
-  @State private var isResolvingCrew = false
   @State private var didBootstrapRelays = false
   @State private var isToolbarCollapsed = false
   @StateObject private var pullRefresh = FeedPullRefresh()
@@ -199,54 +189,24 @@ struct HomeView: View {
     return viewerFollowing
   }
 
-  /// Crew's authors: the selected account's follows, and the wider circles
-  /// once they are resolved for this account and reach. The resolution
-  /// already holds every direct follow, so it is returned as it is.
-  private var crewPublicKeys: Set<String> {
-    guard resolvedCrewRequest == crewResolutionRequest,
-      let crewResolution,
-      crewResolution.ownerPublicKey == currentUserPublicKey?.lowercased(),
-      crewResolution.reach == crewReach
-    else {
-      return Set(currentViewerFollowing?.publicKeys.map { $0.lowercased() } ?? [])
-    }
-    return crewResolution.authors
-  }
-
-  /// What Feed Settings reports for Crew: the account's follows, and the
-  /// trusted accounts once Circle of Trust is resolved for this request.
-  private var crewSettingsStatus: CrewSettingsStatus {
-    guard resolvedCrewRequest == crewResolutionRequest,
-      let crewResolution,
-      crewResolution.ownerPublicKey == currentUserPublicKey?.lowercased(),
-      crewResolution.reach == crewReach
-    else {
-      return CrewSettingsStatus(
-        followingCount: currentViewerFollowing?.publicKeys.count ?? 0,
-        trustedCount: nil,
-        sourceCount: nil,
-        resolvedSourceCount: nil
-      )
-    }
-    return CrewSettingsStatus(
-      followingCount: crewResolution.followingCount,
-      trustedCount: crewReach == .circleOfTrust ? crewResolution.trustedCount : nil,
-      sourceCount: crewReach == .circleOfTrust ? crewResolution.sourceCount : nil,
-      resolvedSourceCount: crewReach == .circleOfTrust
-        ? crewResolution.resolvedSourceCount
-        : nil
-    )
-  }
-
-  private var crewResolutionRequest: CrewResolutionRequest? {
-    guard let currentUserPublicKey else { return nil }
-    return CrewResolutionRequest(
-      ownerPublicKey: currentUserPublicKey.lowercased(),
-      reach: crewReach,
-      directFollowing: currentViewerFollowing?.publicKeys ?? [],
+  private var crewRequest: CrewRequest? {
+    guard crewReach == .circleOfTrust, let viewer = currentViewerFollowing,
+      viewer.isResolved else { return nil }
+    let owner = viewer.ownerPublicKey.lowercased()
+    return CrewRequest(
+      owner: owner, following: viewer.publicKeySet.subtracting([owner, ""]),
       relayAddresses: storedRelays.activeRelayAddresses.sorted(),
-      allowsNetwork: nostrData.isNetworkEnabled
+      online: nostrData.isNetworkEnabled
     )
+  }
+
+  private var crewPublicKeys: Set<String> {
+    guard let request = crewRequest else { return currentViewerFollowing?.publicKeySet ?? [] }
+    let graph = nostrData.crewGraph
+    guard request.sameGraph(as: graph.request), let snapshot = graph.snapshot else {
+      return request.following
+    }
+    return request.following.union(snapshot.entries.map(\.publicKey))
   }
 
   private var currentVerseWatchers: [VerseWatcher] {
@@ -555,8 +515,8 @@ struct HomeView: View {
               get: { crewReach },
               set: { setCrewReach($0) }
             ),
-            crewStatus: crewSettingsStatus,
-            isResolvingCrew: isResolvingCrew,
+            graph: nostrData.crewGraph,
+            followingCount: currentViewerFollowing?.publicKeySet.count ?? 0,
             onVerseChange: {
               applyFeedScope()
             }
@@ -602,8 +562,6 @@ struct HomeView: View {
       .onChange(of: keyManager.selectedKey) { _, _ in
         storedRelays.activate(ownerPublicKey: currentUserPublicKey)
         restoreCrewReach()
-        crewResolution = nil
-        resolvedCrewRequest = nil
         showFeedSettings = false
         fetchCurrentUserFollowList()
         supplementStore.updateSelectionPublicKey(currentUserPublicKey)
@@ -618,8 +576,13 @@ struct HomeView: View {
         feedController.reset()
         syncPreviewRelay()
       }
-      .task(id: crewResolutionRequest) {
-        await resolveCrewGraphIfNeeded()
+      .onChange(of: crewRequest, initial: true) { _, request in
+        nostrData.crewGraph.select(request)
+      }
+      .onChange(of: crewPublicKeys) { _, _ in
+        // Crew itself follows `currentFeedScope`; another section only needs
+        // its adjacent Crew preview to match the new membership.
+        if textNotesFilter != .crew { prepareAdjacentSectionPreviews() }
       }
       .observingFollowing(of: currentUserPublicKey, into: $viewerFollowing)
   }
@@ -701,6 +664,7 @@ struct HomeView: View {
 
     switch newPhase {
     case .active:
+      nostrData.crewGraph.resume()
       syncPreviewRelay()
       let needsLatestRebase = feedController.setActive(true)
       if needsLatestRebase {
@@ -1175,8 +1139,6 @@ struct HomeView: View {
     guard crewReach != reach, let currentUserPublicKey else { return }
     CrewReachPreferences.setReach(reach, for: currentUserPublicKey)
     crewReach = reach
-    crewResolution = nil
-    resolvedCrewRequest = nil
   }
 
   private func restoreCrewReach() {
@@ -1185,31 +1147,6 @@ struct HomeView: View {
       return
     }
     crewReach = CrewReachPreferences.reach(for: currentUserPublicKey)
-  }
-
-  @MainActor
-  private func resolveCrewGraphIfNeeded() async {
-    guard let request = crewResolutionRequest else {
-      crewResolution = nil
-      resolvedCrewRequest = nil
-      isResolvingCrew = false
-      return
-    }
-
-    isResolvingCrew = request.reach != .following
-    let resolution = await CrewGraphResolver.resolve(
-      ownerPublicKey: request.ownerPublicKey,
-      directFollowing: request.directFollowing,
-      reach: request.reach,
-      discoveryRelayURLs: request.relayAddresses.compactMap(URL.init(string:)),
-      allowsNetwork: request.allowsNetwork,
-      modelContainer: nostrData.modelContainer
-    )
-    guard !Task.isCancelled, crewResolutionRequest == request else { return }
-    crewResolution = resolution
-    resolvedCrewRequest = request
-    isResolvingCrew = false
-    applyFeedScope()
   }
 
   private func fetchCurrentUserFollowList() {
@@ -1224,7 +1161,7 @@ struct HomeView: View {
       rows: feedRows,
       footer: placeholder == nil ? feedController.olderPageState : .hidden,
       scrollToTopRequest: scrollToTopRequestID,
-      contentIdentity: feedController.scope,
+      contentIdentity: feedController.listIdentity,
       rowSpacing: 20,
       contentInsets: NSDirectionalEdgeInsets(top: 16, leading: 0, bottom: 112, trailing: 0),
       headerContent: { placeholder in
@@ -1417,7 +1354,7 @@ struct HomeView: View {
 
   private func applyFeedScope() {
     let scope = currentFeedScope
-    _ = feedController.setScope(scope, bootstrapImmediately: false)
+    _ = feedController.setScope(scope, owner: currentUserPublicKey, bootstrapImmediately: false)
     nostrData.updateHomeFeedScope(scope)
     _ = feedController.restoreCachedPage()
     refreshVisibleSupplements()
@@ -1429,6 +1366,10 @@ struct HomeView: View {
     {
       feedController.requestLatestBootstrap()
     }
+    prepareAdjacentSectionPreviews()
+  }
+
+  private func prepareAdjacentSectionPreviews() {
     feedController.prepareSectionPreviews(
       for: Self.feedSectionOrder
         .filter { $0 != textNotesFilter }
@@ -1679,18 +1620,20 @@ private struct FeedOlderFooterLoader: View {
   }
 }
 
-private struct FeedSettingsView: View {
+struct FeedSettingsView: View {
+  /// Feed Settings is its own presentation, so it owns its navigation path.
+  @StateObject private var navigation = AppNavigation()
   @Environment(\.dismiss) private var dismiss
 
   let ownerPublicKey: String
   @Binding var selection: FeedSettingsSection
   @Binding var crewReach: CrewReach
-  let crewStatus: CrewSettingsStatus
-  let isResolvingCrew: Bool
+  let graph: CrewGraphCoordinator
+  let followingCount: Int
   let onVerseChange: () -> Void
 
   var body: some View {
-    NavigationStack {
+    NavigationStack(path: $navigation.path) {
       VStack(spacing: 0) {
         Picker("Feed", selection: $selection) {
           ForEach(FeedSettingsSection.allCases) { section in
@@ -1706,9 +1649,10 @@ private struct FeedSettingsView: View {
         switch selection {
         case .crew:
           CrewSettingsContent(
+            owner: ownerPublicKey,
             reach: $crewReach,
-            status: crewStatus,
-            isResolving: isResolvingCrew
+            graph: graph,
+            followingCount: followingCount
           )
         case .verse:
           VerseWatchersContent(
@@ -1719,6 +1663,9 @@ private struct FeedSettingsView: View {
       }
       .navigationTitle("Feed Settings")
       .navigationBarTitleDisplayMode(.inline)
+      .navigationDestination(for: AppNavigation.Route.self) { route in
+        AppRouteDestination(route: route)
+      }
       .toolbar {
         ToolbarItem(placement: .confirmationAction) {
           Button("Done") {
@@ -1727,92 +1674,163 @@ private struct FeedSettingsView: View {
         }
       }
     }
+    .environmentObject(navigation)
+    .environment(graph)
+    .onChange(of: ownerPublicKey) { _, _ in
+      navigation.popToRoot(reason: "feed-settings-account-change")
+    }
+    .onChange(of: graph.request?.owner) { _, _ in
+      navigation.popToRoot(reason: "feed-settings-crew-owner-change")
+    }
   }
 }
 
-private struct CrewSettingsStatus: Equatable {
-  let followingCount: Int
-  /// Nil until Circle of Trust is resolved, and for Following.
-  let trustedCount: Int?
-  let sourceCount: Int?
-  let resolvedSourceCount: Int?
+/// The active key's saved ranking, pushed from Feed Settings. Rows reuse the
+/// profile Following list so names, avatars and paging behave the same.
+struct TrustedAccountsView: View {
+  @EnvironmentObject private var nostrData: NostrData
+  @EnvironmentObject private var safety: ContentSafetyStore
+  /// Feed Settings provides the coordinator it shows; elsewhere use the app's.
+  @Environment(CrewGraphCoordinator.self) private var providedGraph: CrewGraphCoordinator?
+  @State private var rowLimit = ContactProfileListContent.pageSize
+  let owner: String
+
+  private var entries: [CircleOfTrustPolicy.Entry] {
+    let graph = providedGraph ?? nostrData.crewGraph
+    guard graph.request?.owner == owner else { return [] }
+    return graph.snapshot?.entries.filter { !safety.isBlocked($0.publicKey) } ?? []
+  }
+
+  var body: some View {
+    let entries = entries
+    let counts = Dictionary(
+      entries.map { ($0.publicKey, $0.sharedCount) }, uniquingKeysWith: { first, _ in first }
+    )
+    let keys = entries.map(\.publicKey)
+    Group {
+      if keys.isEmpty {
+        ContentUnavailableView("No Trusted Accounts", systemImage: "person.2")
+      } else {
+        ContactProfileListContent(
+          keys: Array(keys.prefix(rowLimit)),
+          prefetchKeys: Array(keys.dropFirst(rowLimit).prefix(ContactProfileListContent.pageSize)),
+          totalCount: keys.count,
+          onRequestNextPage: {
+            rowLimit = min(rowLimit + ContactProfileListContent.pageSize, keys.count)
+          },
+          detail: { key in
+            counts[key].map { Text("Followed by ^[\($0) person](inflect: true) you follow") }
+          },
+          showsCopyMenu: true
+        )
+      }
+    }
+    .navigationTitle("Trusted Accounts")
+    .navigationBarTitleDisplayMode(.inline)
+  }
 }
 
-private struct CrewSettingsContent: View {
+struct CrewSettingsContent: View {
+  @EnvironmentObject private var safety: ContentSafetyStore
+  let owner: String
   @Binding var reach: CrewReach
-  let status: CrewSettingsStatus
-  let isResolving: Bool
+  let graph: CrewGraphCoordinator
+  let followingCount: Int
+
+  private var trusted: [CircleOfTrustPolicy.Entry]? {
+    guard reach == .circleOfTrust, graph.request?.owner == owner else { return nil }
+    return graph.snapshot?.entries.filter { !safety.isBlocked($0.publicKey) }
+  }
 
   var body: some View {
     List {
       Section {
-        ForEach(CrewReach.allCases) { option in
-          Button {
-            reach = option
-          } label: {
-            HStack(alignment: .center, spacing: 12) {
-              VStack(alignment: .leading, spacing: 3) {
-                Text(option.title)
-                  .foregroundStyle(.primary)
-                Text(option.detail)
-                  .font(.footnote)
-                  .foregroundStyle(.secondary)
-                  .fixedSize(horizontal: false, vertical: true)
-              }
-              .frame(maxWidth: .infinity, alignment: .leading)
-
-              if reach == option {
-                Image(systemName: "checkmark")
-                  .fontWeight(.semibold)
-                  .foregroundStyle(.tint)
-                  .accessibilityHidden(true)
-              }
-            }
-            .contentShape(Rectangle())
+        Picker("Crew reach", selection: $reach) {
+          ForEach(CrewReach.allCases) { option in
+            Text(option.title).tag(option)
           }
-          .buttonStyle(.plain)
-          .accessibilityAddTraits(reach == option ? .isSelected : [])
         }
+        .pickerStyle(.inline)
+        .labelsHidden()
       } header: {
         Text("Crew")
       } footer: {
-        Text("Circle of Trust adds up to \(CircleOfTrustPolicy.maximumTrustedAccounts) people followed by at least \(CircleOfTrustPolicy.minimumSharedFollows) of the accounts you follow, the ones most of them follow first. It checks up to \(CircleOfTrustPolicy.maximumSources) follow lists, and everyone you follow stays included.")
+        Text("Everyone you follow stays in Crew. Circle of Trust adds up to \(CircleOfTrustPolicy.maximumTrustedAccounts) people followed by at least \(CircleOfTrustPolicy.minimumSharedFollows) of them, ranked by shared follows.")
       }
 
       Section {
-        LabeledContent("Following", value: status.followingCount.formatted())
-
+        LabeledContent("Following", value: followingCount.formatted())
         if reach == .circleOfTrust {
-          if isResolving {
-            HStack(spacing: 12) {
-              ProgressView()
-              Text("Finding trusted accounts…")
-                .foregroundStyle(.secondary)
+          let snapshot = graph.snapshot
+          let total = graph.request?.following.count ?? followingCount
+          if let trusted, !trusted.isEmpty {
+            NavigationLink(value: AppNavigation.Route.trustedAccounts(owner: owner)) {
+              LabeledContent("Trusted", value: trusted.count.formatted())
             }
-            .accessibilityElement(children: .combine)
-          } else if let trustedCount = status.trustedCount {
-            LabeledContent("Trusted", value: trustedCount.formatted())
-
-            if let sourceCount = status.sourceCount,
-              let resolvedSourceCount = status.resolvedSourceCount,
-              resolvedSourceCount < sourceCount
-            {
-              Label(
-                "Checked \(resolvedSourceCount) of \(sourceCount) follow lists",
-                systemImage: "exclamationmark.triangle"
-              )
-              .font(.footnote)
-              .foregroundStyle(.secondary)
+          } else if let trusted {
+            LabeledContent("Trusted", value: trusted.count.formatted())
+          } else {
+            LabeledContent("Trusted") {
+              if total == 0 && graph.request != nil {
+                Text("0")
+              } else {
+                Text("—").accessibilityLabel("Unavailable")
+              }
             }
           }
+          LabeledContent("Lists available") {
+            if let snapshot {
+              Text("\(snapshot.sources.count) of \(total)")
+            } else {
+              Text("—").accessibilityLabel("Unavailable")
+            }
+          }
+          LabeledContent("Last calculated") {
+            if let date = snapshot?.calculatedAt {
+              Text(date, format: .dateTime.year().month().day().hour().minute())
+            } else if graph.request == nil || graph.isBusy {
+              Text("Loading…")
+            } else if graph.failed {
+              Text("Unavailable")
+            } else {
+              Text("Never")
+            }
+          }
+          Button("Recalculate Now") { graph.recalculate() }
+            .disabled(graph.isBusy || graph.request?.online != true || total == 0)
         }
       } header: {
         Text("Status")
       } footer: {
         if reach == .circleOfTrust {
-          Text("Reads the follow lists of the accounts you follow, and their posts from the relays they publish to, for Crew only. Those relays are not trusted for links or other event lookups.")
+          VStack(alignment: .leading, spacing: 8) {
+            refreshStatus
+            Text("Recalculating checks every follow list and may take time. Crew can read follow lists and posts from people’s published relays. Your External Relay Reads setting still applies to linked events.")
+          }
         }
       }
+    }
+  }
+
+  @ViewBuilder
+  private var refreshStatus: some View {
+    if let request = graph.request {
+      let total = request.following.count
+      if total == 0 {
+        Text("Follow people to build your circle.")
+      } else if !request.online {
+        Text("Connect to relays to recalculate.")
+      } else if let checked = graph.progress {
+        ProgressView(value: Double(checked), total: Double(total)) {
+          Text("Checking \(checked) of ^[\(total) follow list](inflect: true)")
+        }
+      } else if graph.failed {
+        Label("Couldn’t update the circle. Try again.", systemImage: "exclamationmark.triangle")
+      } else if let pending = graph.snapshot?.pending.count, pending > 0 {
+        Text("^[\(pending) follow list](inflect: true) awaiting refresh")
+      }
+    } else {
+      Text("Waiting for your follow list.")
     }
   }
 }
