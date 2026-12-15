@@ -32,6 +32,8 @@ private enum KeyCopyTarget {
 }
 
 struct KeyGen: View {
+  private static let identityPreviewSize: CGFloat = 112
+
   @Environment(\.dismiss) private var dismiss
   @EnvironmentObject var keyManager: KeyManager
   @FocusState private var focusedField: FocusedField?
@@ -42,8 +44,6 @@ struct KeyGen: View {
   @State private var showsGeneratedPrivateKey = false
   @State private var showsImportedKey = false
   @State private var copiedTarget: KeyCopyTarget?
-  @State private var confirmationKey = ""
-  @State private var confirmationText = ""
   @State private var didLoadPendingKeypair = false
   @State private var isGeneratingKeypair = false
   @State private var isSavingKey = false
@@ -105,45 +105,34 @@ struct KeyGen: View {
     isSavingKey || isGeneratingKeypair || activeKey == nil || (activeKeyIsStored && activeKeyIsSelected)
   }
 
-  private var activeConfirmationText: String? {
-    guard let activeKey, confirmationKey == activeKey else { return nil }
-    return confirmationText
-  }
-
   var body: some View {
-    VStack(spacing: 0) {
-      modeSelector
+    Form {
+      Section {
+        identityPreview
+          .listRowBackground(Color.clear)
+      }
 
-      List {
-        if mode == .generate {
-          generatedKeyContent
-        } else {
-          importKeyContent
-        }
-
-        if let activePublicKey {
-          Section {
-            identityPreview(publicKey: activePublicKey)
-            if mode == .importExisting {
-              keyValueRow(
-                title: "Public Key",
-                value: activePublicKey.accordionString(index: 14),
-                copyValue: activePublicKey,
-                copyTarget: .importedPublicKey
-              )
-            }
-          } header: {
-            Text("Preview")
+      Section {
+        Picker("Key creation mode", selection: $mode) {
+          ForEach(KeyCreationMode.allCases) { mode in
+            Text(mode.title).tag(mode)
           }
         }
+        .pickerStyle(.segmented)
+      } footer: {
+        Text(mode.helpText)
       }
-      .listStyle(.insetGrouped)
+
+      if mode == .generate {
+        generatedKeyContent
+      } else {
+        importKeyContent
+      }
+
+      primaryActionSection
     }
     .navigationTitle("Add Key")
     .navigationBarTitleDisplayMode(.inline)
-    .safeAreaInset(edge: .bottom, spacing: 0) {
-      primaryActionBar
-    }
     .toolbar {
       ToolbarItem(placement: .navigationBarTrailing) {
         if mode == .generate {
@@ -175,36 +164,12 @@ struct KeyGen: View {
       }
     }
     .onChange(of: importKey) { _, _ in
-      clearConfirmation()
       copiedTarget = nil
     }
   }
 
-  private var modeSelector: some View {
-    VStack(alignment: .leading, spacing: 8) {
-      Picker("Key creation mode", selection: $mode) {
-        ForEach(KeyCreationMode.allCases) { mode in
-          Text(mode.title).tag(mode)
-        }
-      }
-      .pickerStyle(.segmented)
-
-      Text(mode.helpText)
-        .font(.footnote)
-        .foregroundColor(.secondary)
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-    .padding(.horizontal, 20)
-    .padding(.top, 8)
-    .padding(.bottom, 10)
-    .background(Color(.systemGroupedBackground))
-    .overlay(alignment: .bottom) {
-      Divider()
-    }
-  }
-
-  private var primaryActionBar: some View {
-    VStack(spacing: 8) {
+  private var primaryActionSection: some View {
+    Section {
       Button {
         saveOrSelectActiveKey()
       } label: {
@@ -212,27 +177,15 @@ struct KeyGen: View {
           .fontWeight(.semibold)
           .frame(maxWidth: .infinity)
       }
-      .buttonStyle(.borderedProminent)
-      .controlSize(.large)
+      .buttonStyle(.plain)
+      .foregroundColor(primaryButtonIsDisabled ? .secondary : .accentColor)
       .disabled(primaryButtonIsDisabled)
-
-      if let activeConfirmationText {
-        Label(activeConfirmationText, systemImage: "checkmark.circle.fill")
-          .font(.footnote)
-          .foregroundColor(.secondary)
+    } footer: {
+      if mode == .importExisting, activeKey == nil {
+        Text("Enter a valid key to continue.")
       } else {
         Text("Saved keys are stored in Keychain and appear in the sidebar.")
-          .font(.footnote)
-          .foregroundColor(.secondary)
-          .multilineTextAlignment(.center)
       }
-    }
-    .padding(.horizontal, 20)
-    .padding(.top, 12)
-    .padding(.bottom, 10)
-    .background(.regularMaterial)
-    .overlay(alignment: .top) {
-      Divider()
     }
   }
 
@@ -247,7 +200,7 @@ struct KeyGen: View {
 
       privateKeyRow
     } header: {
-      Text("New Key")
+      Text("Identity")
     } footer: {
       Text("The public key can be shared. Keep the private key private.")
     }
@@ -286,8 +239,17 @@ struct KeyGen: View {
       }
 
       importValidationRow
+
+      if let activePublicKey {
+        keyValueRow(
+          title: "Public Key",
+          value: activePublicKey.accordionString(index: 14),
+          copyValue: activePublicKey,
+          copyTarget: .importedPublicKey
+        )
+      }
     } header: {
-      Text("Existing Key")
+      Text("Identity")
     } footer: {
       Text("Use an nsec private key to post. An npub public key is read-only.")
     }
@@ -388,27 +350,36 @@ struct KeyGen: View {
     .buttonStyle(.borderless)
   }
 
-  private func identityPreview(publicKey: String) -> some View {
-    HStack(spacing: 12) {
-      AvatarView(publicKey: publicKey, size: 56)
-
-      VStack(alignment: .leading, spacing: 4) {
-        Text(mode == .generate ? "New Identity" : "Imported Identity")
-          .font(.headline)
-        Text(publicKey.accordionString(index: 12))
-          .font(.caption.monospaced())
-          .foregroundColor(.secondary)
-          .lineLimit(1)
-        if let activeKey {
-          Label(keyManager.keyKindDescription(for: activeKey), systemImage: "key.horizontal")
-            .font(.caption)
-            .foregroundColor(.secondary)
-        }
+  /// Generate and Import share this fixed stage. The identity renderer can
+  /// evolve without moving the fields when the selected mode changes.
+  private var identityPreview: some View {
+    VStack(spacing: 12) {
+      Group {
+        KeyIdentityAvatar3DView(
+          identity: activePublicKey ?? "key-manager-placeholder",
+          isPlaceholder: activePublicKey == nil
+        )
       }
+      .frame(
+        width: Self.identityPreviewSize,
+        height: Self.identityPreviewSize
+      )
 
-      Spacer()
+      VStack(spacing: 4) {
+        Text(mode == .generate ? "New Key" : "Import Key")
+          .font(.title3.weight(.semibold))
+
+        Text(
+          activeKey.map(keyManager.keyKindDescription(for:))
+            ?? "Waiting for a key"
+        )
+        .font(.subheadline)
+        .foregroundStyle(.secondary)
+        .lineLimit(1)
+      }
     }
-    .padding(.vertical, 4)
+    .frame(maxWidth: .infinity)
+    .accessibilityElement(children: .combine)
   }
 
   private func saveOrSelectActiveKey() {
@@ -474,26 +445,23 @@ struct KeyGen: View {
 
   private func resetTransientState() {
     copiedTarget = nil
-    clearConfirmation()
-  }
-
-  private func clearConfirmation() {
-    confirmationKey = ""
-    confirmationText = ""
-  }
-
-  private func setConfirmation(_ text: String) {
-    guard let activeKey else { return }
-    confirmationKey = activeKey
-    confirmationText = text
   }
 }
 
 struct KeyGenerator_Previews: PreviewProvider {
   static var previews: some View {
-    NavigationStack {
-      KeyGen()
-        .environmentObject(KeyManager())
+    Group {
+      NavigationStack {
+        KeyGen(initialMode: .generate)
+          .environmentObject(KeyManager())
+      }
+      .previewDisplayName("Generate")
+
+      NavigationStack {
+        KeyGen(initialMode: .importExisting)
+          .environmentObject(KeyManager())
+      }
+      .previewDisplayName("Import")
     }
   }
 }

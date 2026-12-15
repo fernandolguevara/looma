@@ -1028,6 +1028,34 @@ struct RelayManager: View {
           Text("Relays found in lists you published earlier are saved here without connecting, so older messages stay reachable.")
         }
 
+        if !availableRecommendedRelays.isEmpty {
+          Section {
+            ForEach(availableRecommendedRelays) { recommendation in
+              Toggle(isOn: Binding(
+                get: { false },
+                set: { shouldConnect in
+                  if shouldConnect {
+                    connectRecommendedRelay(recommendation)
+                  }
+                }
+              )) {
+                VStack(alignment: .leading, spacing: 3) {
+                  Text(recommendation.address)
+                    .lineLimit(1)
+                  Text("\(recommendation.purposeSummary) · Recommended by a")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
+              }
+              .accessibilityHint("Adds and connects this relay")
+            }
+          } header: {
+            Text("Recommended Relays")
+          } footer: {
+            Text("Connect only to the relays you want. Each active relay adds network traffic and may increase battery and data use; two or three reliable relays are usually enough.")
+          }
+        }
+
         if !storedRelays.relayItems.isEmpty {
           Section {
             if isCheckingPublishedLists {
@@ -1069,34 +1097,6 @@ struct RelayManager: View {
             } label: {
               DestructiveLabel("Delete All Relays", systemImage: "trash")
             }
-          }
-        }
-
-        if !availableRecommendedRelays.isEmpty {
-          Section {
-            ForEach(availableRecommendedRelays) { recommendation in
-              Toggle(isOn: Binding(
-                get: { false },
-                set: { shouldConnect in
-                  if shouldConnect {
-                    connectRecommendedRelay(recommendation)
-                  }
-                }
-              )) {
-                VStack(alignment: .leading, spacing: 3) {
-                  Text(recommendation.address)
-                    .lineLimit(1)
-                  Text("\(recommendation.purposeSummary) · Recommended by a")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                }
-              }
-              .accessibilityHint("Adds and connects this relay")
-            }
-          } header: {
-            Text("Recommended Relays")
-          } footer: {
-            Text("Connect only to the relays you want. Each active relay adds network traffic and may increase battery and data use; two or three reliable relays are usually enough.")
           }
         }
     }
