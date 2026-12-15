@@ -301,7 +301,7 @@ struct RootView: View {
           .navigationTitle("Land")
           .navigationBarTitleDisplayMode(.inline)
           .navigationDestination(for: AppNavigation.Route.self) { route in
-            routeDestination(for: route)
+            AppRouteDestination(route: route)
           }
           .toolbar {
             ToolbarItem(placement: .confirmationAction) {
@@ -940,13 +940,19 @@ extension RootView {
     NavigationStack(path: $navigation.path) {
       content()
         .navigationDestination(for: AppNavigation.Route.self) { route in
-          routeDestination(for: route)
+          AppRouteDestination(route: route)
         }
     }
   }
+}
 
-  @ViewBuilder
-  func routeDestination(for route: AppNavigation.Route) -> some View {
+/// Shared by the main stack and independently navigable sheets.
+struct AppRouteDestination: View {
+  @EnvironmentObject private var keyManager: KeyManager
+  @EnvironmentObject private var moderation: ModerationStore
+  let route: AppNavigation.Route
+
+  var body: some View {
     switch route {
     case .profile(let publicKey):
       ProfileDetailView(publicKey: publicKey)
@@ -954,6 +960,8 @@ extension RootView {
       FollowingView(publicKey: publicKey)
     case .followers(let publicKey):
       FollowersView(publicKey: publicKey)
+    case .trustedAccounts(let owner):
+      TrustedAccountsView(owner: owner)
     case .qr(let publicKey):
       QRView(publicKey: publicKey)
     case .editProfile(let publicKey):

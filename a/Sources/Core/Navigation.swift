@@ -48,6 +48,8 @@ final class AppNavigation: ObservableObject {
     case profile(publicKey: String)
     case following(publicKey: String)
     case followers(publicKey: String)
+    /// The Circle of Trust ranking saved for one account.
+    case trustedAccounts(owner: String)
     case qr(publicKey: String)
     case editProfile(publicKey: String)
     case chat(publicKey: String)
@@ -143,6 +145,7 @@ final class AppNavigation: ObservableObject {
       case .profile: return "profile"
       case .following: return "following"
       case .followers: return "followers"
+      case .trustedAccounts: return "trusted-accounts"
       case .qr: return "qr"
       case .editProfile: return "edit-profile"
       case .chat: return "chat"

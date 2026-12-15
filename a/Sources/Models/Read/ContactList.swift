@@ -251,15 +251,6 @@ enum CrewReach: Int, CaseIterable, Identifiable, Sendable {
     case .circleOfTrust: return "Circle of Trust"
     }
   }
-
-  var detail: String {
-    switch self {
-    case .following:
-      return "People you follow"
-    case .circleOfTrust:
-      return "Also people followed by at least \(CircleOfTrustPolicy.minimumSharedFollows) of them"
-    }
-  }
 }
 
 enum CrewReachPreferences {
@@ -279,19 +270,6 @@ enum CrewReachPreferences {
   private static func defaultsKey(for publicKey: String) -> String {
     "\(defaultsKeyPrefix).\(publicKey.lowercased())"
   }
-}
-
-struct CrewGraphResolution: Equatable, Sendable {
-  let ownerPublicKey: String
-  let reach: CrewReach
-  /// Everyone Crew shows: the account's follows and its trusted accounts.
-  let authors: Set<String>
-  let followingCount: Int
-  let trustedCount: Int
-  /// Follow lists that participate in trust scoring, and how many were
-  /// actually available. A partial score must not be presented as final.
-  let sourceCount: Int
-  let resolvedSourceCount: Int
 }
 
 enum CrewGraphPolicy {
@@ -315,9 +293,35 @@ enum CrewGraphPolicy {
 enum CircleOfTrustPolicy {
   static let minimumSharedFollows = 2
   static let maximumTrustedAccounts = 150
-  /// Follow lists read per refresh. An account following more people still
-  /// has all of them in Crew; only the trust count reads this many lists.
-  static let maximumSources = 500
+  struct Entry: Codable, Equatable, Sendable {
+    let publicKey: String
+    let sharedCount: Int
+  }
+
+  struct Ranking {
+    let owner: String
+    let following: Set<String>
+    private var votes: [String: Int] = [:]
+
+    init(owner: String, following: Set<String>) {
+      self.owner = owner.lowercased()
+      self.following = following
+    }
+
+    mutating func count(_ keys: [String]) {
+      for key in Set(keys.map { $0.lowercased() })
+      where !key.isEmpty && key != owner && !following.contains(key) {
+        votes[key, default: 0] += 1
+      }
+    }
+
+    var entries: [Entry] {
+      votes.lazy.filter { $0.value >= minimumSharedFollows }
+        .sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }
+        .prefix(maximumTrustedAccounts)
+        .map { Entry(publicKey: $0.key, sharedCount: $0.value) }
+    }
+  }
 
   static func trustedAccounts(
     sources: [String],
@@ -325,23 +329,11 @@ enum CircleOfTrustPolicy {
     excluding following: Set<String>,
     ownerPublicKey: String
   ) -> [String] {
-    let owner = ownerPublicKey.lowercased()
-    var sharedFollows: [String: Int] = [:]
-    for source in sources {
-      // Each source vouches for an account once, however its list repeats it.
-      let vouched = Set((followingByAuthor[source.lowercased()] ?? []).map { $0.lowercased() })
-      for key in vouched where !key.isEmpty && key != owner && !following.contains(key) {
-        sharedFollows[key, default: 0] += 1
-      }
+    var ranking = Ranking(owner: ownerPublicKey, following: following)
+    for source in CrewGraphPolicy.normalizedKeys(sources, excluding: ownerPublicKey) {
+      ranking.count(followingByAuthor[source] ?? [])
     }
-
-    return sharedFollows
-      .filter { $0.value >= minimumSharedFollows }
-      .sorted { lhs, rhs in
-        lhs.value == rhs.value ? lhs.key < rhs.key : lhs.value > rhs.value
-      }
-      .prefix(maximumTrustedAccounts)
-      .map(\.key)
+    return ranking.entries.map(\.publicKey)
   }
 }
 
@@ -485,8 +477,11 @@ enum NIP02FollowListBatchFetcher {
   static let maximumConcurrentQueries = 6
   private static let requestTimeout: TimeInterval = 10
 
+  /// `onSettled` receives the running number of authors whose every planned
+  /// query has returned, completed or not, as each relay query finishes.
   static func fetch(
-    queries: [NIP02FollowListRelayQuery]
+    queries: [NIP02FollowListRelayQuery],
+    onSettled: (@Sendable (Int) async -> Void)? = nil
   ) async -> NIP02FollowListBatchFetchResult {
     guard !queries.isEmpty else {
       return NIP02FollowListBatchFetchResult(
@@ -514,16 +509,23 @@ enum NIP02FollowListBatchFetcher {
       }
 
       var completedQueryCounts: [String: Int] = [:]
+      var returnedQueryCounts: [String: Int] = [:]
+      var settled = 0
       var snapshots: [NIP02FollowListSnapshot] = []
       while let result = await group.next() {
-        if result.didComplete {
-          for author in result.authors {
-            completedQueryCounts[author, default: 0] += 1
-          }
+        var newlySettled = 0
+        for author in result.authors {
+          if result.didComplete { completedQueryCounts[author, default: 0] += 1 }
+          returnedQueryCounts[author, default: 0] += 1
+          if returnedQueryCounts[author] == expectedQueryCounts[author] { newlySettled += 1 }
+        }
+        if newlySettled > 0, let onSettled {
+          settled += newlySettled
+          await onSettled(settled)
         }
         snapshots.append(contentsOf: result.snapshots)
 
-        if let query = pendingQueries.next() {
+        if !Task.isCancelled, let query = pendingQueries.next() {
           group.addTask {
             await run(query)
           }
@@ -567,191 +569,6 @@ enum NIP02FollowListBatchFetcher {
       result.events
         .compactMap(NIP02FollowListSnapshot.init(event:))
         .filter { expectedAuthors.contains($0.publicKey) }
-    )
-  }
-}
-
-@MainActor
-enum NIP02FollowListBatchCoordinator {
-  static let maximumDiscoveryRelays = 4
-  static let authorChunkSize = 80
-
-  static func refresh(
-    publicKeys: [String],
-    discoveryRelayURLs: [URL],
-    modelContainer: ModelContainer
-  ) async {
-    let authors = CrewGraphPolicy.normalizedKeys(publicKeys, excluding: "")
-    guard !authors.isEmpty else { return }
-
-    await AuthorOutboxFeed.prepareRelayListsIfNeeded(
-      authors: authors,
-      discoveryRelayURLs: discoveryRelayURLs,
-      modelContainer: modelContainer
-    )
-
-    let sharedRelays = Array(
-      PublishedRelayListPolicy.uniqueURLs(
-        PublishedRelayListPolicy.indexerRelayURLs + discoveryRelayURLs
-      )
-      .prefix(maximumDiscoveryRelays)
-    )
-    let authorChunks = chunks(authors)
-    var queries = sharedRelays.flatMap { relayURL in
-      authorChunks.map { authors in
-        NIP02FollowListRelayQuery(relayURL: relayURL, authors: authors)
-      }
-    }
-
-    let writeRelayURLsByAuthor = Dictionary(
-      uniqueKeysWithValues: authors.map { author in
-        (
-          author,
-          PublishedRelayListStore.currentWriteURLs(
-            ownerPublicKey: author,
-            modelContainer: modelContainer
-          )
-        )
-      }
-    )
-    let outboxGroups = AuthorOutboxFeed.relayGroups(
-      authors: authors,
-      writeRelayURLsByAuthor: writeRelayURLsByAuthor,
-      excluding: sharedRelays
-    )
-    for group in outboxGroups {
-      queries += chunks(group.authors).map {
-        NIP02FollowListRelayQuery(relayURL: group.relayURL, authors: $0)
-      }
-    }
-    guard !queries.isEmpty else { return }
-
-    let result = await NIP02FollowListBatchFetcher.fetch(queries: queries)
-    guard !result.completedPublicKeys.isEmpty else { return }
-
-    let context = ModelContext(modelContainer)
-    let now = Date()
-    for publicKey in result.completedPublicKeys {
-      let list = storedOrInsertedContactList(for: publicKey, in: context)
-      if let snapshot = result.snapshotsByPublicKey[publicKey] {
-        _ = list.applyFollowingSnapshot(
-          snapshot,
-          refreshedAt: now,
-          in: context,
-          materializesProfiles: false
-        )
-      } else {
-        list.followingRefreshedAt = now
-      }
-    }
-    try? context.save()
-  }
-
-  private static func chunks(_ authors: [String]) -> [[String]] {
-    stride(from: 0, to: authors.count, by: authorChunkSize).map { start in
-      Array(authors[start..<min(start + authorChunkSize, authors.count)])
-    }
-  }
-
-  private static func storedOrInsertedContactList(
-    for publicKey: String,
-    in context: ModelContext
-  ) -> RContactList {
-    let owner = publicKey.lowercased()
-    var descriptor = FetchDescriptor<RContactList>(
-      predicate: #Predicate { $0.publicKey == owner }
-    )
-    descriptor.fetchLimit = 1
-    if let list = try? context.fetch(descriptor).first {
-      return list
-    }
-    let list = RContactList.createEmpty(withPublicKey: owner)
-    context.insert(list)
-    return list
-  }
-}
-
-@MainActor
-enum CrewGraphResolver {
-  static let contactListFreshnessInterval: TimeInterval = 60 * 60 * 6
-
-  static func resolve(
-    ownerPublicKey: String,
-    directFollowing: [String],
-    reach: CrewReach,
-    discoveryRelayURLs: [URL],
-    allowsNetwork: Bool,
-    modelContainer: ModelContainer
-  ) async -> CrewGraphResolution {
-    let owner = ownerPublicKey.lowercased()
-    let following = CrewGraphPolicy.normalizedKeys(directFollowing, excluding: owner)
-    let followingSet = Set(following)
-    guard reach == .circleOfTrust, !following.isEmpty else {
-      return CrewGraphResolution(
-        ownerPublicKey: owner,
-        reach: reach,
-        authors: followingSet,
-        followingCount: following.count,
-        trustedCount: 0,
-        sourceCount: 0,
-        resolvedSourceCount: 0
-      )
-    }
-
-    let sources = Array(following.prefix(CircleOfTrustPolicy.maximumSources))
-    let cachedBeforeRefresh = storedLists(for: sources, modelContainer: modelContainer)
-    let refreshKeys = sources.filter { source in
-      guard let refreshedAt = cachedBeforeRefresh[source]?.followingRefreshedAt else {
-        return true
-      }
-      return Date().timeIntervalSince(refreshedAt) >= contactListFreshnessInterval
-    }
-    if allowsNetwork, !refreshKeys.isEmpty, !Task.isCancelled {
-      await NIP02FollowListBatchCoordinator.refresh(
-        publicKeys: refreshKeys,
-        discoveryRelayURLs: discoveryRelayURLs,
-        modelContainer: modelContainer
-      )
-    }
-
-    let lists = storedLists(for: sources, modelContainer: modelContainer)
-    var followingByAuthor: [String: [String]] = [:]
-    for source in sources {
-      guard let list = lists[source], list.hasResolvedFollowing else { continue }
-      followingByAuthor[source] = list.effectiveFollowingPublicKeys
-    }
-    let trusted = CircleOfTrustPolicy.trustedAccounts(
-      sources: sources,
-      followingByAuthor: followingByAuthor,
-      excluding: followingSet,
-      ownerPublicKey: owner
-    )
-
-    return CrewGraphResolution(
-      ownerPublicKey: owner,
-      reach: reach,
-      authors: followingSet.union(trusted),
-      followingCount: following.count,
-      trustedCount: trusted.count,
-      sourceCount: sources.count,
-      resolvedSourceCount: followingByAuthor.count
-    )
-  }
-
-  private static func storedLists(
-    for publicKeys: [String],
-    modelContainer: ModelContainer
-  ) -> [String: RContactList] {
-    let expected = Array(Set(publicKeys.map { $0.lowercased() }))
-    guard !expected.isEmpty else { return [:] }
-    let context = ModelContext(modelContainer)
-    let lists = (try? context.fetch(
-      FetchDescriptor<RContactList>(
-        predicate: #Predicate { expected.contains($0.publicKey) }
-      )
-    )) ?? []
-    return Dictionary(
-      uniqueKeysWithValues: lists.map { ($0.publicKey, $0) }
     )
   }
 }
@@ -894,8 +711,8 @@ final class NIP02FollowListCoordinator {
     }
 
     let savedList = storedOrInsertedContactList(for: owner, in: context)
-    _ = savedList.applyFollowingSnapshot(publishedSnapshot, refreshedAt: Date(), in: context)
-    try? context.save()
+    let changed = savedList.applyFollowingSnapshot(publishedSnapshot, refreshedAt: Date(), in: context)
+    if (try? context.save()) != nil, changed { savedList.notifyCrewSourceChange(in: modelContainer) }
     return FollowListMutationResult(
       isFollowing: shouldFollow,
       followingCount: publishedSnapshot.publicKeys.count,
@@ -939,12 +756,14 @@ final class NIP02FollowListCoordinator {
     let context = ModelContext(modelContainer)
     let list = storedOrInsertedContactList(for: publicKey, in: context)
     let refreshedAt = Date()
+    let changed: Bool
     if let snapshot = result.snapshot {
-      _ = list.applyFollowingSnapshot(snapshot, refreshedAt: refreshedAt, in: context)
+      changed = list.applyFollowingSnapshot(snapshot, refreshedAt: refreshedAt, in: context)
     } else {
+      changed = !list.hasResolvedFollowing
       list.followingRefreshedAt = refreshedAt
     }
-    try? context.save()
+    if (try? context.save()) != nil, changed { list.notifyCrewSourceChange(in: modelContainer) }
   }
 
   private func storedContactList(for publicKey: String, in context: ModelContext) -> RContactList? {

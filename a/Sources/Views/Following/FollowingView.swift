@@ -97,17 +97,23 @@ struct ContactProfileListContent: View {
   let prefetchKeys: [String]
   let totalCount: Int
   let onRequestNextPage: () -> Void
+  let detail: (String) -> Text?
+  let showsCopyMenu: Bool
 
   init(
     keys: [String],
     prefetchKeys: [String] = [],
     totalCount: Int,
-    onRequestNextPage: @escaping () -> Void
+    onRequestNextPage: @escaping () -> Void,
+    detail: @escaping (String) -> Text? = { _ in nil },
+    showsCopyMenu: Bool = false
   ) {
     self.keys = keys
     self.prefetchKeys = prefetchKeys
     self.totalCount = totalCount
     self.onRequestNextPage = onRequestNextPage
+    self.detail = detail
+    self.showsCopyMenu = showsCopyMenu
 
     let keySet = Set(keys + prefetchKeys)
     _profiles = Query(filter: #Predicate<RUserProfile> { keySet.contains($0.publicKey) })
@@ -123,8 +129,17 @@ struct ContactProfileListContent: View {
       ForEach(keys, id: \.self) { key in
         NavigationLink(value: AppNavigation.Route.profile(publicKey: key)) {
           UserProfileListViewRow(
-            userProfile: profilesByKey[key] ?? .createEmpty(withPublicKey: key)
+            userProfile: profilesByKey[key] ?? .createEmpty(withPublicKey: key),
+            detail: detail(key)
           )
+        }
+        .contextMenu {
+          if showsCopyMenu {
+            if let npub = bech32_pubkey(key) {
+              Button("Copy npub", systemImage: "doc.on.doc") { copy(npub) }
+            }
+            Button("Copy hex key", systemImage: "doc.on.doc") { copy(key) }
+          }
         }
         .id(key)
       }
@@ -145,6 +160,12 @@ struct ContactProfileListContent: View {
     .task(id: keys + prefetchKeys) {
       await hydrateVisibleProfiles()
     }
+  }
+
+  // A row menu can copy a second representation of the key, which text
+  // selection cannot.
+  private func copy(_ value: String) {
+    UIPasteboard.general.string = value
   }
 
   private func hydrateVisibleProfiles() async {

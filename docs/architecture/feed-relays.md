@@ -83,14 +83,75 @@
   and adds the people at least two of them follow, ranked by how many follow
   them, ties by key, at most 150. The cap drops the least-shared accounts,
   never an arbitrary slice of the graph, and the selected account's own
-  follows are never truncated; a graph further out is not walked. Circle of
-  Trust authorizes NIP-65 reads for Crew only and does not globally trust
-  those relays for event links or threads. Follow state and follow controls read
+  follows are never truncated; a graph further out is not walked.
+  Follow state and follow controls read
   only the selected account's own kind `3`; a broader circle never marks an
   account as followed. Home, Profile and Search read that one list (or the
   viewed profile's), never every cached list. Lists read only to walk the graph
   keep the complete protocol value (keys and tags) but do not materialize a
   profile row for every account they follow.
+
+- Feed Settings pushes **Trusted Accounts** from the active key’s saved
+  ranking inside its own navigation stack, which it owns as its own
+  presentation. The count and list omit blocked and moderated keys. Keep
+  ranking order and shared-follow counts. Rows reuse the profile Following
+  list: visible and next-page profiles are hydrated like Following, but no
+  graph scan starts. Pop to the root of Feed Settings on account change.
+
+### Circle of Trust calculation
+
+- Every unique direct follow contributes at most one vote per candidate.
+  Process up to 80 authors per batch, with up to six concurrent kind-3
+  queries. Combine votes across every batch before taking the top 150.
+  Exclude the owner and all direct follows from candidates.
+- `CrewGraphCoordinator` owns one active job. Returning to Home or closing
+  Feed Settings leaves it running. A change of account, direct membership
+  or routing invalidates the job. Never show a different account’s result.
+- `CrewGraphStore` saves each owner's ordered keys and vote counts, calculation
+  time, membership digest, source versions, freshness and pending coverage.
+  Read a matching result on launch. A confirmed empty follow list clears the
+  result. An unknown follow list must not erase it.
+- Save the next refresh, retry and backoff interval with each account’s result.
+  On account switch, relaunch, foreground or reconnect, use the earlier saved
+  deadline. Before then, restore the circle without scanning lists, contacting
+  graph relays or showing checking progress. Validate older snapshots without
+  deadlines once. A membership change invalidates the schedule with the ranking.
+- Each completed list expires six hours after its check. Pending lists have a
+  separate retry deadline, starting at one minute and doubling to at most one
+  hour. A regular refresh skips pending lists until their retry is due. Save
+  the retry even if the first pass yields no usable lists. Full success clears
+  the backoff. Offline time counts toward both deadlines.
+- When membership, coverage and source versions are unchanged, reuse the ranking
+  and its calculation time. Committed changes to active sources trigger one
+  coalesced validation that reads stored lists only: it contacts no relay,
+  counts as no retry and shows no progress.
+- Progress counts lists, not batches: a fresh list counts as checked at once,
+  and a requested list counts when every relay planned for it has answered or
+  failed. Requests stay batched. **Recalculate Now** bypasses both deadlines and requests every
+  direct follow's list even if fresh, then ranks once after the pass.
+  Advance **Last calculated** only when saving a new calculation.
+- Preserve usable lists on incomplete reads. Retry outstanding work with
+  backoff and show incomplete coverage. Keep the previous ranking on a failed
+  manual pass. Never publish derived accounts as follows or reset the feed
+  for progress, a timestamp change or a ranking with the same author set.
+- Fewer stored lists than the saved ranking used keeps that ranking only
+  while no surviving source changed; a manual pass that refreshed any list
+  always ranks again, so the circle cannot freeze.
+
+### Circle of Trust and relay privacy
+
+Crew can automatically query discovery relays for authors’ published relay
+lists (NIP-65) and contact their write relays to fetch follow lists (kind 3)
+for Circle of Trust and posts for the feed. These requests can reach relays
+outside the active account’s configured set. Each contacted relay can see the
+device’s IP address and the public keys requested from it.
+
+The account’s [External Relay Reads](signing-authorization.md#external-relay-read-privacy)
+setting does not change these Crew requests or require authentication for
+them. Using a relay for Crew does not add it to the account’s configured
+relays. For example, if a Crew post quotes an event that requires a lookup
+on that same external relay, the quote still requires authentication when
+protection is enabled.
 
 ## Pagination
 
@@ -101,10 +162,28 @@
 - Refreshing or inserting events must preserve the visible reading position.
   Hard-coded offsets, delayed corrections and repeated layout settling are not
   accepted substitutes for an explicit anchor.
-- Changing the Home section is not a refresh: the new section is another list
-  and shows from its first row, like its swipe preview.
+- Changing the Home section or account starts a different list at its first row.
+  A change to the same account’s Crew membership updates the relay filter
+  while retaining eligible posts beyond the first page. Keep the first
+  surviving visible post at the same viewport offset, even when a removed
+  author wrote the former top post. Discard pending counts and pagination
+  buffers from the old query.
+- When Crew gains authors while that window is kept, fill the added authors’
+  posts from now down to the oldest visible row (stored posts, then relay
+  pages until a relay reports the floor or exhaustion). If the fill stops
+  early, drop rows older than the covered range so the older cursor restarts
+  there instead of skipping the gap.
 
 ## Outbox coverage
+
+- NIP-65 discovery completes per author. An author is discovered when any
+  discovery relay returned their relay list, or when at least one discovery
+  relay completed its query (no list then means none is published). Without
+  either the author stays unresolved, is not marked fresh and is retried after
+  a short interval, never on every page.
+- A cold outbox page (no stored routes) waits for one discovery chunk only;
+  the remaining authors are discovered in the background while configured
+  relays still serve every author.
 
 - Connection limits limit concurrent work, not the total relay universe.
 - Every requested author must remain covered by an advertised relay or an
@@ -172,6 +251,9 @@
   Activity row, not multiple time-stamped follow notifications.
 - A slow relay responds after a fast relay without losing intermediate events.
 - More relay URLs than the concurrency limit still cover every author.
+- Crew reach uses an inline single-selection picker. The status rows and
+  Recalculate Now button stay in order during a refresh. A pending snapshot
+  read must not show “Never”. Closing settings leaves the scan running.
 - Circle of Trust keeps every direct follow, counts each source once per
   account, admits only accounts at least two sources follow, and caps them by
   shared follows, not by discovery order.

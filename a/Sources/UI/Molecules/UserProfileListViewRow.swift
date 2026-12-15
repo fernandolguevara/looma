@@ -5,6 +5,8 @@ import SwiftUI
 struct UserProfileListViewRow: View {
 
   let userProfile: RUserProfile
+  /// An optional line under the name, such as why the account is listed.
+  var detail: Text? = nil
 
   var body: some View {
     HStack(spacing: 12) {
@@ -23,6 +25,11 @@ struct UserProfileListViewRow: View {
             .lineLimit(1)
         }
 
+        if let detail {
+          detail
+            .font(.subheadline)
+            .foregroundStyle(.secondary)
+        }
       }
     }
     .padding(.vertical, 4)
