@@ -295,6 +295,12 @@ final class HomeLiveEventAdmission {
   }
 }
 
+/// A quoted event already resolved this session, typed by its role.
+enum CachedQuote: Equatable {
+  case note(FeedItem)
+  case lookupOnly(LookupOnlyEvent)
+}
+
 class NostrData: ObservableObject {
 
   static let lastSeenDefaultsKey = "lastSeenDefaultsKey"
@@ -907,6 +913,38 @@ class NostrData: ObservableObject {
     }
   }
 
+  /// Synchronous and memory-only so a reused feed cell can measure a quote
+  /// before its lookup task starts, without fetching SwiftData during layout.
+  func rememberedTextNote(eventID: String) -> FeedItem? {
+    lookedUpTextNotes.object(forKey: eventID as NSString)?.item
+  }
+
+  func rememberTextNote(_ item: FeedItem) {
+    lookedUpTextNotes.setObject(LookedUpTextNote(item), forKey: item.eventId as NSString)
+  }
+
+  /// Eviction, as under memory pressure. A card that already resolved keeps
+  /// its content without the cache; tests use this to prove it.
+  func forgetTextNote(eventID: String) {
+    lookedUpTextNotes.removeObject(forKey: eventID as NSString)
+  }
+
+  /// What a quote of `reference` already resolved to this session, from
+  /// memory only, routed like the lookup: a reference that names a
+  /// lookup-only kind is that event; otherwise a note, and, when the
+  /// reference names no kind and no note is remembered, a lookup-only event.
+  @MainActor
+  func cachedQuote(for reference: NostrEventReference) -> CachedQuote? {
+    if let kind = reference.kind, LookupOnlyEventKind.contains(kind) {
+      return EmbeddedEventLookup.cachedLookupOnlyEvent(for: reference).map(CachedQuote.lookupOnly)
+    }
+    if let item = rememberedTextNote(eventID: reference.id) {
+      return .note(item)
+    }
+    guard reference.kind == nil else { return nil }
+    return EmbeddedEventLookup.cachedLookupOnlyEvent(for: reference).map(CachedQuote.lookupOnly)
+  }
+
   /// A note by id: the cache, then this device's relays, then, like the
   /// thread screen, the reference's relay hints and its author's write relays.
   @MainActor
@@ -914,15 +952,16 @@ class NostrData: ObservableObject {
     reference: NostrEventReference,
     allowsExternalRelayReads: Bool
   ) async -> FeedItem? {
-    if let cachedItem = cachedTextNoteEvent(eventID: reference.id)
-      ?? lookedUpTextNotes.object(forKey: reference.id as NSString)?.item
-    {
-      return cachedItem
+    if let item = rememberedTextNote(eventID: reference.id) { return item }
+    if let item = cachedTextNoteEvent(eventID: reference.id) {
+      rememberTextNote(item)
+      return item
     }
 
     guard isNetworkEnabled else { return nil }
 
     if let item = await fetchTextNoteEventFromConnectedRelays(eventID: reference.id) {
+      rememberTextNote(item)
       return item
     }
     guard !Task.isCancelled else { return nil }
@@ -945,9 +984,7 @@ class NostrData: ObservableObject {
     else {
       return nil
     }
-    // Found outside this device's relays, so the relay cache never sees it:
-    // remember it for the session so the card does not ask again.
-    lookedUpTextNotes.setObject(LookedUpTextNote(item), forKey: reference.id as NSString)
+    rememberTextNote(item)
     return item
   }
 

@@ -158,8 +158,13 @@ enum EmbeddedEventLookup {
     else {
       return nil
     }
-    lookupOnlyEvents.setObject(Box(event), forKey: reference.id as NSString)
+    remember(event)
     return event
+  }
+
+  /// Keyed by the event's id, which is the id every reference to it names.
+  static func remember(_ event: LookupOnlyEvent) {
+    lookupOnlyEvents.setObject(Box(event), forKey: event.id as NSString)
   }
 
   // MARK: Poll responses
