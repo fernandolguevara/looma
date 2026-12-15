@@ -12,6 +12,12 @@ private key and sign before consulting this owner.
   account identifier used for preferences.
 - Private-key material remains in Keychain. Action policy stores only booleans
   under the public key in UserDefaults.
+- A key is listed only after Keychain accepted both its item and the stored-key
+  index. When Keychain refuses a write, `saveKey` and `deleteKey` return false
+  and leave the list unchanged, so a key never exists only in memory. Every
+  build, Mac Catalyst included, must carry the app's own
+  `keychain-access-groups` entitlement (`a/a.entitlements`); without it the
+  data protection keychain refuses every write.
 - Copying or revealing a private key is always protected by device-owner
   authentication and is not configurable as a routine signing action.
 

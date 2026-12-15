@@ -349,3 +349,103 @@ final class IdentityCodecTests: XCTestCase {
     )
   }
 }
+
+/// A keychain stand-in that can refuse writes the way a build without a
+/// keychain entitlement does (errSecMissingEntitlement on Mac Catalyst).
+private final class InMemorySecureKeyStore: SecureKeyStore {
+  var items: [String: String] = [:]
+  var refusedSetKeys: Set<String> = []
+  var refusesAllSets = false
+  var refusesDeletes = false
+
+  var allKeys: [String] { Array(items.keys) }
+
+  func get(_ key: String) -> String? { items[key] }
+
+  func set(_ value: String, forKey key: String) -> Bool {
+    guard !refusesAllSets, !refusedSetKeys.contains(key) else { return false }
+    items[key] = value
+    return true
+  }
+
+  func delete(_ key: String) -> Bool {
+    guard !refusesDeletes else { return false }
+    items[key] = nil
+    return true
+  }
+}
+
+final class KeyManagerPersistenceTests: XCTestCase {
+  private func makeKey() throws -> String {
+    try XCTUnwrap(generate_new_keypair().privkey_bech32)
+  }
+
+  func testSeveralSavedKeysSurviveReload() throws {
+    let store = InMemorySecureKeyStore()
+    let first = try makeKey()
+    let second = try makeKey()
+    let manager = KeyManager(keychain: store)
+
+    XCTAssertTrue(manager.saveKey(first))
+    XCTAssertTrue(manager.saveKey(second))
+    manager.loadKeys()
+    XCTAssertEqual(manager.storedKeys, [first, second])
+
+    let reloaded = KeyManager(keychain: store)
+    XCTAssertEqual(reloaded.storedKeys, [first, second])
+    XCTAssertEqual(reloaded.selectedKey, second)
+  }
+
+  func testSaveFailsAndListsNothingWhenKeychainRefusesWrites() throws {
+    let store = InMemorySecureKeyStore()
+    store.refusesAllSets = true
+    let manager = KeyManager(keychain: store)
+
+    XCTAssertFalse(manager.saveKey(try makeKey()))
+    XCTAssertEqual(manager.storedKeys, [])
+    XCTAssertEqual(manager.selectedKey, "")
+  }
+
+  func testIndexWriteFailureRemovesTheNewKeyItem() throws {
+    let store = InMemorySecureKeyStore()
+    let existing = try makeKey()
+    let manager = KeyManager(keychain: store)
+    XCTAssertTrue(manager.saveKey(existing))
+
+    store.refusedSetKeys = ["keys"]
+    let rejected = try makeKey()
+    XCTAssertFalse(manager.saveKey(rejected))
+    XCTAssertNil(store.items[rejected])
+    XCTAssertEqual(manager.storedKeys, [existing])
+    XCTAssertEqual(manager.selectedKey, existing)
+  }
+
+  func testDeleteFailureKeepsTheKeyListed() throws {
+    let store = InMemorySecureKeyStore()
+    let key = try makeKey()
+    let manager = KeyManager(keychain: store)
+    XCTAssertTrue(manager.saveKey(key))
+
+    store.refusesDeletes = true
+    XCTAssertFalse(manager.deleteKey(key))
+    XCTAssertEqual(manager.storedKeys, [key])
+    XCTAssertEqual(KeyManager(keychain: store).storedKeys, [key])
+
+    store.refusesDeletes = false
+    XCTAssertTrue(manager.deleteKey(key))
+    XCTAssertEqual(manager.storedKeys, [])
+    XCTAssertEqual(KeyManager(keychain: store).storedKeys, [])
+  }
+
+  func testIndexFailureDuringDeleteRestoresTheKeyItem() throws {
+    let store = InMemorySecureKeyStore()
+    let key = try makeKey()
+    let manager = KeyManager(keychain: store)
+    XCTAssertTrue(manager.saveKey(key))
+
+    store.refusedSetKeys = ["keys"]
+    XCTAssertFalse(manager.deleteKey(key))
+    XCTAssertEqual(store.items[key], key)
+    XCTAssertEqual(manager.storedKeys, [key])
+  }
+}

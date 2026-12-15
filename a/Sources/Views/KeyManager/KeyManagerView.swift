@@ -83,7 +83,10 @@ struct KeyManagerView: View {
 
   private func deleteKeys(at offsets: IndexSet) {
     let keysToDelete = offsets.map { keyManager.storedKeys[$0] }
-    keysToDelete.forEach { keyManager.deleteKey($0) }
+    let failedDeletions = keysToDelete.filter { !keyManager.deleteKey($0) }
+    if !failedDeletions.isEmpty {
+      EfimerousManager.shared.showMessage("Could not delete key")
+    }
   }
 
   /// Names and pictures of the stored keys. The rows read the cache, so this
