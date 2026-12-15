@@ -548,7 +548,7 @@ extension RootView {
       )
     ) {
       HStack(spacing: 12) {
-      Circle()
+        Circle()
           .fill(nostrData.isNetworkEnabled ? Color.green : Color.gray)
           .frame(width: 12, height: 12)
           .frame(minWidth: 20)
