@@ -4879,14 +4879,6 @@ private struct EventEmbeddedReferences: View {
 }
 
 struct EventReferencePreview: View {
-  private enum Phase: Equatable {
-    case loading
-    case resolved(EventReferencePreviewModel)
-    case resolvedLookupOnly(LookupOnlyPreviewModel)
-    case externalRelayAuthorization([URL])
-    case notFound
-  }
-
   let reference: NostrEventReference
   let sourceEventID: String
   var missingTitle = "Mentioned note not found."
@@ -4899,6 +4891,38 @@ struct EventReferencePreview: View {
   /// same media twice. Nil for a quoted note, which shows everything.
   var replyContextTitle: String? = nil
   var onResolvedTextNote: ((FeedItem) -> Void)? = nil
+
+  @EnvironmentObject private var keyManager: KeyManager
+
+  private struct Identity: Hashable {
+    let reference: NostrEventReference
+    let source: String
+    let account: String?
+    let protectsExternalReads: Bool
+  }
+
+  var body: some View {
+    EventReferenceCard(configuration: self)
+      .id(Identity(
+        reference: reference, source: sourceEventID, account: keyManager.selectedPublicKeyHex,
+        protectsExternalReads: keyManager.requiresAuthenticationForExternalRelayReads
+      ))
+  }
+}
+
+private struct EventReferenceCard: View {
+  private enum Phase: Equatable {
+    case loading
+    case resolved(EventReferencePreviewModel)
+    case resolvedLookupOnly(LookupOnlyPreviewModel)
+    case externalRelayAuthorization([URL])
+    case notFound
+  }
+
+  let configuration: EventReferencePreview
+  private var reference: NostrEventReference { configuration.reference }
+  private var sourceEventID: String { configuration.sourceEventID }
+  private var replyContextTitle: String? { configuration.replyContextTitle }
 
   @EnvironmentObject private var nostrData: NostrData
   @EnvironmentObject private var navigation: AppNavigation
@@ -4924,7 +4948,7 @@ struct EventReferencePreview: View {
     }
     .frame(maxWidth: .infinity, minHeight: replyContextTitle == nil ? 88 : 0, alignment: .leading)
     .embedCard()
-    .task(id: lookupTaskID) {
+    .task {
       await resolveReference()
     }
     .onDisappear {
@@ -4934,14 +4958,28 @@ struct EventReferencePreview: View {
     }
   }
 
+  // A new hosting cell measures its content before .task runs. Supply the
+  // same view tree on that first pass, including media and safety checks.
+  private var displayPhase: Phase {
+    guard case .loading = phase, reference.id != sourceEventID else { return phase }
+    switch nostrData.cachedQuote(for: reference) {
+    case .note(let item):
+      return .resolved(EventReferencePreviewModel(item: item, profile: nil))
+    case .lookupOnly(let event):
+      return .resolvedLookupOnly(LookupOnlyPreviewModel(event: event, profile: nil))
+    case nil:
+      return phase
+    }
+  }
+
   @ViewBuilder
   private var phaseContent: some View {
     Group {
-      switch phase {
+      switch displayPhase {
       case .loading:
-        MentionedNoteSkeleton(accessibilityLabel: loadingTitle)
+        MentionedNoteSkeleton(accessibilityLabel: configuration.loadingTitle)
       case .notFound:
-        statusLabel(missingTitle, systemImage: "doc")
+        statusLabel(configuration.missingTitle, systemImage: "doc")
       case .externalRelayAuthorization(let relayURLs):
         Button(action: authorizeExternalRelayRead) {
           ExternalRelayApprovalCard(
@@ -4953,7 +4991,7 @@ struct EventReferencePreview: View {
         .disabled(isAuthorizingExternalRelay)
       case .resolved(let preview):
         if shouldHide(preview.item) {
-          statusLabel(unavailableTitle, systemImage: "eye.slash")
+          statusLabel(configuration.unavailableTitle, systemImage: "eye.slash")
         } else if replyContextTitle != nil {
           compactPreview(preview)
         } else {
@@ -4961,7 +4999,7 @@ struct EventReferencePreview: View {
         }
       case .resolvedLookupOnly(let preview):
         if shouldHide(preview.event) {
-          statusLabel(unavailableTitle, systemImage: "eye.slash")
+          statusLabel(configuration.unavailableTitle, systemImage: "eye.slash")
         } else if replyContextTitle != nil {
           compactLookupOnlyPreview(preview)
         } else {
@@ -4988,7 +5026,7 @@ struct EventReferencePreview: View {
         .foregroundStyle(systemImage == nil ? Color.secondary : Color.primary)
         .fixedSize(horizontal: false, vertical: true)
     }
-    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+    .frame(maxWidth: .infinity, alignment: .leading)
     .accessibilityElement(children: .combine)
   }
 
@@ -5022,7 +5060,7 @@ struct EventReferencePreview: View {
         .contentShape(Rectangle())
       }
       .buttonStyle(.plain)
-      .accessibilityLabel("Open \(accessibilityNoun) by \(displayName(for: preview))")
+      .accessibilityLabel("Open \(configuration.accessibilityNoun) by \(displayName(for: preview))")
 
       EventInlineMedia(presentation: quotedPresentation)
     }
@@ -5068,7 +5106,7 @@ struct EventReferencePreview: View {
       .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
-    .accessibilityLabel("Open \(accessibilityNoun) by \(displayName(for: preview))")
+    .accessibilityLabel("Open \(configuration.accessibilityNoun) by \(displayName(for: preview))")
   }
 
   /// A poll or voice message answered by a reply: its author and one line
@@ -5140,7 +5178,20 @@ struct EventReferencePreview: View {
 
   @MainActor
   private func resolveReference() async {
-    phase = .loading
+    // A retained card can reappear after its author request was cancelled.
+    // Refresh the author without collapsing the already measured content.
+    switch phase {
+    case .resolved(let preview):
+      applyStoredQuotedAuthorProfile(for: preview.item.pubkey)
+      requestQuotedAuthorProfileIfNeeded(for: preview.item.pubkey)
+      return
+    case .resolvedLookupOnly(let preview):
+      applyStoredQuotedAuthorProfile(for: preview.event.publicKey)
+      requestQuotedAuthorProfileIfNeeded(for: preview.event.publicKey)
+      return
+    default:
+      phase = .loading
+    }
     guard reference.id != sourceEventID else {
       phase = .notFound
       return
@@ -5178,7 +5229,7 @@ struct EventReferencePreview: View {
         profile: profileSnapshot(for: item.pubkey)
       )
     )
-    onResolvedTextNote?(item)
+    configuration.onResolvedTextNote?(item)
     requestQuotedAuthorProfileIfNeeded(for: item.pubkey)
   }
 
@@ -5204,10 +5255,6 @@ struct EventReferencePreview: View {
       LookupOnlyPreviewModel(event: event, profile: profileSnapshot(for: event.publicKey))
     )
     requestQuotedAuthorProfileIfNeeded(for: event.publicKey)
-  }
-
-  private var lookupTaskID: String {
-    "\(reference.id):\(keyManager.selectedPublicKeyHex ?? "none"):\(keyManager.requiresAuthenticationForExternalRelayReads)"
   }
 
   private var externalRelayReadsAreAllowed: Bool {
