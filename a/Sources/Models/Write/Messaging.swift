@@ -2157,6 +2157,7 @@ private struct MessagingRelayGiftWrapBatch {
 
 struct MessagingInboxSync {
   private static let persistenceQueue = DispatchQueue(label: "nostr.messaging.inbox.persistence")
+  private static let giftWrapOpenAttemptVersion = 1
 
   private let cryptoProvider: MessagingCryptoProvider
   private let subscriptionLimit = 100
@@ -2931,9 +2932,16 @@ struct MessagingInboxSync {
     }
 
     // A receipt records relay provenance even if the wrap could not be opened.
-    let newEvents = giftWrapsByID.values.filter { receiptsByGiftWrapID[$0.id]?.rumorID == nil }
+    // Retry legacy failures once when opening rules change, without repeatedly
+    // decrypting a permanently invalid wrap every time a relay redelivers it.
+    let eventsToOpen = giftWrapsByID.values.filter { event in
+      guard let receipt = receiptsByGiftWrapID[event.id] else { return true }
+      return receipt.rumorID == nil
+        && (receipt.lastOpenAttemptVersion ?? 0) < giftWrapOpenAttemptVersion
+    }
+    let attemptedEventIDs = Set(eventsToOpen.map(\.id))
     let parsedWithoutRelays = MessagingInboxEventParser(cryptoProvider: cryptoProvider).parse(
-      newEvents,
+      eventsToOpen,
       recipientPrivateKeyHex: recipientPrivateKeyHex,
       recipientPublicKey: recipientPublicKey
     )
@@ -2964,6 +2972,9 @@ struct MessagingInboxSync {
       let observedRelayURLs = Array(relayURLsByGiftWrapID[event.id] ?? []).sorted()
       if let receipt = receiptsByGiftWrapID[event.id] {
         receipt.relayURLs = mergedUnique(receipt.relayURLs, observedRelayURLs)
+        if attemptedEventIDs.contains(event.id) {
+          receipt.lastOpenAttemptVersion = giftWrapOpenAttemptVersion
+        }
         if let recoveredID = rumorIDByGiftWrapID[event.id] {
           receipt.rumorID = recoveredID
         }
@@ -2980,7 +2991,8 @@ struct MessagingInboxSync {
           recipientPublicKey: recipientPublicKey,
           createdAt: Date(timeIntervalSince1970: Double(event.createdAt.timestamp)),
           rumorID: rumorIDByGiftWrapID[event.id],
-          relayURLs: observedRelayURLs
+          relayURLs: observedRelayURLs,
+          lastOpenAttemptVersion: giftWrapOpenAttemptVersion
         )
         context.insert(receipt)
         receiptsByGiftWrapID[event.id] = receipt
