@@ -37,6 +37,13 @@ struct ProfileDetailView: View {
   @State private var profileMetadataRequest: ProfileSearchRequest?
   @State private var isProfileVisible = false
   @State private var selectedFeedFilter: ProfileFeedFilter = .all
+  /// Whether this profile's own write relays, outside the selected account's
+  /// configured set, are waiting for External Relay Reads approval.
+  @State private var externalRelayAccess: ProfileExternalRelayAccess = .checking
+  /// The account that approved them on this screen; approval never carries
+  /// over to another account or another profile.
+  @State private var externalRelayApprovalPublicKey: String?
+  @State private var isAuthorizingExternalRelay = false
   @StateObject private var profileFeedController = HomeFeedController()
   @StateObject private var supplementStore = FeedEventSupplementStore()
   @StateObject private var eventPresenter = FeedEventPresenter()
@@ -149,7 +156,11 @@ struct ProfileDetailView: View {
 
     // FETCH
     .task(id: publicKey) {
-      profileFeedController.configure(modelContainer: nostrData.modelContainer, nostrData: nostrData)
+      profileFeedController.configure(
+        modelContainer: nostrData.modelContainer,
+        nostrData: nostrData,
+        allowsExternalRelayReads: externalRelayReadsAllowed
+      )
       profileFeedController.setViewportActive(true)
       supplementStore.configure(modelContainer: nostrData.modelContainer, nostrData: nostrData)
       profileFeedController.setScope(
@@ -166,6 +177,9 @@ struct ProfileDetailView: View {
     }
     .task(id: "\(publicKey)|\(userProfile.nip05)") {
       await verifyDisplayedProfileNIP05IfNeeded()
+    }
+    .task(id: externalRelayPrivacyTaskID) {
+      await prepareExternalRelayAccess()
     }
     .onChange(of: profileFeedItemIDs) { _, _ in
       refreshFeedSupplements()
@@ -391,6 +405,9 @@ struct ProfileDetailView: View {
             publicKey: publicKey
           )
           profileFeedPicker
+          if let approval = state.externalRelayApproval {
+            externalRelayApprovalCard(approval)
+          }
           Divider()
         }
         .feedCellEnvironment(cellEnvironment)
@@ -423,6 +440,84 @@ struct ProfileDetailView: View {
     .ignoresSafeArea(.container, edges: .vertical)
   }
 
+  private func externalRelayApprovalCard(_ approval: ProfileExternalRelayApproval) -> some View {
+    Button(action: authorizeExternalRelayRead) {
+      ExternalRelayApprovalCard(
+        relayURLs: approval.relayURLs,
+        isAuthenticating: approval.isAuthenticating,
+        subject: .profile
+      )
+      .embedCard()
+    }
+    .buttonStyle(.plain)
+    .disabled(approval.isAuthenticating)
+    .padding(.horizontal, 16)
+    .padding(.bottom, 12)
+  }
+
+  // MARK: External Relay Reads
+
+  /// A stored account's profile is read from its own relays. Anyone else's
+  /// relays outside the configured set wait for External Relay Reads.
+  private var externalRelayReadsAllowed: Bool {
+    !keyManager.requiresAuthenticationForExternalRelayReads
+      || keyManager.storedPublicKeyHexes.contains(publicKey.lowercased())
+      || (externalRelayApprovalPublicKey != nil
+        && externalRelayApprovalPublicKey == keyManager.selectedPublicKeyHex)
+  }
+
+  private var externalRelayPrivacyTaskID: String {
+    "\(publicKey):\(keyManager.selectedPublicKeyHex ?? "none"):\(keyManager.requiresAuthenticationForExternalRelayReads)"
+  }
+
+  /// Offers approval only when the profile has write relays outside the
+  /// configured set; its posts and details on configured relays load anyway.
+  @MainActor
+  private func prepareExternalRelayAccess() async {
+    let allowed = externalRelayReadsAllowed
+    profileFeedController.setAllowsExternalRelayReads(allowed)
+    guard !allowed else {
+      externalRelayAccess = .allowed
+      return
+    }
+
+    externalRelayAccess = .checking
+    let activeRelayURLs = nostrData.storedRelays.activeRelayAddresses.compactMap(URL.init(string:))
+    let plan = await AuthorOutboxLookup.relayReadPlan(
+      authorPublicKey: publicKey,
+      hintRelayURLs: [],
+      trustedRelayURLs: activeRelayURLs,
+      discoveryRelayURLs: activeRelayURLs,
+      modelContainer: nostrData.modelContainer
+    )
+    guard !Task.isCancelled else { return }
+    externalRelayAccess = plan.externalRelayURLs.isEmpty
+      ? .allowed
+      : .authorizationRequired(plan.externalRelayURLs)
+  }
+
+  /// One approval covers this profile screen for the selected account: its
+  /// posts, older pages and details from the profile's own write relays.
+  private func authorizeExternalRelayRead() {
+    guard !isAuthorizingExternalRelay else { return }
+    isAuthorizingExternalRelay = true
+    Task { @MainActor in
+      defer { isAuthorizingExternalRelay = false }
+      guard await keyManager.authorizeExternalRelayRead() else { return }
+      externalRelayApprovalPublicKey = keyManager.selectedPublicKeyHex
+      externalRelayAccess = .allowed
+      profileFeedController.setAllowsExternalRelayReads(true)
+      await profileFeedController.refreshScopedLatest()
+      refreshFeedSupplements()
+      await ProfileMetadataHydrator.shared.hydrate(
+        publicKeys: [publicKey],
+        nostrData: nostrData,
+        force: true,
+        asksAuthorWriteRelays: true
+      )
+    }
+  }
+
   /// Unlike opening the profile, a pull rescans every follower instead of
   /// waiting for the weekly scan.
   private func refreshProfile() {
@@ -453,7 +548,16 @@ struct ProfileDetailView: View {
       isPublishingFollow: isPublishingFollow,
       isCurrentUserProfile: isCurrentUserProfile,
       canSign: keyManager.selectedPrivateKeyHex != nil,
-      selectedFeedFilter: selectedFeedFilter
+      selectedFeedFilter: selectedFeedFilter,
+      externalRelayApproval: externalRelayApproval
+    )
+  }
+
+  private var externalRelayApproval: ProfileExternalRelayApproval? {
+    guard case .authorizationRequired(let relayURLs) = externalRelayAccess else { return nil }
+    return ProfileExternalRelayApproval(
+      relayURLs: relayURLs,
+      isAuthenticating: isAuthorizingExternalRelay
     )
   }
 
@@ -1023,6 +1127,18 @@ private struct ProfileHeaderState: Equatable {
   let isCurrentUserProfile: Bool
   let canSign: Bool
   let selectedFeedFilter: ProfileFeedFilter
+  let externalRelayApproval: ProfileExternalRelayApproval?
+}
+
+private enum ProfileExternalRelayAccess: Equatable {
+  case checking
+  case allowed
+  case authorizationRequired([URL])
+}
+
+private struct ProfileExternalRelayApproval: Equatable {
+  let relayURLs: [URL]
+  let isAuthenticating: Bool
 }
 
 enum ProfileFeedFilter: String, CaseIterable, Identifiable {

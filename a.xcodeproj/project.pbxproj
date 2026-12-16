@@ -135,6 +135,7 @@
 		A0C0DE00000000000000000A /* RemoteVideoResourceLoader.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE000000000000000009 /* RemoteVideoResourceLoader.swift */; };
 		A0C0DE000000000000000008 /* ByteRangeSet.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE000000000000000007 /* ByteRangeSet.swift */; };
 		14CDB0EE2A03F3A8003D6787 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 14CDB0ED2A03F3A8003D6787 /* Assets.xcassets */; };
+		A1C0A1C0A1C0A1C0A1C0A102 /* AppIcon.icon in Resources */ = {isa = PBXBuildFile; fileRef = A1C0A1C0A1C0A1C0A1C0A101 /* AppIcon.icon */; };
 		14CDB0F22A03F3A9003D6787 /* Preview Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 14CDB0F12A03F3A9003D6787 /* Preview Assets.xcassets */; };
 		14CDB0FA2A03F3FB003D6787 /* KeychainSwift in Frameworks */ = {isa = PBXBuildFile; productRef = 14CDB0F92A03F3FB003D6787 /* KeychainSwift */; };
 		14CDB0FD2A03F40E003D6787 /* Kingfisher in Frameworks */ = {isa = PBXBuildFile; productRef = 14CDB0FC2A03F40E003D6787 /* Kingfisher */; };
@@ -453,6 +454,7 @@
 		A0C0DE000000000000000009 /* RemoteVideoResourceLoader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteVideoResourceLoader.swift; sourceTree = "<group>"; };
 		A0C0DE000000000000000007 /* ByteRangeSet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ByteRangeSet.swift; sourceTree = "<group>"; };
 		14CDB0ED2A03F3A8003D6787 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		A1C0A1C0A1C0A1C0A1C0A101 /* AppIcon.icon */ = {isa = PBXFileReference; lastKnownFileType = folder.iconcomposer.icon; path = AppIcon.icon; sourceTree = "<group>"; };
 		14CDB0EF2A03F3A8003D6787 /* a.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = a.entitlements; sourceTree = "<group>"; };
 		14CDB0F12A03F3A9003D6787 /* Preview Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = "Preview Assets.xcassets"; sourceTree = "<group>"; };
 		14CDB1092A0404CD003D6787 /* NIP19Codec.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NIP19Codec.swift; sourceTree = "<group>"; };
@@ -1010,6 +1012,7 @@
 				14CDB1C82A046377003D6787 /* RootView.swift */,
 				14CDB0E92A03F3A6003D6787 /* aApp.swift */,
 				14CDB0ED2A03F3A8003D6787 /* Assets.xcassets */,
+				A1C0A1C0A1C0A1C0A1C0A101 /* AppIcon.icon */,
 				00B675002EC00000007FF8F2 /* identity-face-v1.json */,
 				14CDB0EF2A03F3A8003D6787 /* a.entitlements */,
 				00B672022EBD0000007FF8F2 /* PrivacyInfo.xcprivacy */,
@@ -1663,6 +1666,7 @@
 				14FCF8922A0BBFF100936929 /* wild_blone.png in Resources */,
 				14FCF8A62A0BBFF100936929 /* ape.png in Resources */,
 				14CDB0EE2A03F3A8003D6787 /* Assets.xcassets in Resources */,
+				A1C0A1C0A1C0A1C0A1C0A102 /* AppIcon.icon in Resources */,
 				14FCF8C22A0BBFF100936929 /* front_beard.png in Resources */,
 				14FCF8BC2A0BBFF100936929 /* 3D_glasses.png in Resources */,
 				14FCF8AE2A0BBFF100936929 /* alien.png in Resources */,

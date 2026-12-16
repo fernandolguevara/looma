@@ -69,8 +69,15 @@ struct EmbeddedAuthorLabel: View {
 }
 
 struct ExternalRelayApprovalCard: View {
+  /// What the lookup would load, named in the explanation.
+  enum Subject {
+    case event
+    case profile
+  }
+
   let relayURLs: [URL]
   let isAuthenticating: Bool
+  var subject: Subject = .event
 
   private var relaySummary: String {
     let hosts = relayURLs.compactMap(\.host)
@@ -79,12 +86,21 @@ struct ExternalRelayApprovalCard: View {
     return "\(hosts[0]) and \(hosts.count - 1) more"
   }
 
+  private var explanation: LocalizedStringKey {
+    switch subject {
+    case .event:
+      "Loading this event would contact \(relaySummary). That relay can see your IP address and the event you request."
+    case .profile:
+      "Loading this profile's posts and details from its own relays would contact \(relaySummary). That relay can see your IP address and the profile you request."
+    }
+  }
+
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
       Label("External Relay", systemImage: "hand.raised")
         .font(.headline)
 
-      Text("Loading this event would contact \(relaySummary). That relay can see your IP address and the event you request.")
+      Text(explanation)
         .font(.subheadline)
         .foregroundStyle(.secondary)
         .fixedSize(horizontal: false, vertical: true)

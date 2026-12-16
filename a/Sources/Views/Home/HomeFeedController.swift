@@ -197,6 +197,12 @@ final class HomeFeedController: ObservableObject {
   private var homeLiveObserverID: UUID?
   /// The committed scope whose rows `visibleItems` holds.
   private(set) var scope: FeedScope = .global
+  /// Whether this feed may read relays outside the selected account's
+  /// configured set: a profile's NIP-65 write relays for its pages, and the
+  /// write relays of authors whose profiles are missing. The owner decides it
+  /// from External Relay Reads and passes it to `configure`, so the first
+  /// request already uses it; Crew's own routing is exempt and ignores it.
+  private(set) var allowsExternalRelayReads = false
   private(set) var listIdentity = HomeFeedListIdentity(scope: .global, owner: nil)
   private var feedGeneration = 0
   private var olderLoadSequence = 0
@@ -286,7 +292,14 @@ final class HomeFeedController: ObservableObject {
     }
   }
 
-  func configure(modelContainer: ModelContainer, nostrData: NostrData) {
+  /// Nothing loads before this call, so every request carries the owner's
+  /// External Relay Reads permission from the start.
+  func configure(
+    modelContainer: ModelContainer,
+    nostrData: NostrData,
+    allowsExternalRelayReads: Bool
+  ) {
+    self.allowsExternalRelayReads = allowsExternalRelayReads
     guard self.modelContainer == nil else { return }
 
     self.modelContainer = modelContainer
@@ -302,6 +315,12 @@ final class HomeFeedController: ObservableObject {
       }
     }
     _ = nostrData.activateHomeLiveCollection()
+  }
+
+  /// A later change (the setting, the account, an approval) takes effect from
+  /// the next request; the owner reloads when it widens.
+  func setAllowsExternalRelayReads(_ value: Bool) {
+    allowsExternalRelayReads = value
   }
 
   @discardableResult
@@ -453,7 +472,11 @@ final class HomeFeedController: ObservableObject {
 
     // The page is saved like any relay page; the preview merges it exactly as
     // the section's own first page does.
-    let page = await nostrData.fetchLatestFeedPage(scope: target, limit: relayFetchPageSize)
+    let page = await nostrData.fetchLatestFeedPage(
+      scope: target,
+      limit: relayFetchPageSize,
+      allowsExternalRelayReads: allowsExternalRelayReads
+    )
     storeSectionPreview(cachedItems: savedItems, relayItems: page.items, for: target)
     logDebug(
       "section preview scope=\(target.debugDescription) saved=\(savedItems.count) relay=\(page.items.count) rows=\(sectionPreviews.page(for: target)?.count ?? 0)"
@@ -464,7 +487,11 @@ final class HomeFeedController: ObservableObject {
       let authors = (rows.map(\.pubkey) + rows.compactMap(\.repost?.publicKey)).filter {
         seen.insert($0).inserted
       }
-      ProfileMetadataHydrator.shared.requestMissingProfiles(publicKeys: authors, nostrData: nostrData)
+      ProfileMetadataHydrator.shared.requestMissingProfiles(
+        publicKeys: authors,
+        nostrData: nostrData,
+        allowsExternalRelayReads: allowsExternalRelayReads
+      )
     }
   }
 
@@ -517,7 +544,8 @@ final class HomeFeedController: ObservableObject {
     let requestedScope = scope
     let page = await nostrData.fetchLatestFeedPage(
       scope: requestedScope,
-      limit: relayFetchPageSize
+      limit: relayFetchPageSize,
+      allowsExternalRelayReads: allowsExternalRelayReads
     )
 
     guard generation == feedGeneration, requestedScope == scope else { return 0 }
@@ -717,7 +745,8 @@ final class HomeFeedController: ObservableObject {
 
     let page = await nostrData.fetchLatestFeedPage(
       scope: requestedScope,
-      limit: latestRelayFetchPageSize
+      limit: latestRelayFetchPageSize,
+      allowsExternalRelayReads: allowsExternalRelayReads
     )
 
     guard generation == feedGeneration, requestedScope == scope else {
@@ -798,7 +827,8 @@ final class HomeFeedController: ObservableObject {
     let requestedScope = scope
     let page = await nostrData.fetchLatestFeedPage(
       scope: requestedScope,
-      limit: relayFetchPageSize
+      limit: relayFetchPageSize,
+      allowsExternalRelayReads: allowsExternalRelayReads
     )
     guard generation == feedGeneration, requestedScope == scope, isViewportActive else { return 0 }
 
@@ -867,7 +897,8 @@ final class HomeFeedController: ObservableObject {
       let page = await nostrData.fetchOlderFeedPage(
         scope: requestedScope,
         cursor: requestedCursor,
-        limit: relayFetchPageSize
+        limit: relayFetchPageSize,
+        allowsExternalRelayReads: allowsExternalRelayReads
       )
 
       await MainActor.run {
@@ -1138,14 +1169,20 @@ final class HomeFeedController: ObservableObject {
       return
     }
     let pageSize = relayFetchPageSize
+    let allowsExternalRelayReads = allowsExternalRelayReads
     crewGapTask = Task { [weak self] in
       var fetched: [FeedItem] = []
       var cursor: FeedCursor?
       var complete = false
       pages: for _ in 0..<Self.maximumCrewGapPages {
         let page = cursor == nil
-          ? await nostrData.fetchLatestFeedPage(scope: gapScope, limit: pageSize)
-          : await nostrData.fetchOlderFeedPage(scope: gapScope, cursor: cursor, limit: pageSize)
+          ? await nostrData.fetchLatestFeedPage(
+            scope: gapScope, limit: pageSize, allowsExternalRelayReads: allowsExternalRelayReads
+          )
+          : await nostrData.fetchOlderFeedPage(
+            scope: gapScope, cursor: cursor, limit: pageSize,
+            allowsExternalRelayReads: allowsExternalRelayReads
+          )
         guard !Task.isCancelled else { return }
         fetched += page.items
         switch Self.crewGapStep(after: page, floor: floor) {

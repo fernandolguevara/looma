@@ -102,12 +102,27 @@ relay outside that set, the card or thread shows `Authenticate and Load` before
 opening the external socket. Successful device-owner authentication approves
 only that visible lookup. When disabled, the existing automatic lookup remains.
 
-Every event reference lookup that can reach an external relay takes
-`allowsExternalRelayReads`
+Every lookup that can reach an external relay takes `allowsExternalRelayReads`
 explicitly; none defaults to allowing it, so a new call site has to decide.
 The protection covers event references (cards, quotes, polls and threads,
-including a report's evidence). Opening a profile feed and hydrating missing
-profile metadata still read an author's NIP-65 write relays automatically.
+including a report's evidence) and profiles:
+
+- Opening a profile reads its posts and details from the cache and configured
+  relays. When the profile publishes write relays outside that set, the
+  profile shows the same `External Relay` card; one authentication covers that
+  profile screen for the selected account: its latest and older posts and its
+  details from those relays. It never carries over to another profile or
+  account.
+- Missing names and pictures in feeds, threads and lists are asked on the
+  shared profile relays (configured and indexer relays) only. A key they do not
+  answer is asked on its own write relays only when the setting is off, or on
+  a thread or profile screen that was approved. A key first asked without its
+  own relays is due again as soon as a request may reach them.
+- A stored account's own profile is always read from its own relays: they are
+  the account's, not someone else's.
+
+The indexer relays used to discover NIP-65 relay lists and profiles are shared
+discovery infrastructure, as for event lookups, and are not gated.
 
 [Circle of Trust and Crew feed reads](feed-relays.md#circle-of-trust-and-relay-privacy)
 run automatically with either setting. This includes relay discovery, fetching
@@ -120,6 +135,8 @@ those posts still follow the active account’s authentication preference.
 - Policy for one public key does not affect another keypair.
 - A read-only account cannot reach Edit Profile or action-authentication
   settings, and can configure External Relay Reads.
+- With External Relay Reads protection enabled, a profile page never routes to
+  the author's write relays until approved; Crew routing is unaffected.
 - Canceling Relay Changes authentication in the welcome relay step leaves the
   relay configuration unchanged.
 - An identity switch while authentication is pending cannot authorize the new

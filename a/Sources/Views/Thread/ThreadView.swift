@@ -85,10 +85,14 @@ struct ThreadView: View {
       }
     }
     .feedEventPresentations(eventPresenter)
-    .task(id: displayedProfilePublicKeys) {
+    .task(id: ProfileHydrationRequest(
+      publicKeys: displayedProfilePublicKeys,
+      allowsExternalRelayReads: profilesAllowExternalRelayReads
+    )) {
       ProfileMetadataHydrator.shared.requestMissingProfiles(
         publicKeys: displayedProfilePublicKeys,
-        nostrData: nostrData
+        nostrData: nostrData,
+        allowsExternalRelayReads: profilesAllowExternalRelayReads
       )
     }
     .task(id: externalRelayPrivacyTaskID) {
@@ -288,6 +292,13 @@ struct ThreadView: View {
       }
       .padding(.horizontal, 16)
     }
+  }
+
+  /// Participants' missing profiles may use their own write relays when
+  /// External Relay Reads is off, or once this thread's lookup was approved.
+  private var profilesAllowExternalRelayReads: Bool {
+    !keyManager.requiresAuthenticationForExternalRelayReads
+      || (externalRelayAccess == .allowed && repository?.allowsExternalRelayReads == true)
   }
 
   private var externalRelayPrivacyTaskID: String {

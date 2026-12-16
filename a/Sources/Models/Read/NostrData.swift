@@ -1539,10 +1539,13 @@ class NostrData: ObservableObject {
     }
   }
 
+  /// `allowsExternalRelayReads` decides whether a profile page may also read the
+  /// author's NIP-65 write relays outside the configured set; Crew always does.
   func fetchOlderFeedPage(
     scope: FeedScope,
     cursor: FeedCursor?,
-    limit: Int
+    limit: Int,
+    allowsExternalRelayReads: Bool
   ) async -> FeedPage<FeedItem> {
     guard isNetworkEnabled else {
       return FeedPage(items: [], cursor: cursor, exhausted: true)
@@ -1553,7 +1556,10 @@ class NostrData: ObservableObject {
     let relays = nostrRelays.filter { $0.connected || $0.isConnecting }
     let configuredRelayURLs = nostrRelays.compactMap { URL(string: $0.urlString) }
     let queriedRelayURLs = relays.compactMap { URL(string: $0.urlString) }
-    let usesAuthorOutbox = !AuthorOutboxFeed.authors(for: scope).isEmpty
+    let usesAuthorOutbox = !AuthorOutboxFeed.authors(
+      for: scope,
+      allowsExternalRelayReads: allowsExternalRelayReads
+    ).isEmpty
     guard !relays.isEmpty || usesAuthorOutbox else {
       return FeedPage(items: [], cursor: cursor, exhausted: true)
     }
@@ -1628,6 +1634,7 @@ class NostrData: ObservableObject {
             scope: scope,
             until: requestDate,
             limit: limit,
+            allowsExternalRelayReads: allowsExternalRelayReads,
             discoveryRelayURLs: configuredRelayURLs,
             excludingRelayURLs: queriedRelayURLs,
             modelContainer: modelContainer
@@ -1638,9 +1645,11 @@ class NostrData: ObservableObject {
     }
   }
 
+  /// See `fetchOlderFeedPage` for `allowsExternalRelayReads`.
   func fetchLatestFeedPage(
     scope: FeedScope,
-    limit: Int
+    limit: Int,
+    allowsExternalRelayReads: Bool
   ) async -> FeedPage<FeedItem> {
     guard isNetworkEnabled else {
       return FeedPage(items: [], cursor: nil, exhausted: false)
@@ -1651,7 +1660,10 @@ class NostrData: ObservableObject {
     let relays = nostrRelays.filter { $0.connected || $0.isConnecting }
     let configuredRelayURLs = nostrRelays.compactMap { URL(string: $0.urlString) }
     let queriedRelayURLs = relays.compactMap { URL(string: $0.urlString) }
-    let usesAuthorOutbox = !AuthorOutboxFeed.authors(for: scope).isEmpty
+    let usesAuthorOutbox = !AuthorOutboxFeed.authors(
+      for: scope,
+      allowsExternalRelayReads: allowsExternalRelayReads
+    ).isEmpty
     guard !relays.isEmpty || usesAuthorOutbox else {
       return FeedPage(items: [], cursor: nil, exhausted: false)
     }
@@ -1723,6 +1735,7 @@ class NostrData: ObservableObject {
             scope: scope,
             until: nil,
             limit: limit,
+            allowsExternalRelayReads: allowsExternalRelayReads,
             discoveryRelayURLs: configuredRelayURLs,
             excludingRelayURLs: queriedRelayURLs,
             modelContainer: modelContainer

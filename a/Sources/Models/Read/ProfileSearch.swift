@@ -524,6 +524,13 @@ enum ProfileMetadataHydrationPlan {
   }
 }
 
+/// One screen's request for missing profiles. As a task identity it runs the
+/// request again when the keys or their External Relay Reads permission change.
+struct ProfileHydrationRequest: Hashable {
+  let publicKeys: [String]
+  let allowsExternalRelayReads: Bool
+}
+
 @MainActor
 final class ProfileMetadataHydrator {
   static let shared = ProfileMetadataHydrator()
@@ -533,7 +540,14 @@ final class ProfileMetadataHydrator {
   /// shared relays had nothing for them. Bounded because each one first
   /// looks up the author's relay list.
   static let maximumAuthorWriteRelayFallbacks = 8
-  private var lastAttemptDates: [String: Date] = [:]
+  /// When each key was last asked, and whether that request could reach its
+  /// own write relays. A key asked only on the shared relays is due again as
+  /// soon as a request may reach them (External Relay Reads was allowed).
+  private struct Attempt {
+    let date: Date
+    let couldAskAuthorWriteRelays: Bool
+  }
+  private var lastAttempts: [String: Attempt] = [:]
   private var inFlightPublicKeys = Set<String>()
 
   /// Hydrates an arbitrary number of profiles without applying a total cap.
@@ -574,8 +588,14 @@ final class ProfileMetadataHydrator {
   /// NIP-05. Keys already described in the cache are skipped. The request runs
   /// on its own task, not the view's, so a list that changes while it is out
   /// never cancels it and leaves keys marked as asked but never answered. A key
-  /// the shared relays do not know is then asked on its own write relays.
-  func requestMissingProfiles(publicKeys: [String], nostrData: NostrData) {
+  /// the shared relays do not know is then asked on its own write relays, but
+  /// only when `allowsExternalRelayReads`: those relays are outside the
+  /// selected account's configured set (External Relay Reads).
+  func requestMissingProfiles(
+    publicKeys: [String],
+    nostrData: NostrData,
+    allowsExternalRelayReads: Bool
+  ) {
     guard nostrData.isNetworkEnabled else { return }
     let missing = Self.publicKeysMissingDisplayMetadata(
       publicKeys,
@@ -589,7 +609,7 @@ final class ProfileMetadataHydrator {
         await self.hydrate(
           publicKeys: batch,
           nostrData: nostrData,
-          fallsBackToAuthorWriteRelays: true
+          fallsBackToAuthorWriteRelays: allowsExternalRelayReads
         )
       }
     }
@@ -635,15 +655,19 @@ final class ProfileMetadataHydrator {
       )
       .prefix(ProfileMetadataBatchFetcher.maximumPublicKeys)
     )
+    let canAskAuthorWriteRelays = asksAuthorWriteRelays || fallsBackToAuthorWriteRelays
     let due = requested.filter { publicKey in
       guard !inFlightPublicKeys.contains(publicKey) else { return false }
-      guard !force, let lastAttempt = lastAttemptDates[publicKey] else { return true }
-      return now.timeIntervalSince(lastAttempt) >= Self.refreshInterval
+      guard !force, let lastAttempt = lastAttempts[publicKey] else { return true }
+      if canAskAuthorWriteRelays, !lastAttempt.couldAskAuthorWriteRelays { return true }
+      return now.timeIntervalSince(lastAttempt.date) >= Self.refreshInterval
     }
     guard !due.isEmpty else { return }
 
     inFlightPublicKeys.formUnion(due)
-    due.forEach { lastAttemptDates[$0] = now }
+    due.forEach {
+      lastAttempts[$0] = Attempt(date: now, couldAskAuthorWriteRelays: canAskAuthorWriteRelays)
+    }
     defer { inFlightPublicKeys.subtract(due) }
 
     let relayURLs = ProfileMetadataHydrationPlan.sharedRelayURLs(
@@ -666,7 +690,7 @@ final class ProfileMetadataHydrator {
       let unanswered = due.filter { eventsByPublicKey[$0] == nil }
       if Task.isCancelled {
         // A cancelled batch may have been cut short; what it did not get stays due.
-        unanswered.forEach { lastAttemptDates[$0] = nil }
+        unanswered.forEach { lastAttempts[$0] = nil }
       } else if fallsBackToAuthorWriteRelays, !unanswered.isEmpty {
         await fetchFromAuthorWriteRelays(
           Array(unanswered.prefix(Self.maximumAuthorWriteRelayFallbacks)),
@@ -711,7 +735,7 @@ final class ProfileMetadataHydrator {
     for (index, publicKey) in publicKeys.enumerated() {
       guard !Task.isCancelled else {
         // Keys not asked yet stay due instead of waiting out the interval.
-        publicKeys[index...].forEach { lastAttemptDates[$0] = nil }
+        publicKeys[index...].forEach { lastAttempts[$0] = nil }
         return
       }
       let writeRelayURLs = await AuthorOutboxLookup.writeRelayURLs(

@@ -28,6 +28,10 @@
   user action and complete device-owner authentication before any external
   one-shot query. Disabling the preference preserves automatic lookup. Approval
   is scoped to that visible event lookup, not a global relay grant.
+- A profile page follows the same rule: `AuthorOutboxFeed` adds the profile's
+  NIP-65 write relays only when External Relay Reads allows it (setting off,
+  a stored account's own profile, or approval on that profile screen). Crew
+  routing is exempt, as described under Circle of Trust and relay privacy.
 - A bare kind `6` repost is retained as a typed unresolved row instead of being
   discarded when its original note is absent. Resolution is visibility-driven:
   cache and configured relays are tried first; with External Relay Reads
@@ -246,8 +250,10 @@ protection is enabled.
   (`ProfileMetadataHydrator.requestMissingProfiles`). The request runs on the
   hydrator's own task, so a list that changes while it is out never cancels it.
   Keys the shared relays do not answer are asked again on their own NIP-65
-  write relays, a bounded number per batch. The ten-minute interval per key
-  still applies, so a key with no published profile is not asked in a loop.
+  write relays, a bounded number per batch, only when the screen's External
+  Relay Reads permission allows it. The ten-minute interval per key still
+  applies, so a key with no published profile is not asked in a loop; a key
+  asked without its own relays is due again once a request may reach them.
 - A profile name is free text. `String.isValidName()` only rejects empty, blank
   and invisible-only names, so "Leo Wandersleb" or "Jack 🌱" are shown as
   written. `String.isValidUsername()` is the stricter rule for the handle typed
