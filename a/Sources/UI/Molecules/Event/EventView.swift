@@ -1301,19 +1301,15 @@ struct FeedEventView: View, Equatable {
   @ViewBuilder
   private var eventFooter: some View {
     VStack(alignment: .leading, spacing: 8) {
-      HStack(spacing: 0) {
+      HStack(spacing: EventActionMetrics.rowSpacing) {
         reactionControl
-          .frame(maxWidth: .infinity, alignment: .leading)
         commentControl
-          .frame(maxWidth: .infinity, alignment: .leading)
         repostControl
-          .frame(maxWidth: .infinity, alignment: .leading)
         if zapCount > 0 {
           zapReceiptIndicator
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
         shareControl
-          .frame(maxWidth: .infinity, alignment: .leading)
+        Spacer(minLength: 0)
       }
 
       if !zapSenders.isEmpty {
@@ -1411,16 +1407,7 @@ struct FeedEventView: View, Equatable {
   @ViewBuilder
   private var shareControl: some View {
     Button(action: openShareSheet) {
-      Image(systemName: "paperplane")
-        .font(.system(size: 17, weight: .semibold))
-        .foregroundColor(.primary)
-        .frame(
-          maxWidth: .infinity,
-          minHeight: 36,
-          maxHeight: 36,
-          alignment: isReelStyle ? .center : .leading
-        )
-        .contentShape(Rectangle())
+      EventShareIconLabel()
     }
     .buttonStyle(.plain)
     .accessibilityLabel("Share")
@@ -2868,19 +2855,15 @@ struct EventView: View {
   @ViewBuilder
   private var eventFooter: some View {
     VStack(alignment: .leading, spacing: 8) {
-      HStack(spacing: 0) {
+      HStack(spacing: EventActionMetrics.rowSpacing) {
         reactionControl
-          .frame(maxWidth: .infinity, alignment: .leading)
         commentControl
-          .frame(maxWidth: .infinity, alignment: .leading)
         repostControl
-          .frame(maxWidth: .infinity, alignment: .leading)
         if zapCount > 0 {
           zapReceiptIndicator
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
         shareControl
-          .frame(maxWidth: .infinity, alignment: .leading)
+        Spacer(minLength: 0)
       }
 
       if !zapSenders.isEmpty {
@@ -2985,16 +2968,7 @@ struct EventView: View {
   @ViewBuilder
   private var shareControl: some View {
     Button(action: openShareSheet) {
-      Image(systemName: "paperplane")
-        .font(.system(size: 17, weight: .semibold))
-        .foregroundColor(.primary)
-        .frame(
-          maxWidth: .infinity,
-          minHeight: 36,
-          maxHeight: 36,
-          alignment: .leading
-        )
-        .contentShape(Rectangle())
+      EventShareIconLabel()
     }
     .buttonStyle(.plain)
     .accessibilityLabel("Share")
@@ -3931,6 +3905,70 @@ private struct ZapSendersSheet: View {
   }
 }
 
+/// The size and spacing of a post's actions. In a row (feeds, threads) they sit
+/// together from the leading edge, Threads-style: a small icon, its count
+/// beside it, a fixed gap to the next. In the reel's column they keep their
+/// larger, centered form.
+enum EventActionMetrics {
+  static let rowIconSize: CGFloat = 15
+  static let rowIconWeight: Font.Weight = .medium
+  static let rowCountFont: Font = .footnote
+  static let iconFrame: CGFloat = 22
+  static let iconCountSpacing: CGFloat = 4
+  /// Between one action and the next in a row.
+  static let rowSpacing: CGFloat = 18
+  /// The tappable height of an action in a row.
+  static let rowHeight: CGFloat = 36
+
+  static let columnIconSize: CGFloat = 17
+  static let columnIconFrame: CGFloat = 24
+  static let columnHeight: CGFloat = 44
+
+  static func iconFont(_ axis: EventActionLabelAxis) -> Font {
+    axis == .vertical
+      ? .system(size: columnIconSize, weight: .semibold)
+      : .system(size: rowIconSize, weight: rowIconWeight)
+  }
+
+  static func countFont(_ axis: EventActionLabelAxis) -> Font {
+    axis == .vertical ? .caption.weight(.semibold) : rowCountFont
+  }
+
+  static func iconFrameSize(_ axis: EventActionLabelAxis) -> CGFloat {
+    axis == .vertical ? columnIconFrame : iconFrame
+  }
+}
+
+private extension View {
+  /// The tappable frame of one action: its own width in a row, the column's
+  /// width in the reel.
+  func eventActionFrame(_ axis: EventActionLabelAxis) -> some View {
+    frame(
+      maxWidth: axis == .vertical ? .infinity : nil,
+      minHeight: axis == .vertical ? EventActionMetrics.columnHeight : EventActionMetrics.rowHeight,
+      maxHeight: axis == .vertical ? nil : EventActionMetrics.rowHeight,
+      alignment: axis == .vertical ? .center : .leading
+    )
+    .contentShape(Rectangle())
+  }
+}
+
+private struct EventShareIconLabel: View {
+  @Environment(\.eventActionLabelAxis) private var axis
+
+  var body: some View {
+    Image(systemName: "paperplane")
+      .font(EventActionMetrics.iconFont(axis))
+      .foregroundStyle(Color.primary)
+      .frame(
+        width: EventActionMetrics.iconFrameSize(axis),
+        height: EventActionMetrics.iconFrameSize(axis)
+      )
+      .offset(y: 1)
+      .eventActionFrame(axis)
+  }
+}
+
 private struct EventCountIconLabel: View {
   let systemImage: String
   let activeSystemImage: String
@@ -3944,36 +3982,33 @@ private struct EventCountIconLabel: View {
   var body: some View {
     let layout = axis == .vertical
       ? AnyLayout(VStackLayout(spacing: 2))
-      : AnyLayout(HStackLayout(spacing: 2))
+      : AnyLayout(HStackLayout(spacing: EventActionMetrics.iconCountSpacing))
     return layout {
       ZStack {
         Image(systemName: isActive ? activeSystemImage : systemImage)
-          .font(.system(size: 17, weight: .semibold))
+          .font(EventActionMetrics.iconFont(axis))
 
         if showsCheck {
           Image(systemName: "checkmark")
-            .font(.system(size: 8, weight: .bold))
+            .font(.system(size: 7, weight: .bold))
         }
       }
       .foregroundStyle(isActive ? activeColor : Color.primary)
-      .frame(width: 24, height: 24)
+      .frame(
+        width: EventActionMetrics.iconFrameSize(axis),
+        height: EventActionMetrics.iconFrameSize(axis)
+      )
       .offset(y: 1)
 
       if count > 0 {
         Text(compactCount)
-          .font(axis == .vertical ? .caption.weight(.semibold) : .subheadline.weight(.light))
+          .font(EventActionMetrics.countFont(axis))
           .monospacedDigit()
           .foregroundStyle(isActive ? activeColor : Color.primary)
           .lineLimit(1)
       }
     }
-    .frame(
-      maxWidth: .infinity,
-      minHeight: axis == .vertical ? 44 : 36,
-      maxHeight: axis == .vertical ? nil : 36,
-      alignment: axis == .vertical ? .center : .leading
-    )
-    .contentShape(Rectangle())
+    .eventActionFrame(axis)
   }
 
   private var compactCount: String {
@@ -4528,25 +4563,19 @@ private struct LikeControlLabel: View {
   var body: some View {
     let layout = axis == .vertical
       ? AnyLayout(VStackLayout(spacing: 2))
-      : AnyLayout(HStackLayout(spacing: 2))
+      : AnyLayout(HStackLayout(spacing: EventActionMetrics.iconCountSpacing))
     return layout {
       heartIcon
 
       if count > 0 {
         Text(compactCount)
-          .font(axis == .vertical ? .caption.weight(.semibold) : .subheadline.weight(.light))
+          .font(EventActionMetrics.countFont(axis))
           .monospacedDigit()
           .foregroundColor(isLiked ? Self.likeColor : .primary)
           .lineLimit(1)
       }
     }
-    .frame(
-      maxWidth: .infinity,
-      minHeight: axis == .vertical ? 44 : 36,
-      maxHeight: axis == .vertical ? nil : 36,
-      alignment: axis == .vertical ? .center : .leading
-    )
-    .contentShape(Rectangle())
+    .eventActionFrame(axis)
     .onAppear {
       updatePulse(isPublishing)
     }
@@ -4559,7 +4588,10 @@ private struct LikeControlLabel: View {
     heartGlyph
       .opacity(isPublishing ? (isPulsing ? 0.7 : 1) : 1)
       .symbolEffect(.bounce.up, options: .speed(1.15), value: reduceMotion ? nil : popID)
-      .frame(width: 24, height: 24)
+      .frame(
+        width: EventActionMetrics.iconFrameSize(axis),
+        height: EventActionMetrics.iconFrameSize(axis)
+      )
   }
 
   private var heartGlyph: some View {
@@ -4570,7 +4602,7 @@ private struct LikeControlLabel: View {
 
       Image(systemName: "heart")
     }
-    .font(.system(size: 17, weight: .semibold))
+    .font(EventActionMetrics.iconFont(axis))
     .foregroundStyle(isLiked ? Self.likeColor : .primary)
   }
 
