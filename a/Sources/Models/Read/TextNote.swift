@@ -27,6 +27,9 @@ struct PersistedTextNoteSummary: Hashable, Sendable {
   /// the typed reference lets the visible row finish the lookup lazily under
   /// the selected account's external-relay privacy policy.
   let unresolvedRepostReference: NostrEventReference?
+  /// The note's `e` tags, so a row built from this summary keeps its reply
+  /// context (the answered note's author and relay hint).
+  let eventTags: [NostrTag]
 
   var actorPublicKey: String {
     repost?.publicKey ?? publicKey
@@ -45,7 +48,8 @@ struct PersistedTextNoteSummary: Hashable, Sendable {
     sensitiveContentReason: String = "",
     origin: Origin = .historicalRelay,
     repost: FeedRepost? = nil,
-    unresolvedRepostReference: NostrEventReference? = nil
+    unresolvedRepostReference: NostrEventReference? = nil,
+    eventTags: [NostrTag] = []
   ) {
     self.id = id ?? eventId
     self.eventId = eventId
@@ -61,6 +65,7 @@ struct PersistedTextNoteSummary: Hashable, Sendable {
     self.origin = origin
     self.repost = repost
     self.unresolvedRepostReference = unresolvedRepostReference
+    self.eventTags = eventTags
   }
 }
 
@@ -967,7 +972,7 @@ struct FeedItem: Identifiable, Hashable, Sendable {
       eventCreatedAt: textNote.createdAt,
       createdAtTimestamp: Int64(textNote.createdAt.timeIntervalSince1970),
       content: textNote.content,
-      tags: textNote.taggedHashtags.map { NostrTag(id: "t", values: [$0]) },
+      tags: textNote.taggedHashtags.map { NostrTag(id: "t", values: [$0]) } + textNote.eventTags,
       replyTo: textNote.replyEventId.isEmpty ? textNote.reply?.eventId : textNote.replyEventId,
       rootEventId: textNote.rootEventId.isEmpty ? textNote.rootReply?.eventId : textNote.rootEventId,
       hashtags: textNote.taggedHashtags,
@@ -1014,7 +1019,7 @@ struct FeedItem: Identifiable, Hashable, Sendable {
       eventCreatedAt: textNote.createdAt,
       createdAtTimestamp: Int64(repost.createdAt.timeIntervalSince1970),
       content: textNote.content,
-      tags: textNote.taggedHashtags.map { NostrTag(id: "t", values: [$0]) },
+      tags: textNote.taggedHashtags.map { NostrTag(id: "t", values: [$0]) } + textNote.eventTags,
       replyTo: textNote.replyEventId.isEmpty ? textNote.reply?.eventId : textNote.replyEventId,
       rootEventId: textNote.rootEventId.isEmpty ? textNote.rootReply?.eventId : textNote.rootEventId,
       hashtags: textNote.taggedHashtags,
@@ -1033,7 +1038,7 @@ struct FeedItem: Identifiable, Hashable, Sendable {
       eventCreatedAt: summary.eventCreatedAt,
       createdAtTimestamp: Int64(summary.createdAt.timeIntervalSince1970),
       content: summary.content,
-      tags: summary.hashtags.map { NostrTag(id: "t", values: [$0]) },
+      tags: summary.hashtags.map { NostrTag(id: "t", values: [$0]) } + summary.eventTags,
       replyTo: summary.replyEventId,
       rootEventId: nil,
       hashtags: summary.hashtags,
@@ -1143,6 +1148,11 @@ class RTextNote {
   var sensitiveContentReason: String = ""
   var lastProfileFetchDate: Date?
   var taggedHashtagsText: String = ""
+  /// The note's `e` tags as JSON (`[[name, value...]]`): the reply context of a
+  /// row read from the cache needs the answered note's author and relay hint,
+  /// which the ids above do not keep. Empty for rows stored before it existed,
+  /// until the note arrives again (`backfillEventTags`).
+  var eventTagsJSON: String = ""
 
   init(
     eventId: String,
@@ -1157,7 +1167,8 @@ class RTextNote {
     isSensitiveContent: Bool = false,
     sensitiveContentReason: String = "",
     lastProfileFetchDate: Date? = nil,
-    taggedHashtagsText: String = ""
+    taggedHashtagsText: String = "",
+    eventTagsJSON: String = ""
   ) {
     self.eventId = eventId
     self.publicKey = publicKey
@@ -1172,6 +1183,27 @@ class RTextNote {
     self.sensitiveContentReason = sensitiveContentReason
     self.lastProfileFetchDate = lastProfileFetchDate
     self.taggedHashtagsText = taggedHashtagsText
+    self.eventTagsJSON = eventTagsJSON
+  }
+
+  /// The `e` tags stored with the note, in their original order.
+  var eventTags: [NostrTag] {
+    guard !eventTagsJSON.isEmpty,
+      let data = eventTagsJSON.data(using: .utf8),
+      let arrays = try? JSONDecoder().decode([[String]].self, from: data)
+    else {
+      return []
+    }
+    return arrays.compactMap { array in
+      guard let name = array.first else { return nil }
+      return NostrTag(id: name, values: Array(array.dropFirst()))
+    }
+  }
+
+  /// Stores the `e` tags of a note saved before they were kept.
+  func backfillEventTags(from event: Event) {
+    guard eventTagsJSON.isEmpty else { return }
+    eventTagsJSON = Self.eventTagsJSON(from: event)
   }
 
   var taggedHashtags: [String] {
@@ -1309,8 +1341,22 @@ extension RTextNote {
       replyEventId: replyTargets.reply,
       isSensitiveContent: sensitiveWarning.isSensitive,
       sensitiveContentReason: sensitiveWarning.reason,
-      taggedHashtagsText: hashtags(from: event).joined(separator: " ")
+      taggedHashtagsText: hashtags(from: event).joined(separator: " "),
+      eventTagsJSON: eventTagsJSON(from: event)
     )
+  }
+
+  static func eventTagsJSON(from event: Event) -> String {
+    let arrays = event.tags
+      .filter { $0.id.lowercased() == "e" }
+      .map { [$0.id] + $0.otherInformation }
+    guard !arrays.isEmpty,
+      let data = try? JSONEncoder().encode(arrays),
+      let json = String(data: data, encoding: .utf8)
+    else {
+      return ""
+    }
+    return json
   }
 
   static func hashtags(from event: Event) -> [String] {
