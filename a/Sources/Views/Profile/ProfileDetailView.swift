@@ -156,14 +156,17 @@ struct ProfileDetailView: View {
 
     // FETCH
     .task(id: publicKey) {
-      profileFeedController.configure(modelContainer: nostrData.modelContainer, nostrData: nostrData)
+      profileFeedController.configure(
+        modelContainer: nostrData.modelContainer,
+        nostrData: nostrData,
+        allowsExternalRelayReads: externalRelayReadsAllowed
+      )
       profileFeedController.setViewportActive(true)
       supplementStore.configure(modelContainer: nostrData.modelContainer, nostrData: nostrData)
       profileFeedController.setScope(
         .profile(pubkey: publicKey),
         bootstrapImmediately: false
       )
-      profileFeedController.setAllowsExternalRelayReads(externalRelayReadsAllowed)
       refreshDisplayedProfileMetadata()
       nostrData.fetchContactList(forPublicKey: publicKey)
       if let currentUserPublicKey {

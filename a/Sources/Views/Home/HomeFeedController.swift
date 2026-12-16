@@ -200,7 +200,8 @@ final class HomeFeedController: ObservableObject {
   /// Whether this feed may read relays outside the selected account's
   /// configured set: a profile's NIP-65 write relays for its pages, and the
   /// write relays of authors whose profiles are missing. The owner decides it
-  /// from External Relay Reads; Crew's own routing is exempt and ignores it.
+  /// from External Relay Reads and passes it to `configure`, so the first
+  /// request already uses it; Crew's own routing is exempt and ignores it.
   private(set) var allowsExternalRelayReads = false
   private(set) var listIdentity = HomeFeedListIdentity(scope: .global, owner: nil)
   private var feedGeneration = 0
@@ -291,7 +292,14 @@ final class HomeFeedController: ObservableObject {
     }
   }
 
-  func configure(modelContainer: ModelContainer, nostrData: NostrData) {
+  /// Nothing loads before this call, so every request carries the owner's
+  /// External Relay Reads permission from the start.
+  func configure(
+    modelContainer: ModelContainer,
+    nostrData: NostrData,
+    allowsExternalRelayReads: Bool
+  ) {
+    self.allowsExternalRelayReads = allowsExternalRelayReads
     guard self.modelContainer == nil else { return }
 
     self.modelContainer = modelContainer
@@ -309,7 +317,8 @@ final class HomeFeedController: ObservableObject {
     _ = nostrData.activateHomeLiveCollection()
   }
 
-  /// Takes effect from the next request; the owner reloads when it widens.
+  /// A later change (the setting, the account, an approval) takes effect from
+  /// the next request; the owner reloads when it widens.
   func setAllowsExternalRelayReads(_ value: Bool) {
     allowsExternalRelayReads = value
   }

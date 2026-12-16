@@ -560,7 +560,7 @@ struct HomeView: View {
         }
       }
       // Per account: switching accounts or the setting changes the value.
-      .onChange(of: keyManager.requiresAuthenticationForExternalRelayReads, initial: true) {
+      .onChange(of: keyManager.requiresAuthenticationForExternalRelayReads) {
         _, requiresAuthentication in
         feedController.setAllowsExternalRelayReads(!requiresAuthentication)
       }
@@ -1424,7 +1424,11 @@ struct HomeView: View {
     syncPreviewRelay()
     restorePersistedFeedFilter()
     restoreCrewReach()
-    feedController.configure(modelContainer: nostrData.modelContainer, nostrData: nostrData)
+    feedController.configure(
+      modelContainer: nostrData.modelContainer,
+      nostrData: nostrData,
+      allowsExternalRelayReads: !keyManager.requiresAuthenticationForExternalRelayReads
+    )
     supplementStore.configure(modelContainer: nostrData.modelContainer, nostrData: nostrData)
     let needsLatestRebase = scenePhase == .active ? feedController.setActive(true) : false
     applyFeedScope()
