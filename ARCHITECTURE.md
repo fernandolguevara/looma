@@ -51,7 +51,7 @@ state from timing, visible rows or cached UI state.
 - [Moderation operations](docs/moderation-operations.md)
 - [Signing authorization](docs/architecture/signing-authorization.md)
 
-Proposed, not implemented: [Local relay and transports](docs/implementation-plans/local-relay.md).
+Proposed, not implemented: [Intents, jobs, protocol modules and transports](docs/implementation-plans/local-relay.md).
 
 Architectural decisions that need historical rationale belong in
 `docs/architecture/decisions/`. Tests remain the executable form of every
