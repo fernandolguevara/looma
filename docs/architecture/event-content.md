@@ -159,8 +159,12 @@ is a typed model with a parser, a renderer fallback, fixtures and tests.
   echo it back. Results are cached per poll and viewer for the session.
 - **Voice messages** play through the chat's `VoiceMessagePlayer`. A remote
   file cannot be analyzed without downloading it, so the waveform and duration
-  come from the event's `imeta` tag; without them the player shows a flat
-  waveform and learns the duration when audio loads. Failures are classified
+  come from the event's `imeta` tag. The player linearly interpolates sparse
+  samples to match chat’s 44 bars while preserving the event metadata. In a
+  container wider than a chat bubble the bars keep chat’s width (at most 3 pt,
+  2 pt apart) and more bars are interpolated, instead of stretching into pills. Missing
+  samples show a flat waveform. Playback supplies any missing duration.
+  Failures are classified
   (`VoiceMessagePlaybackFailure`): offline and unavailable files can be retried,
   a format the device cannot decode (WebM or Opus from web clients) cannot, and
   offers the file in the browser.

@@ -1902,13 +1902,16 @@ private struct VoiceMessageWaveformView: View {
   var body: some View {
     GeometryReader { proxy in
       Canvas { context, size in
-        let spacing: CGFloat = 2
-        let count = max(samples.count, 1)
-        let availableWidth = max(0, size.width - (CGFloat(count - 1) * spacing))
-        let barWidth = max(1.5, availableWidth / CGFloat(count))
+        let layout = VoiceMessageWaveformLayout(sampleCount: samples.count, width: size.width)
+        let count = layout.barCount
+        let spacing = layout.spacing
+        let barWidth = layout.barWidth
+        let bars = count == samples.count
+          ? samples
+          : VoiceMessageWaveform.resampled(samples, to: count)
         let playedProgress = min(max(progress, 0), 1)
 
-        for (index, sample) in samples.enumerated() {
+        for (index, sample) in bars.enumerated() {
           let amplitude = min(max(CGFloat(sample), 0.12), 1)
           let barHeight = max(3, size.height * amplitude)
           let x = CGFloat(index) * (barWidth + spacing)
@@ -1949,6 +1952,45 @@ private struct VoiceMessageWaveformView: View {
       }
       onSeek(min(max(nextProgress, 0), 1))
     }
+  }
+}
+
+/// Bar geometry shared by every voice message player. A chat bubble fits its
+/// samples as they are; a wider container (a voice message embedded in a post)
+/// keeps chat's thin bars and adds bars instead of stretching them into pills.
+struct VoiceMessageWaveformLayout: Equatable {
+  static let maximumBarWidth: CGFloat = 3
+  static let spacing: CGFloat = 2
+
+  let barCount: Int
+  let barWidth: CGFloat
+  let spacing: CGFloat
+
+  init(sampleCount: Int, width: CGFloat) {
+    let width = max(width, 0)
+    let fitted = max(sampleCount, 1)
+    // Narrow quotes must fit the entire timeline, including the final bar.
+    let fittedSpacing = min(Self.spacing, width / CGFloat(fitted * 2))
+    let fittedWidth = (width - CGFloat(fitted - 1) * fittedSpacing) / CGFloat(fitted)
+    guard fittedWidth > Self.maximumBarWidth else {
+      self.init(barCount: fitted, barWidth: fittedWidth, spacing: fittedSpacing)
+      return
+    }
+    let count = max(
+      fitted,
+      Int((width + Self.spacing) / (Self.maximumBarWidth + Self.spacing))
+    )
+    self.init(
+      barCount: count,
+      barWidth: (width - CGFloat(count - 1) * Self.spacing) / CGFloat(count),
+      spacing: Self.spacing
+    )
+  }
+
+  private init(barCount: Int, barWidth: CGFloat, spacing: CGFloat) {
+    self.barCount = barCount
+    self.barWidth = barWidth
+    self.spacing = spacing
   }
 }
 
@@ -2263,9 +2305,7 @@ private final class VoiceMessagePlaybackController: ObservableObject,
   private func loadWaveform() {
     waveformTask?.cancel()
     if let knownWaveform {
-      if !knownWaveform.samples.isEmpty {
-        waveformSamples = knownWaveform.samples
-      }
+      waveformSamples = knownWaveform.displaySamples
       duration = knownWaveform.duration
       return
     }
@@ -2512,7 +2552,29 @@ struct VoiceMessageWaveform: Codable, Sendable {
   let samples: [Double]
   let duration: TimeInterval
 
-  static let placeholderSamples = Array(repeating: 0.18, count: 44)
+  static let placeholderSamples = Array(repeating: 0.18, count: NostrVoiceMessage.maximumBars)
+
+  /// Expand sparse event metadata once when loading, outside playback updates.
+  var displaySamples: [Double] {
+    guard !samples.isEmpty else { return Self.placeholderSamples }
+    let count = Self.placeholderSamples.count
+    guard samples.count < count else { return samples }
+    return Self.resampled(samples, to: count)
+  }
+
+  /// Linearly interpolates `samples` across `count` bars, keeping both ends.
+  static func resampled(_ samples: [Double], to count: Int) -> [Double] {
+    guard count > 0 else { return [] }
+    guard samples.count > 1, count > 1 else {
+      return Array(repeating: samples.first ?? 0, count: count)
+    }
+    return (0..<count).map { index in
+      let position = Double(index * (samples.count - 1)) / Double(count - 1)
+      let lower = Int(position)
+      let upper = min(lower + 1, samples.count - 1)
+      return samples[lower] + (samples[upper] - samples[lower]) * (position - Double(lower))
+    }
+  }
 
   static func load(from url: URL) async -> VoiceMessageWaveform {
     await Task.detached(priority: .utility) { analyze(url) }.value

@@ -784,6 +784,55 @@ final class EmbeddedEventTests: XCTestCase {
     )
   }
 
+  func testEmbeddedWaveformUsesChatDensityWithoutChangingMetadata() {
+    let sparse = VoiceMessageWaveform(samples: [0.15, 1, 0.4], duration: 30)
+    let bars = sparse.displaySamples
+    XCTAssertEqual(bars.count, 44)
+    XCTAssertEqual(bars.first, 0.15)
+    XCTAssertEqual(bars.last, 0.4)
+    XCTAssertEqual(bars[10], 0.15 + 0.85 * 20 / 43, accuracy: 0.0001)
+    XCTAssertGreaterThan(bars[22], 0.98)
+    XCTAssertEqual(sparse.samples, [0.15, 1, 0.4])
+    XCTAssertEqual(VoiceMessageWaveform(samples: bars, duration: 30).displaySamples, bars)
+    XCTAssertEqual(
+      VoiceMessageWaveform(samples: [0.6], duration: 1).displaySamples,
+      Array(repeating: 0.6, count: 44)
+    )
+    XCTAssertEqual(
+      VoiceMessageWaveform(samples: [], duration: 0).displaySamples,
+      VoiceMessageWaveform.placeholderSamples
+    )
+  }
+
+  func testEmbeddedWaveformKeepsChatBarWidthWhenWide() {
+    // A chat bubble (~200 pt) fits chat's 44 bars unchanged.
+    let chat = VoiceMessageWaveformLayout(sampleCount: 44, width: 200)
+    XCTAssertEqual(chat.barCount, 44)
+    XCTAssertEqual(chat.spacing, 2)
+    XCTAssertLessThanOrEqual(chat.barWidth, VoiceMessageWaveformLayout.maximumBarWidth)
+
+    // A post embed (~670 pt) adds bars instead of stretching them into pills.
+    let embed = VoiceMessageWaveformLayout(sampleCount: 44, width: 670)
+    XCTAssertEqual(embed.barCount, 134)
+    XCTAssertEqual(embed.spacing, 2)
+    XCTAssertEqual(embed.barWidth, VoiceMessageWaveformLayout.maximumBarWidth, accuracy: 0.05)
+    XCTAssertEqual(
+      CGFloat(embed.barCount) * embed.barWidth + CGFloat(embed.barCount - 1) * embed.spacing,
+      670,
+      accuracy: 0.001
+    )
+
+    // Narrow quotes still fit the whole timeline.
+    let narrow = VoiceMessageWaveformLayout(sampleCount: 44, width: 80)
+    XCTAssertEqual(narrow.barCount, 44)
+    XCTAssertGreaterThan(narrow.barWidth, 0)
+
+    let bars = VoiceMessageWaveform.resampled([0.2, 1, 0.4], to: embed.barCount)
+    XCTAssertEqual(bars.count, 134)
+    XCTAssertEqual(bars.first, 0.2)
+    XCTAssertEqual(bars.last, 0.4)
+  }
+
   func testWaveformBarsAreBoundedAndScaled() {
     let many = (0..<500).map { Double($0 % 100) }
     let bars = NostrVoiceMessage.bars(from: many)
