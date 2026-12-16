@@ -5351,8 +5351,32 @@ private struct EventReferenceCard: View {
         NostrPollView(poll: poll)
       case .voiceMessage(let message):
         VoiceMessageEmbed(message: message)
+      case .picture(let post):
+        pictureContent(post, tags: preview.event.tags)
       }
     }
+  }
+
+  /// A picture post: its title and description above its pictures, which
+  /// follow the same loading, blur and full-screen rules as a note's.
+  @ViewBuilder
+  private func pictureContent(_ post: NostrPicturePost, tags: [NostrTag]) -> some View {
+    if !post.title.isEmpty {
+      Text(post.title)
+        .font(.subheadline.weight(.semibold))
+        .foregroundStyle(.primary)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .multilineTextAlignment(.leading)
+    }
+    if !post.description.isEmpty {
+      Text(post.description)
+        .font(.subheadline)
+        .foregroundStyle(.primary)
+        .lineLimit(4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .multilineTextAlignment(.leading)
+    }
+    EventInlineMedia(presentation: EventPresentationModel(picturePost: post, tags: tags))
   }
 
   @MainActor
@@ -5643,6 +5667,21 @@ struct EventPresentationModel {
 
   func aspectRatio(for url: URL) -> CGFloat? {
     mediaDimensions[url]?.aspectRatio
+  }
+}
+
+extension EventPresentationModel {
+  /// A picture post's pictures as media, shaped by their `imeta` dimensions.
+  /// The text is drawn by the card, not here.
+  init(picturePost post: NostrPicturePost, tags: [NostrTag]) {
+    self.init(
+      contentFormatted: nil,
+      contentWithoutImageLinks: nil,
+      embeds: post.pictures.map { .image($0.url) },
+      mediaDimensions: NIP92MediaMetadata.dimensionsByURL(from: tags),
+      inlineImage: nil,
+      soundCloud: nil
+    )
   }
 }
 

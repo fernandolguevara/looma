@@ -507,9 +507,10 @@ final class EmbeddedEventTests: XCTestCase {
 
   // MARK: Lookup-only events
 
-  func testOnlyPollsAndVoiceMessagesAreLookupOnly() {
-    XCTAssertEqual(LookupOnlyEventKind.all, [1068, 1222, 1244])
+  func testOnlyPollsVoiceMessagesAndPicturePostsAreLookupOnly() {
+    XCTAssertEqual(LookupOnlyEventKind.all, [1068, 1222, 1244, 20])
     XCTAssertTrue(LookupOnlyEventKind.contains(1068))
+    XCTAssertTrue(LookupOnlyEventKind.contains(20))
     XCTAssertFalse(LookupOnlyEventKind.contains(1))
     XCTAssertFalse(LookupOnlyEventKind.contains(1111))
   }
@@ -517,7 +518,7 @@ final class EmbeddedEventTests: XCTestCase {
   func testLookupOnlyFilterSelectsOneIDOfTheseKinds() throws {
     let filter = try jsonObject(try XCTUnwrap(LookupOnlyEventKind.filterJSON(id: pollID)))
     XCTAssertEqual(filter["ids"] as? [String], [pollID])
-    XCTAssertEqual(filter["kinds"] as? [Int], [1068, 1222, 1244])
+    XCTAssertEqual(filter["kinds"] as? [Int], [1068, 1222, 1244, 20])
     XCTAssertEqual(filter["limit"] as? Int, 1)
   }
 
@@ -543,6 +544,62 @@ final class EmbeddedEventTests: XCTestCase {
     XCTAssertNil(LookupOnlyEvent(event: try event(kind: 1, publicKey: alice, content: "hi")))
     XCTAssertNil(LookupOnlyEvent(event: try event(kind: 1111, publicKey: alice, content: "hi")))
     XCTAssertNil(FeedItem(networkEvent: poll), "Feeds still take notes and reposts only")
+  }
+
+  func testPicturePostReadsItsPicturesTitleAndDescription() throws {
+    let lookup = try XCTUnwrap(
+      LookupOnlyEvent(
+        event: try event(
+          kind: 20,
+          publicKey: alice,
+          tags: [
+            ["title", " Storm passage "],
+            ["imeta", "url https://cdn.example.com/a.jpg", "m image/jpeg", "dim 1200x800", "alt A boat"],
+            // No stated type still counts; the same address twice counts once.
+            ["imeta", "url https://cdn.example.com/b"],
+            ["imeta", "url https://cdn.example.com/a.jpg", "m image/jpeg"],
+            // Not a picture, and not a web address.
+            ["imeta", "url https://cdn.example.com/c.mp4", "m video/mp4"],
+            ["imeta", "url ftp://cdn.example.com/d.jpg", "m image/jpeg"],
+            ["content-warning", "storm"],
+          ],
+          content: "  Fully playable\n"
+        )
+      )
+    )
+    XCTAssertEqual(lookup.kind, 20)
+    XCTAssertTrue(lookup.contentWarning.isSensitive)
+    guard case .picture(let post) = lookup.content else { return XCTFail("A picture post") }
+    XCTAssertEqual(post.title, "Storm passage")
+    XCTAssertEqual(post.description, "Fully playable")
+    XCTAssertEqual(
+      post.pictures.map(\.url.absoluteString),
+      ["https://cdn.example.com/a.jpg", "https://cdn.example.com/b"]
+    )
+    XCTAssertEqual(post.pictures.first?.altText, "A boat")
+    XCTAssertNil(post.pictures.last?.altText)
+
+    let media = EventPresentationModel(picturePost: post, tags: lookup.tags)
+    XCTAssertEqual(media.imageUrls, post.pictures.map(\.url))
+    XCTAssertEqual(
+      media.aspectRatio(for: try XCTUnwrap(URL(string: "https://cdn.example.com/a.jpg"))),
+      1.5
+    )
+    XCTAssertNil(FeedItem(networkEvent: try event(kind: 20, publicKey: alice, content: "x")))
+  }
+
+  func testPicturePostWithoutAPictureIsUnsupported() throws {
+    XCTAssertNil(LookupOnlyEvent(event: try event(kind: 20, publicKey: alice, content: "Just text")))
+    XCTAssertNil(
+      LookupOnlyEvent(
+        event: try event(
+          kind: 20,
+          publicKey: alice,
+          tags: [["imeta", "url https://cdn.example.com/v.mp4", "m video/mp4"]],
+          content: "A video is not a picture post"
+        )
+      )
+    )
   }
 
   func testMalformedLookupOnlyEventsAreUnsupported() throws {
