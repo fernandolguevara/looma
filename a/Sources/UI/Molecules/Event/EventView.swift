@@ -5148,6 +5148,13 @@ private struct EventReferenceCard: View {
     case resolvedLookupOnly(LookupOnlyPreviewModel)
     case externalRelayAuthorization([URL])
     case notFound
+
+    var isResolved: Bool {
+      switch self {
+      case .resolved, .resolvedLookupOnly: true
+      case .loading, .externalRelayAuthorization, .notFound: false
+      }
+    }
   }
 
   let configuration: EventReferencePreview
@@ -5170,8 +5177,15 @@ private struct EventReferenceCard: View {
     Group {
       switch configuration.role {
       case .quote:
+        // Only a placeholder keeps a minimum height (centered in it), so the
+        // row does not jump while the quote loads. Resolved content takes its
+        // own height, or a short quote gets more space above than at its side.
         phaseContent
-          .frame(maxWidth: .infinity, minHeight: 88, alignment: .leading)
+          .frame(
+            maxWidth: .infinity,
+            minHeight: displayPhase.isResolved ? nil : 88,
+            alignment: .leading
+          )
           .embedCard()
       case .replyParent:
         replyParentContent
