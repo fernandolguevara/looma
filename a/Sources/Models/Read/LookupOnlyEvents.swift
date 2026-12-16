@@ -298,8 +298,9 @@ struct NostrVoiceMessage: Hashable, Sendable {
   static let maximumBars = 44
 
   let url: URL
-  /// Amplitudes scaled to 0.15…1, at most `maximumBars` values. Empty when the
-  /// event carries no waveform: the file cannot be analyzed without
+  /// Amplitudes scaled to 0.15…1, exactly `maximumBars` values, so the bars are
+  /// as thin as a direct message's whatever resolution the event sent. Empty
+  /// when the event carries no waveform: the file cannot be analyzed without
   /// downloading it.
   let samples: [Double]
   /// Zero when the event does not say. The player learns it once audio loads.
@@ -360,17 +361,32 @@ struct NostrVoiceMessage: Hashable, Sendable {
       ?? (candidates.count == 1 ? candidates[0] : [:])
   }
 
-  /// Averages into at most `maximumBars` buckets and stretches the range so
-  /// quiet and loud passages stay distinguishable.
+  /// Resamples to `maximumBars` values (averaging a longer waveform, or
+  /// interpolating between the points of a shorter one) and stretches the
+  /// range so quiet and loud passages stay distinguishable.
   static func bars(from amplitudes: [Double]) -> [Double] {
     guard !amplitudes.isEmpty else { return [] }
 
-    let count = min(maximumBars, amplitudes.count)
-    let buckets: [Double] = (0..<count).map { index in
-      let start = index * amplitudes.count / count
-      let end = max(start + 1, (index + 1) * amplitudes.count / count)
-      let slice = amplitudes[start..<end]
-      return slice.reduce(0, +) / Double(slice.count)
+    let count = maximumBars
+    let buckets: [Double]
+    if amplitudes.count >= count {
+      buckets = (0..<count).map { index in
+        let start = index * amplitudes.count / count
+        let end = max(start + 1, (index + 1) * amplitudes.count / count)
+        let slice = amplitudes[start..<end]
+        return slice.reduce(0, +) / Double(slice.count)
+      }
+    } else if amplitudes.count == 1 {
+      buckets = Array(repeating: amplitudes[0], count: count)
+    } else {
+      let lastIndex = amplitudes.count - 1
+      buckets = (0..<count).map { index in
+        let position = Double(index) * Double(lastIndex) / Double(count - 1)
+        let lower = Int(position.rounded(.down))
+        let upper = min(lower + 1, lastIndex)
+        let fraction = position - Double(lower)
+        return amplitudes[lower] + (amplitudes[upper] - amplitudes[lower]) * fraction
+      }
     }
     guard let low = buckets.min(), let high = buckets.max(), high > low else {
       return buckets.map { _ in 0.6 }

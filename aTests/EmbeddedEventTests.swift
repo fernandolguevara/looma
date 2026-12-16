@@ -793,9 +793,11 @@ final class EmbeddedEventTests: XCTestCase {
     )
     XCTAssertEqual(message.url.absoluteString, url)
     XCTAssertEqual(message.duration, 7.5)
-    XCTAssertEqual(message.samples.count, 3)
+    // Three points become as many bars as a direct message has, rising evenly.
+    XCTAssertEqual(message.samples.count, NostrVoiceMessage.maximumBars)
     XCTAssertEqual(try XCTUnwrap(message.samples.first), 0.15, accuracy: 0.0001)
     XCTAssertEqual(try XCTUnwrap(message.samples.last), 1, accuracy: 0.0001)
+    XCTAssertEqual(message.samples, message.samples.sorted())
     XCTAssertFalse(message.isReply)
   }
 
@@ -847,7 +849,11 @@ final class EmbeddedEventTests: XCTestCase {
     XCTAssertEqual(bars.count, NostrVoiceMessage.maximumBars)
     XCTAssertTrue(bars.allSatisfy { $0 >= 0.15 && $0 <= 1 })
 
-    XCTAssertEqual(NostrVoiceMessage.bars(from: [40, 40, 40]), [0.6, 0.6, 0.6])
+    XCTAssertEqual(
+      NostrVoiceMessage.bars(from: [40, 40, 40]),
+      Array(repeating: 0.6, count: NostrVoiceMessage.maximumBars)
+    )
+    XCTAssertEqual(NostrVoiceMessage.bars(from: [7]).count, NostrVoiceMessage.maximumBars)
     XCTAssertTrue(NostrVoiceMessage.bars(from: []).isEmpty)
   }
 

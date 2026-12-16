@@ -168,7 +168,10 @@ is a typed model with a parser, a renderer fallback, fixtures and tests.
 - **Voice messages** play through the chat's `VoiceMessagePlayer`. A remote
   file cannot be analyzed without downloading it, so the waveform and duration
   come from the event's `imeta` tag; without them the player shows a flat
-  waveform and learns the duration when audio loads. Failures are classified
+  waveform and learns the duration when audio loads. The waveform is always
+  resampled to the 44 bars a direct message draws (averaged when the event
+  sends more points, interpolated when it sends fewer), so the bars look the
+  same in a post and in a chat. Failures are classified
   (`VoiceMessagePlaybackFailure`): offline and unavailable files can be retried,
   a format the device cannot decode (WebM or Opus from web clients) cannot, and
   offers the file in the browser.
