@@ -134,8 +134,6 @@ enum EventViewLayout {
   /// The author above the text, everything at full width; the focused post of
   /// a thread.
   case threadFocus
-  /// Like the focused post, with feed spacing; chosen in Settings for feeds.
-  case fullWidth
 }
 
 enum EventCardLayoutMetrics {
@@ -147,6 +145,85 @@ enum EventCardLayoutMetrics {
   /// Where the content column starts: the author's name and the post's text
   /// begin here, and so does the repost line above them.
   static var contentLeadingInset: CGFloat { avatarColumnWidth + avatarContentSpacing }
+
+  /// The space above and below a card, and the height of the avatar's frame.
+  static let cardVerticalPadding: CGFloat = 2
+  static let avatarFrameHeight: CGFloat = 48
+  /// From the card's top: the avatar's center and the bottom of its circle.
+  static var avatarCenterY: CGFloat { cardVerticalPadding + avatarFrameHeight / 2 }
+  static var avatarCircleBottom: CGFloat { avatarCenterY + avatarSize / 2 }
+  /// From the card's leading edge: the avatar's center and its left side.
+  static var avatarCenterX: CGFloat { avatarColumnWidth / 2 }
+  static var avatarCircleLeading: CGFloat { avatarCenterX - avatarSize / 2 }
+}
+
+/// The line that joins a reply to the post it answers, Threads-style: it leaves
+/// the parent's avatar, runs down the avatar column and turns into the avatar of
+/// the reply, which sits one column in.
+private enum ReplyThreadMetrics {
+  static let lineWidth: CGFloat = 2
+  /// The space between the line's ends and an avatar.
+  static let avatarGap: CGFloat = 4
+  static let turnRadius: CGFloat = 12
+  /// Between the parent's actions and the reply.
+  static let spacing: CGFloat = 12
+  static let lineColor = Color(uiColor: .systemGray4)
+}
+
+/// The line under the parent's avatar, down to the end of the parent. Without
+/// an avatar (a status or approval card) it starts at the top.
+private struct ReplyThreadStem: View {
+  let startsBelowAvatar: Bool
+
+  var body: some View {
+    Rectangle()
+      .fill(ReplyThreadMetrics.lineColor)
+      .frame(width: ReplyThreadMetrics.lineWidth)
+      .frame(maxHeight: .infinity)
+      .padding(
+        .top,
+        startsBelowAvatar
+          ? EventCardLayoutMetrics.avatarCircleBottom + ReplyThreadMetrics.avatarGap
+          : 0
+      )
+      .padding(
+        .leading,
+        EventCardLayoutMetrics.avatarCenterX - ReplyThreadMetrics.lineWidth / 2
+      )
+      .accessibilityHidden(true)
+  }
+}
+
+/// The rest of the line, over the reply's leading space: down from the top,
+/// then a turn into the reply's avatar.
+private struct ReplyThreadElbow: Shape {
+  /// Where the line ends: just before the indented reply's avatar.
+  static var endX: CGFloat {
+    EventCardLayoutMetrics.contentLeadingInset + EventCardLayoutMetrics.avatarCircleLeading
+      - ReplyThreadMetrics.avatarGap
+  }
+
+  func path(in rect: CGRect) -> Path {
+    let x = EventCardLayoutMetrics.avatarCenterX
+    let y = EventCardLayoutMetrics.avatarCenterY
+    let radius = ReplyThreadMetrics.turnRadius
+    var path = Path()
+    path.move(to: CGPoint(x: x, y: 0))
+    path.addLine(to: CGPoint(x: x, y: y - radius))
+    path.addQuadCurve(to: CGPoint(x: x + radius, y: y), control: CGPoint(x: x, y: y))
+    path.addLine(to: CGPoint(x: Self.endX, y: y))
+    return path
+  }
+
+  static var line: some View {
+    ReplyThreadElbow()
+      .stroke(
+        ReplyThreadMetrics.lineColor,
+        style: StrokeStyle(lineWidth: ReplyThreadMetrics.lineWidth, lineCap: .round)
+      )
+      .frame(width: endX, height: EventCardLayoutMetrics.avatarCenterY + ReplyThreadMetrics.lineWidth)
+      .accessibilityHidden(true)
+  }
 }
 
 private enum EventPublicationTime {
@@ -233,7 +310,7 @@ private struct EventCardSurface<ActionsMenu: View, Content: View>: View {
       eventLayout
     }
     .frame(maxWidth: .infinity, alignment: .leading)
-    .padding(.vertical, 2)
+    .padding(.vertical, EventCardLayoutMetrics.cardVerticalPadding)
   }
 
   @ViewBuilder
@@ -250,8 +327,8 @@ private struct EventCardSurface<ActionsMenu: View, Content: View>: View {
         .frame(maxWidth: .infinity, alignment: .leading)
       }
 
-    case .threadFocus, .fullWidth:
-      VStack(alignment: .leading, spacing: layout == .threadFocus ? 12 : 8) {
+    case .threadFocus:
+      VStack(alignment: .leading, spacing: 12) {
         HStack(alignment: .top, spacing: EventCardLayoutMetrics.avatarContentSpacing) {
           avatarButton
           authorHeader
@@ -276,7 +353,10 @@ private struct EventCardSurface<ActionsMenu: View, Content: View>: View {
         )
           .allowsHitTesting(false)
       }
-      .frame(width: EventCardLayoutMetrics.avatarColumnWidth, height: 48)
+      .frame(
+        width: EventCardLayoutMetrics.avatarColumnWidth,
+        height: EventCardLayoutMetrics.avatarFrameHeight
+      )
       .contentShape(Circle())
     }
     .buttonStyle(.plain)
@@ -390,7 +470,7 @@ private struct EventCardSurface<ActionsMenu: View, Content: View>: View {
       }
     }
     // The legend lines up with the text, wherever the layout puts it.
-    .padding(.leading, layout == .fullWidth ? 0 : EventCardLayoutMetrics.contentLeadingInset)
+    .padding(.leading, EventCardLayoutMetrics.contentLeadingInset)
     .contentShape(Rectangle())
   }
 
@@ -682,27 +762,17 @@ struct FeedEventView: View, Equatable {
       )
   }
 
-  /// For a note that answers another: the answered note as a card, so the
-  /// reply reads in context. When the note already quotes its parent, or the
-  /// parent is not addressed by event id, a single "Replying to <name>" line
-  /// stands in, so the parent is never shown twice.
-  @ViewBuilder
-  private var replyContextView: some View {
-    if let context = event.replyContext {
-      if let parent = context.parentEventReference, !quotesNote(id: parent.id) {
-        EventReferencePreview(
-          reference: parent,
-          sourceEventID: event.id,
-          missingTitle: "Replied note not found.",
-          unavailableTitle: "Replied note unavailable.",
-          loadingTitle: "Loading replied note",
-          accessibilityNoun: "replied note",
-          replyContextTitle: context.answersNoteInThread ? "Replying in a thread" : "Replying to"
-        )
-      } else {
-        replyContextLine(context)
-      }
-    }
+  /// For a note that answers another, Threads-style: the answered note as a
+  /// full post above, this note one column in below it, joined by the thread
+  /// line. When the note already quotes its parent, or the parent is not
+  /// addressed by event id, a single "Replying to <name>" line stands in
+  /// instead, so the parent is never shown twice.
+  private var threadedReplyParent: NostrEventReference? {
+    guard event.repost == nil,
+      let parent = event.replyContext?.parentEventReference,
+      !quotesNote(id: parent.id)
+    else { return nil }
+    return parent
   }
 
   private func quotesNote(id: String) -> Bool {
@@ -785,10 +855,32 @@ struct FeedEventView: View, Equatable {
     return false
   }
 
+  @ViewBuilder
   private var cardSurface: some View {
+    if let parent = threadedReplyParent {
+      VStack(alignment: .leading, spacing: 0) {
+        EventReferencePreview(
+          reference: parent,
+          sourceEventID: event.id,
+          missingTitle: "Replied note not found.",
+          unavailableTitle: "Replied note unavailable.",
+          loadingTitle: "Loading replied note",
+          accessibilityNoun: "replied note",
+          role: .replyParent
+        )
+        eventSurface(showsReplyLine: false)
+          .padding(.leading, EventCardLayoutMetrics.contentLeadingInset)
+          .overlay(alignment: .topLeading) { ReplyThreadElbow.line }
+      }
+    } else {
+      eventSurface(showsReplyLine: true)
+    }
+  }
+
+  private func eventSurface(showsReplyLine: Bool) -> some View {
     EventCardSurface(
       event: event,
-      layout: coordinator.fullWidthFeedPosts ? .fullWidth : .standard,
+      layout: .standard,
       displayName: displayName,
       profileAvatarURL: profileAvatarURL,
       isAuthorNIP05Verified: isAuthorNIP05Verified,
@@ -803,7 +895,9 @@ struct FeedEventView: View, Equatable {
         eventActionsMenu
       },
       content: {
-        replyContextView
+        if showsReplyLine, let context = event.replyContext {
+          replyContextLine(context)
+        }
         eventContentAndActions
       }
     )
@@ -2256,6 +2350,12 @@ struct EventView: View {
       layout: layout,
       onComment: onComment
     )
+  }
+
+  /// The note a feed reply answers, shown in full above the reply. Its own
+  /// reply context is not shown: only the direct parent appears in a feed.
+  init(replyParent item: FeedItem) {
+    self.init(event: EventViewModel(feedItem: item))
   }
 
   private init(
@@ -4688,6 +4788,45 @@ private struct EventInlineMedia: View {
   }
 }
 
+/// A reply's parent while it loads: the shape of a post, avatar column and all,
+/// so the thread line has an avatar to leave from and the row keeps its layout.
+private struct ReplyParentSkeleton: View {
+  var accessibilityLabel = "Loading replied note"
+
+  var body: some View {
+    HStack(alignment: .top, spacing: EventCardLayoutMetrics.avatarContentSpacing) {
+      Circle()
+        .fill(SkeletonTone.strong)
+        .frame(width: EventCardLayoutMetrics.avatarSize, height: EventCardLayoutMetrics.avatarSize)
+        .frame(
+          width: EventCardLayoutMetrics.avatarColumnWidth,
+          height: EventCardLayoutMetrics.avatarFrameHeight
+        )
+
+      VStack(alignment: .leading, spacing: 8) {
+        Capsule()
+          .fill(SkeletonTone.strong)
+          .frame(width: 140, height: 12)
+        Capsule()
+          .fill(SkeletonTone.soft)
+          .frame(width: 96, height: 10)
+        Capsule()
+          .fill(SkeletonTone.medium)
+          .frame(maxWidth: .infinity, minHeight: 12, maxHeight: 12)
+        Capsule()
+          .fill(SkeletonTone.soft)
+          .frame(maxWidth: 220, minHeight: 12, maxHeight: 12)
+      }
+      .padding(.top, 6)
+    }
+    .padding(.vertical, EventCardLayoutMetrics.cardVerticalPadding)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .skeletonShimmer()
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel(accessibilityLabel)
+  }
+}
+
 struct MentionedNoteSkeleton: View {
   var accessibilityLabel = "Loading mentioned note"
 
@@ -4885,12 +5024,17 @@ struct EventReferencePreview: View {
   var unavailableTitle = "Mentioned note unavailable."
   var loadingTitle = "Loading mentioned note"
   var accessibilityNoun = "mentioned note"
-  /// Set when the card is the context of a reply ("Replying to"). That card is
-  /// compact: two lines of text and a thumbnail of the first picture instead
-  /// of the full media, so a feed of replies stays light and never loads the
-  /// same media twice. Nil for a quoted note, which shows everything.
-  var replyContextTitle: String? = nil
+  var role: Role = .quote
   var onResolvedTextNote: ((FeedItem) -> Void)? = nil
+
+  enum Role {
+    /// A note quoted in another one's text: a card inside that note.
+    case quote
+    /// The note a feed reply answers: a full post above the reply, with the
+    /// thread line down its avatar column. A status, an approval or a poll
+    /// stays a card, in the content column.
+    case replyParent
+  }
 
   @EnvironmentObject private var keyManager: KeyManager
 
@@ -4922,7 +5066,6 @@ private struct EventReferenceCard: View {
   let configuration: EventReferencePreview
   private var reference: NostrEventReference { configuration.reference }
   private var sourceEventID: String { configuration.sourceEventID }
-  private var replyContextTitle: String? { configuration.replyContextTitle }
 
   @EnvironmentObject private var nostrData: NostrData
   @EnvironmentObject private var navigation: AppNavigation
@@ -4937,17 +5080,16 @@ private struct EventReferenceCard: View {
   @State private var isAuthorizingExternalRelay = false
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 8) {
-      if let replyContextTitle {
-        Label(replyContextTitle, systemImage: "arrow.turn.up.left")
-          .font(.caption)
-          .foregroundStyle(.secondary)
-          .lineLimit(1)
+    Group {
+      switch configuration.role {
+      case .quote:
+        phaseContent
+          .frame(maxWidth: .infinity, minHeight: 88, alignment: .leading)
+          .embedCard()
+      case .replyParent:
+        replyParentContent
       }
-      phaseContent
     }
-    .frame(maxWidth: .infinity, minHeight: replyContextTitle == nil ? 88 : 0, alignment: .leading)
-    .embedCard()
     .task {
       await resolveReference()
     }
@@ -4972,6 +5114,37 @@ private struct EventReferenceCard: View {
     }
   }
 
+  /// The answered note as a post, or its loading placeholder, both with the
+  /// avatar column the thread line leaves from. Any other phase keeps the
+  /// card, in the content column.
+  @ViewBuilder
+  private var replyParentContent: some View {
+    let current = displayPhase
+    let showsPost = replyParentShowsPost(current)
+    Group {
+      switch current {
+      case .loading:
+        ReplyParentSkeleton(accessibilityLabel: configuration.loadingTitle)
+      case .resolved(let preview) where showsPost:
+        EventView(replyParent: preview.item)
+      default:
+        phaseContent
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .embedCard()
+          .padding(.leading, EventCardLayoutMetrics.contentLeadingInset)
+      }
+    }
+    .padding(.bottom, ReplyThreadMetrics.spacing)
+    .background(alignment: .topLeading) {
+      ReplyThreadStem(startsBelowAvatar: showsPost || current == .loading)
+    }
+  }
+
+  private func replyParentShowsPost(_ phase: Phase) -> Bool {
+    guard case .resolved(let preview) = phase else { return false }
+    return !shouldHide(preview.item)
+  }
+
   @ViewBuilder
   private var phaseContent: some View {
     Group {
@@ -4992,16 +5165,12 @@ private struct EventReferenceCard: View {
       case .resolved(let preview):
         if shouldHide(preview.item) {
           statusLabel(configuration.unavailableTitle, systemImage: "eye.slash")
-        } else if replyContextTitle != nil {
-          compactPreview(preview)
         } else {
           resolvedPreview(preview)
         }
       case .resolvedLookupOnly(let preview):
         if shouldHide(preview.event) {
           statusLabel(configuration.unavailableTitle, systemImage: "eye.slash")
-        } else if replyContextTitle != nil {
-          compactLookupOnlyPreview(preview)
         } else {
           resolvedLookupOnlyPreview(preview)
         }
@@ -5064,83 +5233,6 @@ private struct EventReferenceCard: View {
 
       EventInlineMedia(presentation: quotedPresentation)
     }
-  }
-
-  /// The answered note of a reply: author, two lines and, when it has media,
-  /// a small thumbnail of the first picture or a symbol for a video. Opening
-  /// it pushes that note's thread, where the media is shown in full.
-  private func compactPreview(_ preview: EventReferencePreviewModel) -> some View {
-    let quotedPresentation = EventRenderCache.shared.rendered(
-      for: EventViewModel(feedItem: preview.item)
-    )
-    let excerpt = excerpt(from: quotedPresentation)
-    let thumbnail = ReplyContextThumbnail.Media(
-      presentation: quotedPresentation,
-      loadsImage: loadsThumbnail(for: preview.item)
-    )
-
-    return Button {
-      navigation.push(.event(reference: reference))
-    } label: {
-      HStack(alignment: .top, spacing: 10) {
-        VStack(alignment: .leading, spacing: 6) {
-          QuotedAuthorHeader(
-            publicKey: preview.item.pubkey,
-            profile: preview.profile,
-            date: preview.item.eventCreatedAt
-          )
-
-          Text(excerpt.isEmpty ? (thumbnail?.label ?? "Note") : excerpt)
-            .font(.subheadline)
-            .foregroundStyle(excerpt.isEmpty ? .secondary : .primary)
-            .lineLimit(2)
-            .multilineTextAlignment(.leading)
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-
-        if let thumbnail {
-          ReplyContextThumbnail(media: thumbnail, isBlurred: coordinator.blurredImages)
-        }
-      }
-      .frame(maxWidth: .infinity, alignment: .leading)
-      .contentShape(Rectangle())
-    }
-    .buttonStyle(.plain)
-    .accessibilityLabel("Open \(configuration.accessibilityNoun) by \(displayName(for: preview))")
-  }
-
-  /// A poll or voice message answered by a reply: its author and one line
-  /// that names it, without the poll or the player.
-  private func compactLookupOnlyPreview(_ preview: LookupOnlyPreviewModel) -> some View {
-    VStack(alignment: .leading, spacing: 6) {
-      QuotedAuthorHeader(
-        publicKey: preview.event.publicKey,
-        profile: preview.profile,
-        date: preview.event.createdAt
-      )
-
-      Group {
-        switch preview.event.content {
-        case .poll(let poll):
-          Label(poll.question.isEmpty ? "Poll" : poll.question, systemImage: "chart.bar")
-        case .voiceMessage:
-          Label("Voice message", systemImage: "waveform")
-        }
-      }
-      .font(.subheadline)
-      .foregroundStyle(.secondary)
-      .lineLimit(2)
-    }
-    .frame(maxWidth: .infinity, alignment: .leading)
-    .accessibilityElement(children: .combine)
-  }
-
-  /// A thumbnail follows the rules of the media it stands for: it loads only
-  /// when attachments load on their own and the note has no content warning.
-  private func loadsThumbnail(for item: FeedItem) -> Bool {
-    guard coordinator.selectedAttachmentLoadingMode == .automatically else { return false }
-    return EventViewModel(feedItem: item)
-      .contentPresentation(hideGeneralWarnings: coordinator.hideGeneralContentWarnings) == .display
   }
 
   /// A quoted poll or voice message: the author (who opens their profile, as

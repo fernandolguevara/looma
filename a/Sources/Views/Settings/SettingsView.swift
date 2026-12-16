@@ -70,12 +70,6 @@ struct SettingsView: View {
         accentColorSelector
       }
 
-      Section(
-        footer: Text("Posts in feeds and on profiles show the author above the text and use the full width of the screen.")
-      ) {
-        Toggle("Full-Width Posts", isOn: $coordinator.fullWidthFeedPosts)
-      }
-
       // Notifications section
       Section(header: Text("Notifications")) {
 
