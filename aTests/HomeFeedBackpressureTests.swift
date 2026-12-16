@@ -34,6 +34,38 @@ final class HomeFeedBackpressureTests: XCTestCase {
     )
   }
 
+  func testFollowChangeAsksWhenOnlySomeRelaysReturnTheFollowList() {
+    func result(answered: Int, of requested: Int) -> NIP02FollowListFetchResult {
+      NIP02FollowListFetchResult(
+        didCompleteAllRelays: answered == requested,
+        snapshot: nil,
+        completedRelayCount: answered,
+        requestedRelayCount: requested
+      )
+    }
+
+    XCTAssertEqual(
+      FollowListReadDecision(result: result(answered: 3, of: 3), acceptsIncompleteRead: false),
+      .proceed
+    )
+    XCTAssertEqual(
+      FollowListReadDecision(result: result(answered: 2, of: 3), acceptsIncompleteRead: false),
+      .needsConfirmation(answeredRelayCount: 2, requestedRelayCount: 3)
+    )
+    // Confirmed by the person: build on what the answering relays returned.
+    XCTAssertEqual(
+      FollowListReadDecision(result: result(answered: 2, of: 3), acceptsIncompleteRead: true),
+      .proceed
+    )
+    // Nothing to build on, confirmed or not.
+    for accepts in [false, true] {
+      XCTAssertEqual(
+        FollowListReadDecision(result: result(answered: 0, of: 3), acceptsIncompleteRead: accepts),
+        .unavailable
+      )
+    }
+  }
+
   func testAuthorOutboxGroupsAuthorsByRelayAndExcludesConfiguredRelays() throws {
     let alice = String(repeating: "a", count: 64)
     let bob = String(repeating: "b", count: 64)

@@ -2172,36 +2172,20 @@ struct FeedEventView: View, Equatable {
     }
 
     let shouldFollow = !isFollowingAuthor
-    let relayUrls = nostrData.storedRelays.activeRelayAddresses.compactMap { URL(string: $0) }
-    guard !relayUrls.isEmpty else {
-      EfimerousManager.shared.showMessage("Select at least one relay")
-      return
-    }
-
     isPublishingFollow = true
     didOfferFollow = true
     Task { @MainActor in
       defer { isPublishingFollow = false }
-      guard let privateKeyHex = await keyManager.authorizedPrivateKey(for: .follow),
-        let currentUserPublicKey = privkey_to_pubkey(privkey: privateKeyHex),
-        currentUserPublicKey != event.pubkey
-      else {
-        return
-      }
-      do {
-        let result = try await NIP02FollowListCoordinator.shared.mutate(
-          ownerPublicKey: currentUserPublicKey,
-          targetPublicKey: event.pubkey,
-          shouldFollow: shouldFollow,
-          privateKeyHex: privateKeyHex,
-          relayURLs: relayUrls,
-          modelContainer: nostrData.modelContainer,
-          contentSafety: contentSafety
-        )
-        followStateOverride = result.isFollowing
-        EfimerousManager.shared.showMessage(result.isFollowing ? "Following" : "Unfollowed")
-      } catch {
-        EfimerousManager.shared.showMessage(error.localizedDescription)
+      if let isFollowing = await FollowListChange.publish(
+        targetPublicKey: event.pubkey,
+        shouldFollow: shouldFollow,
+        acceptsIncompleteRead: false,
+        keyManager: keyManager,
+        nostrData: nostrData,
+        contentSafety: contentSafety,
+        presenter: eventPresenter
+      ) {
+        followStateOverride = isFollowing
       }
     }
   }
@@ -2234,16 +2218,119 @@ final class FeedEventPresenter: ObservableObject {
   }
 
   @Published var sheet: Sheet?
+  /// A follow change that waits for the person: some relays did not return
+  /// their follow list.
+  @Published var followConfirmation: FollowConfirmation?
+}
+
+/// A follow or unfollow to confirm because only some relays returned the
+/// account's follow list. One that did not answer may hold a newer list.
+struct FollowConfirmation: Identifiable {
+  let id = UUID()
+  let targetPublicKey: String
+  let shouldFollow: Bool
+  let answeredRelayCount: Int
+  let requestedRelayCount: Int
+
+  var title: String { shouldFollow ? "Follow Anyway?" : "Unfollow Anyway?" }
+  var actionTitle: String { shouldFollow ? "Follow Anyway" : "Unfollow Anyway" }
+  var message: String {
+    let unanswered = requestedRelayCount - answeredRelayCount
+    return "\(unanswered) of \(requestedRelayCount) relays didn’t return your follow list. If one of them has a newer list, for example from another app, the changes in it will be lost."
+  }
+}
+
+/// Follows or unfollows an account from a feed row or a profile. When only
+/// some relays return the follow list, it asks through the presenter before
+/// building on what they returned.
+@MainActor
+enum FollowListChange {
+  /// The new follow state, or nil when nothing was published: no key, an
+  /// error (already shown), or a confirmation now waiting.
+  static func publish(
+    targetPublicKey: String,
+    shouldFollow: Bool,
+    acceptsIncompleteRead: Bool,
+    keyManager: KeyManager,
+    nostrData: NostrData,
+    contentSafety: ContentSafetyStore,
+    presenter: FeedEventPresenter
+  ) async -> Bool? {
+    let relayURLs = nostrData.storedRelays.activeRelayAddresses.compactMap(URL.init(string:))
+    guard !relayURLs.isEmpty else {
+      EfimerousManager.shared.showMessage("Select at least one relay")
+      return nil
+    }
+    guard let privateKeyHex = await keyManager.authorizedPrivateKey(for: .follow),
+      let ownerPublicKey = privkey_to_pubkey(privkey: privateKeyHex),
+      ownerPublicKey != targetPublicKey
+    else {
+      return nil
+    }
+
+    do {
+      let result = try await NIP02FollowListCoordinator.shared.mutate(
+        ownerPublicKey: ownerPublicKey,
+        targetPublicKey: targetPublicKey,
+        shouldFollow: shouldFollow,
+        privateKeyHex: privateKeyHex,
+        relayURLs: relayURLs,
+        acceptsIncompleteRead: acceptsIncompleteRead,
+        modelContainer: nostrData.modelContainer,
+        contentSafety: contentSafety
+      )
+      EfimerousManager.shared.showMessage(result.isFollowing ? "Following" : "Unfollowed")
+      return result.isFollowing
+    } catch FollowListMutationError.incompleteRead(let answered, let requested) {
+      presenter.followConfirmation = FollowConfirmation(
+        targetPublicKey: targetPublicKey,
+        shouldFollow: shouldFollow,
+        answeredRelayCount: answered,
+        requestedRelayCount: requested
+      )
+      return nil
+    } catch {
+      EfimerousManager.shared.showMessage(error.localizedDescription)
+      return nil
+    }
+  }
 }
 
 private struct FeedEventPresentations: ViewModifier {
   @ObservedObject var presenter: FeedEventPresenter
   @EnvironmentObject private var keyManager: KeyManager
   @EnvironmentObject private var navigation: AppNavigation
+  @EnvironmentObject private var nostrData: NostrData
+  @EnvironmentObject private var contentSafety: ContentSafetyStore
 
   func body(content: Content) -> some View {
     content
       .environmentObject(presenter)
+      .alert(
+        presenter.followConfirmation?.title ?? "",
+        isPresented: Binding(
+          get: { presenter.followConfirmation != nil },
+          set: { if !$0 { presenter.followConfirmation = nil } }
+        ),
+        presenting: presenter.followConfirmation
+      ) { confirmation in
+        Button(confirmation.actionTitle, role: confirmation.shouldFollow ? nil : .destructive) {
+          Task { @MainActor in
+            _ = await FollowListChange.publish(
+              targetPublicKey: confirmation.targetPublicKey,
+              shouldFollow: confirmation.shouldFollow,
+              acceptsIncompleteRead: true,
+              keyManager: keyManager,
+              nostrData: nostrData,
+              contentSafety: contentSafety,
+              presenter: presenter
+            )
+          }
+        }
+        Button("Cancel", role: .cancel) {}
+      } message: { confirmation in
+        Text(confirmation.message)
+      }
       .sheet(item: $presenter.sheet) { sheet in
         switch sheet {
         case .share(let event, let authorDisplayName, let authorAvatarURL):

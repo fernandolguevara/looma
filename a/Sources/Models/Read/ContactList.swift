@@ -587,10 +587,38 @@ struct FollowListMutationResult {
   let successfulRelayCount: Int
 }
 
+/// Whether a follow change may build on the follow list the relays returned.
+/// A kind 3 list is replaced whole, so a relay that did not answer may hold a
+/// newer list (made in another app) that publishing would overwrite.
+enum FollowListReadDecision: Equatable {
+  case proceed
+  /// Some relays answered and some did not; the person decides.
+  case needsConfirmation(answeredRelayCount: Int, requestedRelayCount: Int)
+  /// No relay answered: there is nothing to build on.
+  case unavailable
+
+  init(result: NIP02FollowListFetchResult, acceptsIncompleteRead: Bool) {
+    if result.didCompleteAllRelays {
+      self = .proceed
+    } else if result.completedRelayCount == 0 {
+      self = .unavailable
+    } else if acceptsIncompleteRead {
+      self = .proceed
+    } else {
+      self = .needsConfirmation(
+        answeredRelayCount: result.completedRelayCount,
+        requestedRelayCount: result.requestedRelayCount
+      )
+    }
+  }
+}
+
 enum FollowListMutationError: LocalizedError {
   case alreadyUpdating
   case noRelays
-  case incompleteRead
+  /// Some relays did not return the list; publishing needs confirmation.
+  case incompleteRead(answeredRelayCount: Int, requestedRelayCount: Int)
+  case noRelayAnswered
   case incompleteLocalSnapshot
   case signingFailed
   case publishFailed
@@ -601,8 +629,10 @@ enum FollowListMutationError: LocalizedError {
       return "Your follow list is already being updated."
     case .noRelays:
       return "Select at least one relay."
-    case .incompleteRead:
-      return "Couldn’t load your complete follow list. Try again before changing it."
+    case .incompleteRead(let answered, let requested):
+      return "\(requested - answered) of \(requested) relays didn’t return your follow list."
+    case .noRelayAnswered:
+      return "None of your relays returned your follow list. Try again."
     case .incompleteLocalSnapshot:
       return "Your saved follow list is incomplete. Refresh it before changing it."
     case .signingFailed, .publishFailed:
@@ -647,6 +677,7 @@ final class NIP02FollowListCoordinator {
     shouldFollow: Bool,
     privateKeyHex: String,
     relayURLs: [URL],
+    acceptsIncompleteRead: Bool,
     modelContainer: ModelContainer,
     contentSafety: ContentSafetyStore
   ) async throws -> FollowListMutationResult {
@@ -663,8 +694,16 @@ final class NIP02FollowListCoordinator {
       relayURLs: relayURLs,
       modelContainer: modelContainer
     )
-    guard refresh.didCompleteAllRelays else {
-      throw FollowListMutationError.incompleteRead
+    switch FollowListReadDecision(result: refresh, acceptsIncompleteRead: acceptsIncompleteRead) {
+    case .proceed:
+      break
+    case .needsConfirmation(let answered, let requested):
+      throw FollowListMutationError.incompleteRead(
+        answeredRelayCount: answered,
+        requestedRelayCount: requested
+      )
+    case .unavailable:
+      throw FollowListMutationError.noRelayAnswered
     }
 
     let context = ModelContext(modelContainer)

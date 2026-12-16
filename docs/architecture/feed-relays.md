@@ -221,6 +221,12 @@ protection is enabled.
 - Kind `3` is the complete contact list. Follow and unfollow mutations must
   start from the complete newest list; they must never publish a cache or UI
   prefix as the replacement event.
+- Before a follow or unfollow, every active relay is asked for the account's
+  kind `3` (`FollowListReadDecision`). When all answer, the change builds on
+  the newest list. When only some answer, a relay that did not may hold a newer
+  list from another app, so the person is asked (`Follow Anyway?`, with how
+  many relays did not answer) before the change builds on the newest list the
+  others returned. When none answer, nothing is published.
 - Persisting a display subset must not destroy the complete protocol value.
 
 ## Contact profile metadata
