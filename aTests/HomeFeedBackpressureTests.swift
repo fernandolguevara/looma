@@ -2185,7 +2185,7 @@ final class FeedCollectionScrollingTests: XCTestCase {
     try context.save()
 
     let controller = HomeFeedController()
-    controller.configure(modelContainer: container, nostrData: .shared)
+    controller.configure(modelContainer: container, nostrData: .shared, allowsExternalRelayReads: false)
     var crew = Set(authors.dropFirst())
     controller.setScope(.crew(pubkeys: crew), owner: "alice")
     controller.loadOlder()
