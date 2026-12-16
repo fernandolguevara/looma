@@ -7,19 +7,29 @@ import XCTest
 @testable import a
 
 final class HomeFeedBackpressureTests: XCTestCase {
-  func testAuthorOutboxAppliesOnlyToCrewAndProfiles() {
+  func testAuthorOutboxAppliesToCrewAlwaysAndToProfilesOnlyWhenExternalReadsAreAllowed() {
     let alice = String(repeating: "a", count: 64)
     let bob = String(repeating: "b", count: 64)
 
+    // Crew's outbox routing is its documented exception to External Relay Reads.
+    for allowed in [true, false] {
+      XCTAssertEqual(
+        AuthorOutboxFeed.authors(for: .crew(pubkeys: [bob, alice]), allowsExternalRelayReads: allowed),
+        [alice, bob]
+      )
+    }
     XCTAssertEqual(
-      AuthorOutboxFeed.authors(for: .crew(pubkeys: [bob, alice])),
-      [alice, bob]
+      AuthorOutboxFeed.authors(for: .profile(pubkey: bob), allowsExternalRelayReads: true),
+      [bob]
     )
-    XCTAssertEqual(AuthorOutboxFeed.authors(for: .profile(pubkey: bob)), [bob])
-    XCTAssertTrue(AuthorOutboxFeed.authors(for: .global).isEmpty)
+    XCTAssertTrue(
+      AuthorOutboxFeed.authors(for: .profile(pubkey: bob), allowsExternalRelayReads: false).isEmpty
+    )
+    XCTAssertTrue(AuthorOutboxFeed.authors(for: .global, allowsExternalRelayReads: true).isEmpty)
     XCTAssertTrue(
       AuthorOutboxFeed.authors(
-        for: .verse(authors: [alice], hashtags: ["nostr"])
+        for: .verse(authors: [alice], hashtags: ["nostr"]),
+        allowsExternalRelayReads: true
       ).isEmpty
     )
   }
@@ -1356,7 +1366,10 @@ final class HomeFeedBackpressureTests: XCTestCase {
 
     XCTAssertEqual(chunks.map(\.count), [160, 160, 45])
     XCTAssertEqual(Set(chunks.flatMap { $0 }), authors)
-    XCTAssertEqual(AuthorOutboxFeed.authors(for: .crew(pubkeys: authors)).count, authors.count)
+    XCTAssertEqual(
+      AuthorOutboxFeed.authors(for: .crew(pubkeys: authors), allowsExternalRelayReads: false).count,
+      authors.count
+    )
   }
 
   @MainActor

@@ -93,10 +93,13 @@ final class VideoFeedController: ObservableObject {
       var collected: [VideoFeedItem] = []
 
       while let self, !Task.isCancelled {
+        // Video sources are Global or My Verse, which read only the
+        // configured relays; no profile routing to allow.
         let page = await nostrData.fetchOlderFeedPage(
           scope: scope,
           cursor: self.cursor,
-          limit: Self.pageSize
+          limit: Self.pageSize,
+          allowsExternalRelayReads: false
         )
         guard generation == self.generation, !Task.isCancelled else { return }
 
@@ -339,7 +342,8 @@ final class VideoReelFeedController: ObservableObject {
         let page = await nostrData.fetchOlderFeedPage(
           scope: self.scope(for: self.stages[stageIndex]),
           cursor: self.cursor,
-          limit: Self.pageSize
+          limit: Self.pageSize,
+          allowsExternalRelayReads: false
         )
         guard !Task.isCancelled else { return }
         pagesRead += 1

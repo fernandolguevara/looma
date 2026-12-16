@@ -1397,6 +1397,8 @@ struct AuthorOutboxRelayGroup: Equatable, Sendable {
 /// using only the relays selected for this device; Crew and profiles may add
 /// short-lived one-shot reads from the advertised write relays of their
 /// authors. These relays never enter NostrData's shared live connection pool.
+/// Crew always routes this way (its documented exception); a profile does only
+/// when External Relay Reads allows it.
 enum AuthorOutboxFeed {
   static let maximumRelayConnections = 8
   static let maximumWriteRelaysPerAuthor = 4
@@ -1410,12 +1412,13 @@ enum AuthorOutboxFeed {
   @MainActor private static var lastDiscoveryAttempts: [String: Date] = [:]
   @MainActor private static var discoveryTasks: [String: Task<Set<String>, Never>] = [:]
 
-  static func authors(for scope: FeedScope) -> [String] {
+  static func authors(for scope: FeedScope, allowsExternalRelayReads: Bool) -> [String] {
     let authors: Set<String>
     switch scope {
     case .crew(let pubkeys):
       authors = pubkeys
     case .profile(let pubkey):
+      guard allowsExternalRelayReads else { return [] }
       authors = [pubkey]
     case .global, .verse:
       return []
@@ -1465,11 +1468,12 @@ enum AuthorOutboxFeed {
     scope: FeedScope,
     until: Date?,
     limit: Int,
+    allowsExternalRelayReads: Bool,
     discoveryRelayURLs: [URL],
     excludingRelayURLs: [URL],
     modelContainer: ModelContainer
   ) async -> FeedPage<FeedItem> {
-    let authors = authors(for: scope)
+    let authors = authors(for: scope, allowsExternalRelayReads: allowsExternalRelayReads)
     guard !authors.isEmpty else {
       return FeedPage(items: [], cursor: nil, exhausted: true)
     }

@@ -507,7 +507,7 @@ private struct SigningActionSettingsView: View {
         Text("Relay Privacy")
       } footer: {
         Text(
-          "When enabled, an event that is unavailable on this account's configured relays waits for Face ID, Touch ID, or the device passcode before contacting a relay named by the link or the author's relay list. That relay can see your IP address and the event you request."
+          "When enabled, an event or profile that is unavailable on this account's configured relays waits for Face ID, Touch ID, or the device passcode before contacting a relay named by the link or the author's relay list. That relay can see your IP address and what you request. Missing names and pictures in feeds and lists are not looked up on authors' own relays."
         )
       }
     }
@@ -570,9 +570,12 @@ private struct SelectedSettingsAccountRow: View {
     }
     .task(id: publicKey) {
       guard let publicKey else { return }
+      // The selected account's own profile: its own write relays are not
+      // someone else's, so External Relay Reads does not hold them back.
       ProfileMetadataHydrator.shared.requestMissingProfiles(
         publicKeys: [publicKey],
-        nostrData: nostrData
+        nostrData: nostrData,
+        allowsExternalRelayReads: true
       )
     }
   }

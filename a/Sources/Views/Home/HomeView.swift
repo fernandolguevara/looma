@@ -559,6 +559,11 @@ struct HomeView: View {
           isWelcomePresented = true
         }
       }
+      // Per account: switching accounts or the setting changes the value.
+      .onChange(of: keyManager.requiresAuthenticationForExternalRelayReads, initial: true) {
+        _, requiresAuthentication in
+        feedController.setAllowsExternalRelayReads(!requiresAuthentication)
+      }
       .onChange(of: keyManager.selectedKey) { _, _ in
         storedRelays.activate(ownerPublicKey: currentUserPublicKey)
         restoreCrewReach()
