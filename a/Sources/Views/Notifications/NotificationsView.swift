@@ -427,13 +427,15 @@ private final class ActivityController: ObservableObject {
     }
 
     if scope.includesThreadActivity {
-      var descriptor = FetchDescriptor<RThreadEvent>(
-        predicate: #Predicate { $0.createdAt <= cutoff },
-        sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
-      )
-      descriptor.fetchLimit = fetchLimit
-      let threadItems = ((try? context.fetch(descriptor)) ?? [])
-        .compactMap { $0.threadItem() }
+      // Replies and mentions are kept by the event store, which receives the
+      // activity subscription's notes and comments tagged with the key.
+      let threadItems = NostrEventStore.shared.eventsNow(matching: StoreFilter(
+        kinds: [1, 1111],
+        tags: ["p": [scope.publicKey]],
+        until: Int(cutoff.timeIntervalSince1970),
+        limit: fetchLimit
+      ))
+      .compactMap(ThreadItem.init(event:))
 
       items.append(
         contentsOf: threadItems.compactMap {

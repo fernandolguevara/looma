@@ -97,9 +97,9 @@
   (`NostrData.observeResolvedReposts`), whichever source the row came from.
 - Repost and reply counts, and whether the selected key reposted or answered,
   come from the event store (`EventEngagementReader`) on Home cards and
-  thread cards, with replies the thread cache still holds. A repost counts
-  for the note its first `e` tag names, a reply for the note it answers
-  directly. A card reads again only when the store adds a repost or reply
+  thread cards. A repost counts for the note its first `e` tag names, a
+  reply for the note it answers directly: a note by NIP-10, a NIP-22 comment
+  by its parent `e` tag. A card reads again only when the store adds a repost or reply
   that points at it, and reads asynchronously.
 - The main thread reads the event store through its own read-only
   connection; every other thread reads through the pool. A synchronous read
@@ -113,9 +113,10 @@
 - Every other read of stored notes and reposts asks the event store: note
   lookups (quotes, a repost's original, whether a repost's note is already on
   the device), a thread's focused note and reply summaries, the key's own notes
-  for notifications, recent notes for profile search, hashtag suggestions
-  (read from the store's tag index) and the keys protected from profile cache
-  pruning. Reads that need only ids, keys or tags
+  for notifications, the replies and mentions notifications list (notes and
+  comments tagged with the key), recent notes for profile search, hashtag
+  suggestions (read from the store's tag index) and the keys protected from
+  profile cache pruning. Reads that need only ids, keys or tags
   (`recentEventSummariesNow`, `recentTagValuesNow`, `hasEvent`) never
   decode the stored events.
 - Hashtags (`t` tags) are stored lowercased and matched without case.

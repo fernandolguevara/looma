@@ -3209,9 +3209,7 @@ struct EventActionBar: View {
 
   @Query private var reactions: [RReaction]
   @Query private var zapReceipts: [RZapReceipt]
-  @Query private var cachedThreadReplies: [RThreadEvent]
-  /// Reposts and replies from the event store; the thread cache above only
-  /// adds replies SwiftData still holds.
+  /// Reposts and replies from the event store.
   @StateObject private var storedEngagement = StoredEngagementModel()
 
   @State private var isPublishingReaction = false
@@ -3248,14 +3246,6 @@ struct EventActionBar: View {
     )
     zapDescriptor.fetchLimit = 200
     _zapReceipts = Query(zapDescriptor)
-
-    let parentKey = event.threadTarget.focused.canonicalKey
-    var threadRepliesDescriptor = FetchDescriptor<RThreadEvent>(
-      predicate: #Predicate { $0.parentKey == parentKey },
-      sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
-    )
-    threadRepliesDescriptor.fetchLimit = 120
-    _cachedThreadReplies = Query(threadRepliesDescriptor)
   }
 
   var body: some View {
@@ -3303,13 +3293,7 @@ struct EventActionBar: View {
 
   private var isCommentedByCurrentUser: Bool {
     guard let selectedPublicKeyHex else { return false }
-    let key = selectedPublicKeyHex.lowercased()
-    if storedEngagement.engagement.hasReply(to: event.id, by: key) {
-      return true
-    }
-    return cachedThreadReplies.contains {
-      $0.threadItem()?.publicKey.lowercased() == key
-    }
+    return storedEngagement.engagement.hasReply(to: event.id, by: selectedPublicKeyHex)
   }
 
   private var isZappedByCurrentUser: Bool {
@@ -3335,9 +3319,7 @@ struct EventActionBar: View {
   }
 
   private var commentCount: Int {
-    var commentIDs = Set(cachedThreadReplies.map(\.eventId))
-    commentIDs.formUnion(storedEngagement.engagement.replyIDs(to: event.id))
-    return commentIDs.count
+    storedEngagement.engagement.replyIDs(to: event.id).count
   }
 
   private var repostCount: Int {

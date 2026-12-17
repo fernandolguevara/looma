@@ -7,9 +7,10 @@ import NostrKit
 /// Reposts and replies the event store holds, keyed by the note they repost
 /// or answer.
 ///
-/// A repost counts for the note its first `e` tag names, a reply for the note
-/// it answers directly (NIP-10 markers, positional `e` tags otherwise). The
-/// store keeps other people's events for 30 days.
+/// A repost counts for the note its first `e` tag names. A reply counts for
+/// the note it answers directly: a note by NIP-10 (markers, positional `e`
+/// tags otherwise), a NIP-22 comment by its parent `e` tag. The store keeps
+/// other people's events for 30 days.
 enum EventEngagementReader {
   struct Engagement: Equatable, Sendable {
     /// Note id to the keys that reposted it, lowercased.
@@ -42,7 +43,7 @@ enum EventEngagementReader {
   ) async -> Engagement {
     guard !eventIDs.isEmpty else { return Engagement() }
     let events = (try? await store.events(matching: StoreFilter(
-      kinds: [1, 6],
+      kinds: [1, 6, 1111],
       tags: ["e": Array(eventIDs)],
       limit: maximumEvents
     ))) ?? []
@@ -63,6 +64,10 @@ enum EventEngagementReader {
         if eventIDs.contains(parent) {
           result.replies[parent, default: [:]][event.id] = event.publicKey.lowercased()
         }
+      case 1111:
+        if let parent = ThreadItem(event: event)?.parent?.eventID, eventIDs.contains(parent) {
+          result.replies[parent, default: [:]][event.id] = event.publicKey.lowercased()
+        }
       default:
         break
       }
@@ -75,8 +80,7 @@ enum EventEngagementReader {
   static func touches(_ events: [Event], eventIDs: Set<String>) -> Bool {
     guard !eventIDs.isEmpty else { return false }
     return events.contains { event in
-      let kind = event.kind.integerValue
-      guard kind == 1 || kind == 6 else { return false }
+      guard [1, 6, 1111].contains(event.kind.integerValue) else { return false }
       return event.tags.contains {
         $0.id == "e" && $0.otherInformation.first.map(eventIDs.contains) == true
       }

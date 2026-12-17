@@ -433,7 +433,6 @@ class NostrData: ObservableObject {
       RMessagingHistoryCursor.self,
       RMessagingGiftWrapReceipt.self,
       RPublishedRelayObservation.self,
-      RThreadEvent.self,
       VerseWatcher.self,
       RelayItem.self,
       AppConsole.self,
@@ -1798,7 +1797,6 @@ class NostrData: ObservableObject {
     let context = ModelContext(modelContainer)
 
     do {
-      try deleteAll(RThreadEvent.self, in: context)
       try deleteAll(RContactList.self, in: context)
       try deleteAll(RCrewSnapshot.self, in: context)
       try deleteAll(RReaction.self, in: context)

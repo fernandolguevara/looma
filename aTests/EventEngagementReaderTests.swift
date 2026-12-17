@@ -53,6 +53,46 @@ final class EventEngagementReaderTests: XCTestCase {
     XCTAssertFalse(engagement.hasReply(to: root.id, by: nested.publicKey))
   }
 
+  func testNIP22CommentsCountForTheEventOrCommentTheyAnswer() async throws {
+    let store = try NostrEventStore(writer: DatabaseQueue())
+    let picture = try event(alice, kind: 20, content: "picture", at: 100)
+    let pictureReference = ThreadReference.event(
+      id: picture.id, kind: 20, publicKey: picture.publicKey, relayHints: []
+    )
+    let comment = try PostEventContent(
+      privateKeyHex: bob,
+      draft: NIP22ThreadStrategy().makeReplyDraft(
+        content: "comment",
+        target: ThreadTarget(
+          focused: pictureReference, root: pictureReference,
+          commentProtocol: .nip22, participantPublicKeys: [picture.publicKey]
+        ),
+        parseProfileMentions: false
+      )
+    ).event
+    let commentReference = ThreadReference.event(
+      id: comment.id, kind: 1111, publicKey: comment.publicKey, relayHints: []
+    )
+    let nested = try PostEventContent(
+      privateKeyHex: carol,
+      draft: NIP22ThreadStrategy().makeReplyDraft(
+        content: "nested",
+        target: ThreadTarget(
+          focused: commentReference, root: pictureReference,
+          commentProtocol: .nip22, participantPublicKeys: [picture.publicKey, comment.publicKey]
+        ),
+        parseProfileMentions: false
+      )
+    ).event
+    try await store.insert([picture, comment, nested])
+
+    let engagement = await EventEngagementReader.engagement(for: [picture.id, comment.id], store: store)
+
+    XCTAssertEqual(engagement.replyIDs(to: picture.id), [comment.id], "Not the nested comment")
+    XCTAssertEqual(engagement.replyIDs(to: comment.id), [nested.id])
+    XCTAssertTrue(EventEngagementReader.touches([nested], eventIDs: [comment.id]))
+  }
+
   func testOnlyRepostsAndRepliesOfShownNotesTouchThem() throws {
     let note = try event(alice, kind: 1, content: "note", at: 100)
     let reply = try event(bob, kind: 1, tags: [eTag(note.id)], content: "reply", at: 110)

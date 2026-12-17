@@ -124,7 +124,6 @@ actor RelayPersistenceActor {
   private var reactionInsertionsSincePrune = 0
   private var zapReceiptInsertionsSincePrune = 0
   private var followInsertionsSincePrune = 0
-  private var threadActivityInsertionsSincePrune = 0
 
   func ingest(_ batch: RelayPersistenceBatch) -> RelayPersistenceResult {
     guard !batch.isEmpty else {
@@ -142,7 +141,6 @@ actor RelayPersistenceActor {
     var insertedReactionCount = 0
     var insertedZapReceiptCount = 0
     var insertedFollowCount = 0
-    var insertedThreadActivityCount = 0
 
     for data in batch.profileEvents {
       guard let event = try? decoder.decode(Event.self, from: data) else { continue }
@@ -208,9 +206,11 @@ actor RelayPersistenceActor {
       insertedFollowCount += 1
     }
 
+    // Replies and mentions are kept by the event store like every relay
+    // event; here they only become activity for the open screens.
     for pendingEvent in batch.threadActivityEvents {
       guard let event = try? decoder.decode(Event.self, from: pendingEvent.encodedEvent),
-        let item = insertThreadActivityEvent(
+        let item = threadActivityItem(
           event,
           targetPublicKey: pendingEvent.targetPublicKey,
           profileCache: &profileCache
@@ -219,7 +219,6 @@ actor RelayPersistenceActor {
         continue
       }
       activityItems.append(item)
-      insertedThreadActivityCount += 1
     }
 
     do {
@@ -238,11 +237,6 @@ actor RelayPersistenceActor {
       if followInsertionsSincePrune >= Self.pruneBatchSize {
         pruneStoredFollowNotifications()
         followInsertionsSincePrune = 0
-      }
-      threadActivityInsertionsSincePrune += insertedThreadActivityCount
-      if threadActivityInsertionsSincePrune >= Self.pruneBatchSize {
-        pruneStoredThreadActivityEvents()
-        threadActivityInsertionsSincePrune = 0
       }
       return RelayPersistenceResult(
         activityItems: activityItems,
@@ -394,30 +388,20 @@ actor RelayPersistenceActor {
     return notification
   }
 
-  private func insertThreadActivityEvent(
+  private func threadActivityItem(
     _ event: Event,
     targetPublicKey: String,
     profileCache: inout [String: RUserProfile]
   ) -> ActivityItem? {
-    guard let threadItem = ThreadItem(event: event),
-      let activityItem = ActivityItem(
-        threadItem: threadItem,
-        targetPublicKey: targetPublicKey,
-        actorProfile: existingProfileForPublicKey(
-          event.publicKey,
-          profileCache: &profileCache
-        )
+    guard let threadItem = ThreadItem(event: event) else { return nil }
+    return ActivityItem(
+      threadItem: threadItem,
+      targetPublicKey: targetPublicKey,
+      actorProfile: existingProfileForPublicKey(
+        event.publicKey,
+        profileCache: &profileCache
       )
-    else {
-      return nil
-    }
-
-    if !exists(RThreadEvent.self, eventID: event.id),
-      let storedEvent = RThreadEvent(item: threadItem)
-    {
-      modelContext.insert(storedEvent)
-    }
-    return activityItem
+    )
   }
 
   private func exists<Model: PersistentModel>(_ type: Model.Type, eventID: String) -> Bool {
@@ -440,14 +424,6 @@ actor RelayPersistenceActor {
     if type == RFollowNotification.self {
       let targetEventID = eventID
       var descriptor = FetchDescriptor<RFollowNotification>(
-        predicate: #Predicate { $0.eventId == targetEventID }
-      )
-      descriptor.fetchLimit = 1
-      return ((try? modelContext.fetch(descriptor)) ?? []).isEmpty == false
-    }
-    if type == RThreadEvent.self {
-      let targetEventID = eventID
-      var descriptor = FetchDescriptor<RThreadEvent>(
         predicate: #Predicate { $0.eventId == targetEventID }
       )
       descriptor.fetchLimit = 1
@@ -538,22 +514,6 @@ actor RelayPersistenceActor {
     }
     for receipt in receipts.dropFirst(Self.maxStoredActivityItems) {
       modelContext.delete(receipt)
-    }
-    try? modelContext.save()
-  }
-
-  private func pruneStoredThreadActivityEvents() {
-    var descriptor = FetchDescriptor<RThreadEvent>(
-      sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
-    )
-    descriptor.fetchLimit = Self.maxStoredActivityItems + Self.pruneBatchSize
-    guard let events = try? modelContext.fetch(descriptor),
-      events.count > Self.maxStoredActivityItems
-    else {
-      return
-    }
-    for event in events.dropFirst(Self.maxStoredActivityItems) {
-      modelContext.delete(event)
     }
     try? modelContext.save()
   }

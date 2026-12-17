@@ -2593,7 +2593,6 @@ final class FeedEventSupplementStore: ObservableObject {
     )
     let replyParentPublicKeys = Set(replyParentPublicKeysByItemID.values)
     let targetEventIDs = Set(presentedItems.map(\.eventId))
-    let parentKeys = Set(presentedItems.map { "e:\($0.eventId)" })
     let zapReceiptsByEventID = fetchZapReceipts(
       for: targetEventIDs,
       in: context
@@ -2639,17 +2638,13 @@ final class FeedEventSupplementStore: ObservableObject {
       for: targetEventIDs,
       in: context
     )
-    // Reposts and replies from the event store, with the replies only the
-    // thread cache still holds. A newly presented note is read in the
-    // background and shown with its store counts once they arrive.
+    // Reposts and replies from the event store. A newly presented note is
+    // read in the background and shown with its store counts once they
+    // arrive.
     let storedEngagement = storedEngagement
     if targetEventIDs != storedEngagementIDs, targetEventIDs != loadingStoredEngagementIDs {
       loadStoredEngagement(for: targetEventIDs)
     }
-    let threadRepliesByParentKey = fetchThreadReplies(
-      for: parentKeys,
-      in: context
-    )
 
     var updatedSupplements: [String: FeedEventSupplement] = [:]
     updatedSupplements.reserveCapacity(presentedItems.count)
@@ -2666,15 +2661,10 @@ final class FeedEventSupplementStore: ObservableObject {
           .map(\.reactorPublicKey)
       )
       let reposterPublicKeySet = storedEngagement.reposterPublicKeys(of: item.eventId)
-      let threadReplies = threadRepliesByParentKey["e:\(item.eventId)"] ?? []
-      let commentIDs = Set(threadReplies.map(\.eventId))
-        .union(storedEngagement.replyIDs(to: item.eventId))
+      let commentIDs = storedEngagement.replyIDs(to: item.eventId)
       let selectedKey = selectedPublicKeyHex?.lowercased()
       let isCommentedBySelectedKey = selectedKey.map { key in
         storedEngagement.hasReply(to: item.eventId, by: key)
-          || threadReplies.contains {
-            $0.threadItem()?.publicKey.lowercased() == key
-          }
       } ?? false
       let zapReceipts = zapReceiptsByEventID[item.eventId] ?? []
       let zapAmountMillisatoshis = zapReceipts.reduce(Int64(0)) { partialResult, receipt in
@@ -2835,19 +2825,6 @@ final class FeedEventSupplementStore: ObservableObject {
     )
     let receipts = (try? context.fetch(descriptor)) ?? []
     return Dictionary(grouping: receipts, by: \.targetEventId)
-  }
-
-  private func fetchThreadReplies(
-    for parentKeys: Set<String>,
-    in context: ModelContext
-  ) -> [String: [RThreadEvent]] {
-    guard !parentKeys.isEmpty else { return [:] }
-
-    let descriptor = FetchDescriptor<RThreadEvent>(
-      predicate: #Predicate { parentKeys.contains($0.parentKey) }
-    )
-    let replies = (try? context.fetch(descriptor)) ?? []
-    return Dictionary(grouping: replies, by: \.parentKey)
   }
 
   deinit {

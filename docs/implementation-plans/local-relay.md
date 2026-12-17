@@ -307,8 +307,12 @@ Each stage ships on its own and keeps the app working.
       (`RTextNote`, `RRepost`) and the unused `SwiftDataEvent`. They carried
       no signatures, so they are dropped, not converted; relays serve those
       notes again when a screen asks.
-   2. The thread cache (`RThreadEvent`): its rows keep the signed event, so
-      they are copied into the store, then retired.
+   2. *(Done.)* The thread cache (`RThreadEvent`). Since stage 3 every
+      thread page and every reply or mention of the key was also written to
+      the store, so it held nothing the store lacks except rows older than
+      the store; it is dropped, not copied. Threads, reply summaries, card
+      counts and the replies and mentions in notifications read the store,
+      which also counts NIP-22 comments.
    3. Reactions and zap receipts (`RReaction`, `RZapReceipt`), read from the
       store; the key's own reactions are fetched once so its likes stay shown.
    4. Follow lists and follow notifications (`RContactList`,

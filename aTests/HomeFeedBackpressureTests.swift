@@ -739,7 +739,7 @@ final class HomeFeedBackpressureTests: XCTestCase {
   func testFollowNotificationsPersistOneRelationshipWithoutKind3Payload() async throws {
     let schema = Schema([
       RUserProfile.self, RContactList.self,
-      RFollowNotification.self, RReaction.self, RZapReceipt.self, RThreadEvent.self,
+      RFollowNotification.self, RReaction.self, RZapReceipt.self,
     ])
     let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
     let container = try ModelContainer(for: schema, configurations: [configuration])
@@ -827,7 +827,7 @@ final class HomeFeedBackpressureTests: XCTestCase {
   func testFollowPersistenceScopesOneKind3ToEachStoredTarget() async throws {
     let schema = Schema([
       RUserProfile.self, RContactList.self,
-      RFollowNotification.self, RReaction.self, RZapReceipt.self, RThreadEvent.self,
+      RFollowNotification.self, RReaction.self, RZapReceipt.self,
     ])
     let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
     let container = try ModelContainer(for: schema, configurations: [configuration])
