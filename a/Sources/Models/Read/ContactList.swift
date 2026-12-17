@@ -623,7 +623,6 @@ enum FollowListReadDecision: Equatable {
 }
 
 enum FollowListMutationError: LocalizedError {
-  case alreadyUpdating
   case noRelays
   /// Some relays did not return the list; publishing needs confirmation.
   case incompleteRead(answeredRelayCount: Int, requestedRelayCount: Int)
@@ -634,8 +633,6 @@ enum FollowListMutationError: LocalizedError {
 
   var errorDescription: String? {
     switch self {
-    case .alreadyUpdating:
-      return "Your follow list is already being updated."
     case .noRelays:
       return "Select at least one relay."
     case .incompleteRead(let answered, let requested):
@@ -655,7 +652,29 @@ final class NIP02FollowListCoordinator {
   static let shared = NIP02FollowListCoordinator()
 
   private var refreshTasks: [String: Task<NIP02FollowListFetchResult, Never>] = [:]
-  private var mutationOwners = Set<String>()
+  /// Follow changes waiting for their owner's next publish, in the order
+  /// they were made. Each is a delta on the list the device knew then.
+  private var pendingChanges: [String: [PendingFollowChange]] = [:]
+  /// What the next publish for each owner signs and sends with: the latest
+  /// request's key, relays and stores.
+  private var publishContexts: [String: FollowListPublishContext] = [:]
+  /// Owners whose changes are being published right now.
+  private var publishingOwners = Set<String>()
+
+  private struct PendingFollowChange {
+    let targetPublicKey: String
+    var shouldFollow: Bool
+    /// The person confirmed building on an incomplete read (Follow Anyway).
+    var acceptsIncompleteRead: Bool
+    var waiters: [CheckedContinuation<FollowListMutationResult, Error>]
+  }
+
+  private struct FollowListPublishContext {
+    let privateKeyHex: String
+    let relayURLs: [URL]
+    let modelContainer: ModelContainer
+    let contentSafety: ContentSafetyStore
+  }
 
   func refresh(
     publicKey: String,
@@ -680,6 +699,15 @@ final class NIP02FollowListCoordinator {
     return result
   }
 
+  /// Follows or unfollows `targetPublicKey` for `ownerPublicKey`.
+  ///
+  /// Changes are queued per owner and published together: one made while
+  /// another is publishing joins the next publish instead of failing. Each
+  /// publish is a three-way merge: the queued changes are deltas on the list
+  /// the device knew when they were made, and they are applied to the
+  /// newest list the relays return now. A key the person changed takes the
+  /// change; every other key keeps the newest version, whichever app wrote it.
+  /// Changing the same key twice before it is published keeps the last change.
   func mutate(
     ownerPublicKey: String,
     targetPublicKey: String,
@@ -692,31 +720,81 @@ final class NIP02FollowListCoordinator {
   ) async throws -> FollowListMutationResult {
     let owner = ownerPublicKey.lowercased()
     let target = targetPublicKey.lowercased()
-    guard mutationOwners.insert(owner).inserted else {
-      throw FollowListMutationError.alreadyUpdating
-    }
-    defer { mutationOwners.remove(owner) }
     guard !relayURLs.isEmpty else { throw FollowListMutationError.noRelays }
 
+    publishContexts[owner] = FollowListPublishContext(
+      privateKeyHex: privateKeyHex,
+      relayURLs: relayURLs,
+      modelContainer: modelContainer,
+      contentSafety: contentSafety
+    )
+    return try await withCheckedThrowingContinuation { continuation in
+      var changes = pendingChanges[owner] ?? []
+      if let index = changes.firstIndex(where: { $0.targetPublicKey == target }) {
+        changes[index].shouldFollow = shouldFollow
+        changes[index].acceptsIncompleteRead = acceptsIncompleteRead
+        changes[index].waiters.append(continuation)
+      } else {
+        changes.append(PendingFollowChange(
+          targetPublicKey: target,
+          shouldFollow: shouldFollow,
+          acceptsIncompleteRead: acceptsIncompleteRead,
+          waiters: [continuation]
+        ))
+      }
+      pendingChanges[owner] = changes
+      guard publishingOwners.insert(owner).inserted else { return }
+      Task { @MainActor in
+        await self.publishPendingChanges(for: owner)
+      }
+    }
+  }
+
+  /// Publishes the owner's queued changes, one publish at a time, until no
+  /// change is left; changes queued during a publish go out in the next one.
+  private func publishPendingChanges(for owner: String) async {
+    defer { publishingOwners.remove(owner) }
+    while let changes = pendingChanges.removeValue(forKey: owner), !changes.isEmpty {
+      guard let context = publishContexts[owner] else {
+        changes.forEach { finish($0, with: .failure(FollowListMutationError.publishFailed)) }
+        continue
+      }
+      await publish(changes, for: owner, context: context)
+    }
+  }
+
+  private func publish(
+    _ changes: [PendingFollowChange],
+    for owner: String,
+    context: FollowListPublishContext
+  ) async {
     let refresh = await refresh(
       publicKey: owner,
-      relayURLs: relayURLs,
-      modelContainer: modelContainer
+      relayURLs: context.relayURLs,
+      modelContainer: context.modelContainer
     )
-    switch FollowListReadDecision(result: refresh, acceptsIncompleteRead: acceptsIncompleteRead) {
+
+    // A relay that did not answer may hold a newer list. Only the changes the
+    // person confirmed (Follow Anyway) build on what the others returned.
+    var accepted = changes
+    switch FollowListReadDecision(result: refresh, acceptsIncompleteRead: false) {
     case .proceed:
       break
     case .needsConfirmation(let answered, let requested):
-      throw FollowListMutationError.incompleteRead(
+      let error = FollowListMutationError.incompleteRead(
         answeredRelayCount: answered,
         requestedRelayCount: requested
       )
+      changes.filter { !$0.acceptsIncompleteRead }.forEach { finish($0, with: .failure(error)) }
+      accepted = changes.filter(\.acceptsIncompleteRead)
     case .unavailable:
-      throw FollowListMutationError.noRelayAnswered
+      changes.forEach { finish($0, with: .failure(FollowListMutationError.noRelayAnswered)) }
+      return
     }
+    guard !accepted.isEmpty else { return }
 
-    let context = ModelContext(modelContainer)
-    let storedList = storedContactList(for: owner, in: context)
+    let modelContext = ModelContext(context.modelContainer)
+    let storedList = storedContactList(for: owner, in: modelContext)
     let baseTags: [EventTag]
     if storedList?.followingEventID != nil {
       baseTags = storedList?.followingTags ?? []
@@ -727,53 +805,71 @@ final class NIP02FollowListCoordinator {
     {
       baseTags = []
     } else {
-      throw FollowListMutationError.incompleteLocalSnapshot
+      accepted.forEach { finish($0, with: .failure(FollowListMutationError.incompleteLocalSnapshot)) }
+      return
     }
 
     let basePublicKeys = NIP02.publicKeys(from: baseTags)
-    let alreadyHasTarget = basePublicKeys.contains(target)
-    if alreadyHasTarget == shouldFollow {
-      return FollowListMutationResult(
-        isFollowing: shouldFollow,
-        followingCount: basePublicKeys.count,
-        successfulRelayCount: 0
-      )
+    let baseSet = Set(basePublicKeys)
+    let effective = accepted.filter { baseSet.contains($0.targetPublicKey) != $0.shouldFollow }
+    guard !effective.isEmpty else {
+      // The newest list already says what every change asked for.
+      accepted.forEach {
+        finish($0, with: .success(FollowListMutationResult(
+          isFollowing: $0.shouldFollow,
+          followingCount: basePublicKeys.count,
+          successfulRelayCount: 0
+        )))
+      }
+      return
     }
 
     let draft = NIP02.followList(
       preserving: baseTags,
-      targetPublicKey: target,
-      shouldFollow: shouldFollow
+      applying: accepted.map { ($0.targetPublicKey, $0.shouldFollow) }
     )
     let baseCreatedAt = storedList?.followingEventCreatedAt ?? refresh.snapshot?.createdAt
     let timestamp = max(Date(), baseCreatedAt?.addingTimeInterval(1) ?? .distantPast)
     guard let post = try? PostEventContent(
-      privateKeyHex: privateKeyHex,
+      privateKeyHex: context.privateKeyHex,
       draft: draft,
       timestamp: timestamp
     ) else {
-      throw FollowListMutationError.signingFailed
+      accepted.forEach { finish($0, with: .failure(FollowListMutationError.signingFailed)) }
+      return
     }
 
     let successfulRelayCount = await publish(
       post,
-      to: relayURLs,
-      contentSafety: contentSafety
+      to: context.relayURLs,
+      contentSafety: context.contentSafety
     )
     guard successfulRelayCount > 0,
       let publishedSnapshot = NIP02FollowListSnapshot(event: post.event)
     else {
-      throw FollowListMutationError.publishFailed
+      accepted.forEach { finish($0, with: .failure(FollowListMutationError.publishFailed)) }
+      return
     }
 
-    let savedList = storedOrInsertedContactList(for: owner, in: context)
-    let changed = savedList.applyFollowingSnapshot(publishedSnapshot, refreshedAt: Date(), in: context)
-    if (try? context.save()) != nil, changed { savedList.notifyCrewSourceChange(in: modelContainer) }
-    return FollowListMutationResult(
-      isFollowing: shouldFollow,
-      followingCount: publishedSnapshot.publicKeys.count,
-      successfulRelayCount: successfulRelayCount
-    )
+    let savedList = storedOrInsertedContactList(for: owner, in: modelContext)
+    let changed = savedList.applyFollowingSnapshot(publishedSnapshot, refreshedAt: Date(), in: modelContext)
+    if (try? modelContext.save()) != nil, changed {
+      savedList.notifyCrewSourceChange(in: context.modelContainer)
+    }
+    accepted.forEach {
+      finish($0, with: .success(FollowListMutationResult(
+        isFollowing: $0.shouldFollow,
+        followingCount: publishedSnapshot.publicKeys.count,
+        successfulRelayCount: successfulRelayCount
+      )))
+    }
+  }
+
+  private func finish(
+    _ change: PendingFollowChange,
+    with result: Result<FollowListMutationResult, Error>
+  ) {
+    change.waiters.forEach { $0.resume(with: result) }
   }
 
   private func publish(

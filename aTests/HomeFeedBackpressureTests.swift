@@ -1296,6 +1296,38 @@ final class HomeFeedBackpressureTests: XCTestCase {
     XCTAssertEqual(NIP02FollowListSnapshot.newest(in: [newer, first, tieWinner])?.eventID, newer.eventID)
   }
 
+  func testQueuedFollowChangesMergeOntoTheNewestList() {
+    let key = { (n: Int) in String(format: "%064x", n) }
+    // The newest list on the relays, written by another app: it dropped key 2
+    // and added key 5 since this device last saw the list.
+    let remote = [
+      EventTag(id: "p", otherInformation: key(1), "wss://relay.example", "alice"),
+      EventTag(id: "p", otherInformation: key(3), "", ""),
+      EventTag(id: "p", otherInformation: key(4), "", ""),
+      EventTag(id: "p", otherInformation: key(5), "", ""),
+    ]
+    // Changes made here meanwhile: follow 6, unfollow 4, follow 7 then
+    // unfollow it again, follow 1 (already followed), and a key that is not one.
+    let draft = NIP02.followList(
+      preserving: remote,
+      applying: [
+        (key(6), true),
+        (key(4), false),
+        (key(7), true),
+        (key(7), false),
+        (key(1), true),
+        ("not-a-key", true),
+      ]
+    )
+
+    XCTAssertEqual(NIP02.publicKeys(from: draft.tags), [key(1), key(3), key(5), key(6)])
+    XCTAssertEqual(
+      draft.tags.first?.otherInformation,
+      [key(1), "wss://relay.example", "alice"],
+      "A contact the changes keep has its relay hint and petname"
+    )
+  }
+
   func testNIP02MutationPreservesCompleteListOrderAndMetadataBeyondProfileCache() throws {
     let existingKeys = (1...365).map { String(format: "%064x", $0) }
     var tags = existingKeys.map { EventTag(id: "p", otherInformation: $0, "", "") }

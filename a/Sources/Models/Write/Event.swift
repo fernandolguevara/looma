@@ -2561,15 +2561,33 @@ enum NIP02 {
     targetPublicKey: String,
     shouldFollow: Bool
   ) -> NostrWriteEventDraft {
-    guard let target = normalizedPublicKey(targetPublicKey) else {
-      return followList(tags: normalizedFollowTags(existingTags))
+    followList(preserving: existingTags, applying: [(targetPublicKey, shouldFollow)])
+  }
+
+  /// Applies follow changes to the complete NIP-02 list. Every contact the
+  /// changes do not name keeps its place, relay hint and petname; a contact
+  /// already followed keeps its tag; a new follow goes at the end, in the
+  /// order of the changes. A key named twice takes its last change.
+  static func followList(
+    preserving existingTags: [EventTag],
+    applying changes: [(publicKey: String, shouldFollow: Bool)]
+  ) -> NostrWriteEventDraft {
+    var finalChanges: [String: Bool] = [:]
+    var order: [String] = []
+    for change in changes {
+      guard let key = normalizedPublicKey(change.publicKey) else { continue }
+      if finalChanges.updateValue(change.shouldFollow, forKey: key) == nil {
+        order.append(key)
+      }
     }
 
-    var tags = normalizedFollowTags(existingTags).filter {
-      normalizedPublicKey($0.otherInformation.first ?? "") != target
+    var tags = normalizedFollowTags(existingTags).filter { tag in
+      guard let key = normalizedPublicKey(tag.otherInformation.first ?? "") else { return false }
+      return finalChanges[key] != false
     }
-    if shouldFollow {
-      tags.append(EventTag(id: "p", otherInformation: target, "", ""))
+    let present = Set(tags.compactMap { normalizedPublicKey($0.otherInformation.first ?? "") })
+    for key in order where finalChanges[key] == true && !present.contains(key) {
+      tags.append(EventTag(id: "p", otherInformation: key, "", ""))
     }
 
     return followList(tags: tags)

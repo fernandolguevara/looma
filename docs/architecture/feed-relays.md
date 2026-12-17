@@ -316,12 +316,21 @@ protection is enabled.
 - Kind `3` is the complete contact list. Follow and unfollow mutations must
   start from the complete newest list; they must never publish a cache or UI
   prefix as the replacement event.
-- Before a follow or unfollow, every active relay is asked for the account's
-  kind `3` (`FollowListReadDecision`). When all answer, the change builds on
-  the newest list. When only some answer, a relay that did not may hold a newer
-  list from another app, so the person is asked (`Follow Anyway?`, with how
-  many relays did not answer) before the change builds on the newest list the
-  others returned. When none answer, nothing is published.
+- Follow and unfollow changes are queued per account and published together
+  (`NIP02FollowListCoordinator.mutate`): a change made while another is
+  publishing joins the next publish instead of failing. Each publish is a
+  three-way merge. The queued changes are deltas on the list the device knew
+  when they were made, applied to the newest list the relays return now
+  (`NIP02.followList(preserving:applying:)`): a key the person changed takes
+  the change, every other key keeps the newest version whichever app wrote
+  it, and a key changed twice before publishing keeps the last change.
+- Before each publish, every active relay is asked for the account's kind `3`
+  (`FollowListReadDecision`). When all answer, the changes build on the newest
+  list. When only some answer, a relay that did not may hold a newer list
+  from another app, so each change the person has not confirmed is returned
+  for confirmation (`Follow Anyway?`, with how many relays did not answer);
+  only confirmed changes build on the newest list the others returned. When
+  none answer, nothing is published.
 - Persisting a display subset must not destroy the complete protocol value.
 
 ## Contact profile metadata

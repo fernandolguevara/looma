@@ -286,10 +286,12 @@ Each stage ships on its own and keeps the app working.
    read the store first. Notes and reposts are no longer written to SwiftData;
    its older rows are read as history until stage 7.)*
 4. **Profiles and lists.** Kind 0, kind 3, relay lists; follow changes merge
-   three ways. *(In progress, in this order: profiles from the store, then
-   follow lists and relay lists, then queued follow changes merged three
-   ways. Profiles: cards, mentions and lists show a stored kind 0 without the
-   network; opening a profile still refreshes it from the relays.)*
+   three ways. *(Profiles: cards, mentions and lists show a stored kind 0
+   without the network; opening a profile still refreshes it from the relays.
+   Follow lists and relay lists already load from their SwiftData caches
+   without the network, and Crew keeps the thousands of kind 3 lists it
+   reads out of the store, so they stay there until stage 7. Follow changes
+   are queued and merged three ways onto the newest list.)*
 5. **Direct messages.**
 6. **Private app data across devices.** NIP-78 with NIP-44, CRDT payloads.
    *(Foundations ready: `AppData.swift`. The first document and its sync are
