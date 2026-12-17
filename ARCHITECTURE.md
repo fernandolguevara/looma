@@ -24,7 +24,7 @@ identity, kind, tags and ordering guarantees established by lower layers.
 | State | Owner | Consumers |
 | --- | --- | --- |
 | Relay subscriptions, EOSE and cursors | `NostrData` and relay query helpers | Feed/profile/thread loaders |
-| Signed events kept on the device: one copy per id, verified, newest replaceable and addressable version, NIP-09 deletions applied, single-letter tags indexed, other people's events kept 30 days | `NostrEventStore` (SQLite through GRDB), filled by `RelayEventIngester` from every shared relay connection and by lookups | Quote, reply-parent and repost lookups; thread replies and focused events; feeds and profiles next |
+| Signed events kept on the device: one copy per id, verified, newest replaceable and addressable version, NIP-09 deletions applied, single-letter tags indexed, other people's events kept 30 days, gift wraps to the device's keys kept | `NostrEventStore` (SQLite through GRDB), filled by `RelayEventIngester` from every shared relay connection, the direct-message inbox and lookups | Quote, reply-parent and repost lookups; thread replies and focused events; feeds and profiles; opening stored gift wraps |
 | Relay WebSockets: creation, callbacks and lifetime | `RelayTransport` (one `URLSession`; one `RelaySocket` per caller) | `NostrRelay`, one-shot queries, publishing, messaging |
 | Shared runs of app work: one run per key, cancellation when the last caller leaves, progress state built from reported events | `JobRunner`, `JobState`; `EventReferenceLookupJob`, `CrewGraphRefreshJob` | Quote, reply-parent and repost cards; Circle of Trust status in Feed Settings |
 | Published relay lists and contact lists | Published-list policies | Feed scope, follow UI, outbox planning |

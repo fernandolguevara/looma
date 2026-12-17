@@ -187,6 +187,32 @@ final class NostrEventStoreTests: XCTestCase {
 
     XCTAssertEqual(store.eventNow(id: note.id)?.id, note.id)
     XCTAssertEqual(store.eventsNow(matching: StoreFilter(kinds: [1])).map(\.id), [note.id])
+    XCTAssertEqual(store.eventIDsNow(matching: StoreFilter(kinds: [1])), [note.id])
+  }
+
+  func testPruneKeepsGiftWrapsSentToKeptKeys() async throws {
+    let store = try store()
+    let day = 24 * 60 * 60
+    let now = 1_800_000_000
+    let me = try XCTUnwrap(privkey_to_pubkey(privkey: alice))
+    let stranger = String(repeating: "c", count: 64)
+    // Gift wraps are signed by a throwaway key, never by the recipient.
+    let throwaway = String(repeating: "3", count: 64)
+    let wrapToMe = try event(
+      throwaway, kind: 1059, tags: [EventTag(id: "p", otherInformation: me)], content: "sealed", at: now - 40 * day
+    )
+    let wrapToStranger = try event(
+      throwaway, kind: 1059, tags: [EventTag(id: "p", otherInformation: stranger)], content: "sealed", at: now - 40 * day
+    )
+    try await store.insert([wrapToMe, wrapToStranger])
+
+    let removed = try await store.prune(
+      before: Date(timeIntervalSince1970: TimeInterval(now - 30 * day)),
+      keepingAuthors: [me]
+    )
+
+    XCTAssertEqual(removed, 1)
+    XCTAssertEqual(store.eventIDsNow(matching: StoreFilter()), [wrapToMe.id])
   }
 
   func testABatchKeepsOnlyTheEventsThatVerify() async throws {

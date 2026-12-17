@@ -2083,9 +2083,21 @@ struct MessagingInboxSync {
 
   private let cryptoProvider: MessagingCryptoProvider
   private let subscriptionLimit = 100
+  /// Where received gift wraps are kept: they are signed, encrypted events,
+  /// so the event store holds them like any other, and a wrap this device
+  /// has not opened yet can be opened from there without the relays. The
+  /// decrypted messages never go there; they stay in `RDirectMessage`.
+  private let store: NostrEventStore
+  private let ingester: RelayEventIngester
 
-  init(cryptoProvider: MessagingCryptoProvider = NIP17MessagingCryptoProvider()) {
+  init(
+    cryptoProvider: MessagingCryptoProvider = NIP17MessagingCryptoProvider(),
+    store: NostrEventStore = .shared,
+    ingester: RelayEventIngester = .shared
+  ) {
     self.cryptoProvider = cryptoProvider
+    self.store = store
+    self.ingester = ingester
   }
 
   func officialCursor(publicKey: String, endpoint: URL, modelContainer: ModelContainer) async throws -> Int64 {
@@ -2105,7 +2117,8 @@ struct MessagingInboxSync {
     _ page: ModerationOfficialInboxPage, endpoint: URL, ownerPublicKey: String,
     privateKey: String, publicKey: String, modelContainer: ModelContainer
   ) async throws -> Int {
-    try await withCheckedThrowingContinuation { continuation in
+    let ingester = ingester
+    return try await withCheckedThrowingContinuation { continuation in
       Self.persistenceQueue.async {
         continuation.resume(with: Result {
           let cryptoProvider = NIP17MessagingCryptoProvider()
@@ -2118,6 +2131,8 @@ struct MessagingInboxSync {
             ), recipientPrivateKeyHex: privateKey)
             guard message.senderPublicKey == ownerPublicKey else { throw MessagingError.invalidConversation }
           }
+          // Only a page that passed that check is kept.
+          events.forEach(ingester.submit)
           let result = try Self.persistGiftWraps(
             batches: [MessagingRelayGiftWrapBatch(relayURL: endpoint, events: events, completedByEOSE: false)],
             recipientPrivateKeyHex: privateKey, recipientPublicKey: publicKey, context: context, cryptoProvider: cryptoProvider
@@ -2157,7 +2172,26 @@ struct MessagingInboxSync {
     }
 
     let syncStartedAt = Date()
+    let store = store
+    let ingester = ingester
+    let cryptoProvider = cryptoProvider
     Self.persistenceQueue.async {
+      // Wraps the event store already holds and this device has not opened
+      // yet (or may open now, after an update) are opened before the relays
+      // are asked for anything.
+      let storedInsertedCount: Int
+      do {
+        storedInsertedCount = try Self.openStoredGiftWraps(
+          recipientPrivateKeyHex: recipientPrivateKeyHex,
+          recipientPublicKey: recipientPublicKey,
+          modelContainer: modelContainer,
+          cryptoProvider: cryptoProvider,
+          store: store
+        )
+      } catch {
+        print("[Messaging][Inbox] Could not open stored gift wraps: \(error)")
+        storedInsertedCount = 0
+      }
       let checkpoints = Self.loadCheckpoints(
         recipientPublicKey: recipientPublicKey,
         modelContainer: modelContainer
@@ -2195,16 +2229,23 @@ struct MessagingInboxSync {
               }
               return
             }
+            batches.flatMap(\.events).forEach(ingester.submit)
 
             Self.persistenceQueue.async {
               do {
-                let summary = try Self.persist(
+                let relaySummary = try Self.persist(
                   batches: batches,
                   recipientPrivateKeyHex: recipientPrivateKeyHex,
                   recipientPublicKey: recipientPublicKey,
                   syncStartedAt: syncStartedAt,
                   modelContainer: modelContainer,
                   cryptoProvider: cryptoProvider
+                )
+                let summary = MessagingInboxSyncSummary(
+                  insertedMessageCount: relaySummary.insertedMessageCount + storedInsertedCount,
+                  fetchedGiftWrapCount: relaySummary.fetchedGiftWrapCount,
+                  decryptedGiftWrapCount: relaySummary.decryptedGiftWrapCount,
+                  completedRelayCount: relaySummary.completedRelayCount
                 )
 
                 #if DEBUG
@@ -2247,6 +2288,7 @@ struct MessagingInboxSync {
       return
     }
 
+    let ingester = ingester
     Self.persistenceQueue.async {
       let context = ModelContext(modelContainer)
       let cursors = Self.loadHistoryCursors(recipientPublicKey: recipientPublicKey, context: context)
@@ -2300,6 +2342,7 @@ struct MessagingInboxSync {
             }
 
             guard completedRelayRequests == pendingRelays.count else { return }
+            results.flatMap(\.page.events).forEach(ingester.submit)
             guard !results.isEmpty else {
               DispatchQueue.main.async {
                 completion(
@@ -2362,6 +2405,7 @@ struct MessagingInboxSync {
       return
     }
 
+    ingester.submit(event)
     Self.persistenceQueue.async {
       let result = Result { () -> MessagingInboxSyncSummary in
         let context = ModelContext(modelContainer)
@@ -2795,6 +2839,56 @@ struct MessagingInboxSync {
     )
   }
 
+  /// Opens the gift wraps the event store holds for `recipientPublicKey`
+  /// that have no receipt yet, or whose receipt failed with an older opener
+  /// version, exactly as if a relay had delivered them. Returns how many
+  /// messages were added.
+  @discardableResult
+  static func openStoredGiftWraps(
+    recipientPrivateKeyHex: String,
+    recipientPublicKey: String,
+    modelContainer: ModelContainer,
+    cryptoProvider: MessagingCryptoProvider,
+    store: NostrEventStore
+  ) throws -> Int {
+    let storedIDs = store.eventIDsNow(
+      matching: StoreFilter(kinds: [1059], tags: ["p": [recipientPublicKey]])
+    )
+    guard !storedIDs.isEmpty else { return 0 }
+
+    let context = ModelContext(modelContainer)
+    let publicKey = recipientPublicKey
+    let receipts = try context.fetch(FetchDescriptor<RMessagingGiftWrapReceipt>(
+      predicate: #Predicate { $0.recipientPublicKey == publicKey }
+    ))
+    let receiptsByGiftWrapID = Dictionary(
+      receipts.map { ($0.giftWrapEventID, $0) },
+      uniquingKeysWith: { first, _ in first }
+    )
+    let idsToOpen = storedIDs.filter { id in
+      guard let receipt = receiptsByGiftWrapID[id] else { return true }
+      return receipt.rumorID == nil
+        && (receipt.lastOpenAttemptVersion ?? 0) < giftWrapOpenAttemptVersion
+    }
+    guard !idsToOpen.isEmpty else { return 0 }
+
+    var events: [Event] = []
+    for start in stride(from: 0, to: idsToOpen.count, by: 500) {
+      let chunk = Array(idsToOpen[start..<min(start + 500, idsToOpen.count)])
+      events += store.eventsNow(matching: StoreFilter(ids: chunk, kinds: [1059]))
+    }
+    let stored = try persistGiftWraps(
+      batches: [],
+      storedEvents: events,
+      recipientPrivateKeyHex: recipientPrivateKeyHex,
+      recipientPublicKey: recipientPublicKey,
+      context: context,
+      cryptoProvider: cryptoProvider
+    )
+    try context.save()
+    return stored.insertedMessageCount
+  }
+
   private struct StoredGiftWraps {
     let insertedMessageCount: Int
     let fetchedGiftWrapCount: Int
@@ -2803,6 +2897,7 @@ struct MessagingInboxSync {
 
   private static func persistGiftWraps(
     batches: [MessagingRelayGiftWrapBatch],
+    storedEvents: [Event] = [],
     recipientPrivateKeyHex: String,
     recipientPublicKey: String,
     context: ModelContext,
@@ -2826,6 +2921,10 @@ struct MessagingInboxSync {
         giftWrapsByID[event.id] = giftWrapsByID[event.id] ?? event
         relayURLsByGiftWrapID[event.id, default: []].insert(relayURL)
       }
+    }
+    // Wraps read from the event store: no relay is credited with them.
+    for event in storedEvents {
+      giftWrapsByID[event.id] = giftWrapsByID[event.id] ?? event
     }
 
     // A receipt records relay provenance even if the wrap could not be opened.

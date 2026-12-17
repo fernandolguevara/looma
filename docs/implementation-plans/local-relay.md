@@ -292,7 +292,11 @@ Each stage ships on its own and keeps the app working.
    without the network, and Crew keeps the thousands of kind 3 lists it
    reads out of the store, so they stay there until stage 7. Follow changes
    are queued and merged three ways onto the newest list.)*
-5. **Direct messages.**
+5. **Direct messages.** *(Received gift wraps are kept in the event store,
+   addressed wraps exempt from the 30-day retention, and each inbox sync
+   opens the stored wraps that have no receipt before asking the relays.
+   Decrypted messages stay in SwiftData (`RDirectMessage`) and never enter
+   the store.)*
 6. **Private app data across devices.** NIP-78 with NIP-44, CRDT payloads.
    *(Foundations ready: `AppData.swift`. The first document and its sync are
    next.)*

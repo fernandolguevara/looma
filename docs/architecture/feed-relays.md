@@ -9,6 +9,12 @@
   wrap is retried at most once when that version changes, so newly supported
   messages can be recovered after an upgrade without repeatedly decrypting a
   permanently invalid wrap on every relay delivery.
+- Gift wraps (kind 1059) received from relays, live delivery or the official
+  inbox are kept in the event store; an official page only once it passed its
+  sender check. The decrypted messages are never stored there; they stay in
+  `RDirectMessage`. Each inbox sync first opens, without any relay, the stored
+  wraps addressed to the key that have no receipt or may be retried under a
+  newer opener version (`MessagingInboxSync.openStoredGiftWraps`).
 - Each relay owns its completion state and cursor for a subscription.
 - A page is complete only after the query's explicit completion condition,
   normally EOSE for every participating relay or a documented relay failure.
@@ -119,9 +125,10 @@
 - Hashtags (`t` tags) are stored lowercased and matched without case.
 - The event store keeps other people's events for 30 days
   (`NostrEventStore.retention`). Pruning runs at most once a day when the app
-  becomes active, never removes events by a stored key, replaceable or
-  addressable events (only their newest version is kept anyway), or deletion
-  records.
+  becomes active, never removes events by a stored key, gift wraps whose `p`
+  tag is a stored key (they are signed by throwaway keys, so the author rule
+  cannot keep them), replaceable or addressable events (only their newest
+  version is kept anyway), or deletion records.
 - Every relay socket is opened with `URLRequest.nostrRelayWebSocket`, which
   turns off permessage-deflate. URLSession's compression fails on the
   second compressed frame from common relays (strfry), so a socket that kept it

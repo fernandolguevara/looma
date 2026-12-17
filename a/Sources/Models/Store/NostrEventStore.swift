@@ -257,18 +257,27 @@ final class NostrEventStore: @unchecked Sendable {
   private static let lastPrunedDefaultsKey = "eventStore.lastPrunedAt"
 
   /// Removes events older than `cutoff`, except the ones `keepingAuthors`
-  /// wrote and every replaceable and addressable event (only their newest
-  /// version is kept anyway). Deletion records stay, so a deleted event never
-  /// comes back. Returns how many events were removed.
+  /// wrote, the gift wraps addressed to them, and every replaceable and
+  /// addressable event (only their newest version is kept anyway). Deletion
+  /// records stay, so a deleted event never comes back. Returns how many events were removed.
   @discardableResult
   func prune(before cutoff: Date, keepingAuthors authors: Set<String>) async throws -> Int {
     let kept = authors.map { $0.lowercased() }
     return try await writer.write { db in
       var arguments = StatementArguments([Int(cutoff.timeIntervalSince1970)])
       arguments += StatementArguments(kept)
+      // Gift wraps (kind 1059) are signed by throwaway keys, so a wrap sent
+      // to a kept key is kept by its `p` tag: it is that account's inbox.
+      arguments += StatementArguments(kept)
+      let placeholders = Array(repeating: "?", count: kept.count).joined(separator: ",")
       let keptAuthors = kept.isEmpty
         ? ""
-        : "AND pubkey NOT IN (\(Array(repeating: "?", count: kept.count).joined(separator: ",")))"
+        : """
+          AND pubkey NOT IN (\(placeholders))
+          AND NOT (kind = 1059 AND rowid IN (
+            SELECT event FROM tags WHERE name = 'p' AND value IN (\(placeholders))
+          ))
+          """
       try db.execute(sql: """
         DELETE FROM events
         WHERE created_at < ?
@@ -439,6 +448,21 @@ final class NostrEventStore: @unchecked Sendable {
     try? synchronousReader.read { db in
       try Self.events(db, sql: "SELECT json FROM events WHERE id = ?", arguments: [id]).first
     }
+  }
+
+  /// The ids of the events that match `filter`, newest first, without
+  /// reading the events themselves.
+  func eventIDsNow(matching filter: StoreFilter) -> [String] {
+    (try? synchronousReader.read { db in
+      let (whereSQL, arguments) = Self.whereClause(filter)
+      var sql = "SELECT id FROM events \(whereSQL) ORDER BY created_at DESC, id ASC"
+      var allArguments = arguments
+      if let limit = filter.limit {
+        sql += " LIMIT ?"
+        allArguments += [limit]
+      }
+      return try String.fetchAll(db, sql: sql, arguments: allArguments)
+    }) ?? []
   }
 
   /// The synchronous form of `events(matching:)`, for small indexed reads.
