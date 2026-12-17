@@ -17,12 +17,13 @@
  3. **Message Handling**
     - `handleSocketEvent(_:from:)`: Receives the socket's frames one at a time and forwards them to `parse()`.
     - `parse(_:)`: Processes messages based on type (event, notice, EOSE).
-      Creates, updates, or links local records (`RUserProfile`, `RTextNote`, `RContactList`) using **SwiftData**.
-      Temporary in-memory storage is used before the initial data bootstrap completes.
-      Incoming profile and text-note events are deduped, buffered, and saved in small batches.
+      Every event goes to the device's event store (`RelayEventIngester`); notes
+      and reposts are read from there. Profiles, contact lists, reactions, zaps
+      and activity are still saved to SwiftData (`RUserProfile`, `RContactList`, …),
+      deduped, buffered, and written in small batches.
 
  4. **Bootstrap Logic**
-    - Flushes buffered profiles and notes after the first EOSE (“End of Stored Events”) signal.
+    - Flushes buffered records after the first EOSE (“End of Stored Events”) signal.
     - After bootstrap, new events continue through the same bounded write buffer.
 
  5. **Integration**
@@ -77,11 +78,6 @@ private final class NostrEventIngestionGate {
   }
 }
 
-struct RelayPersistenceEvent: Sendable {
-  let encodedEvent: Data
-  let origin: PersistedTextNoteSummary.Origin
-}
-
 struct RelayFollowPersistenceEvent: Sendable {
   let eventID: String
   let followerPublicKey: String
@@ -101,28 +97,21 @@ struct RelayMuteListPage: Sendable {
 
 struct RelayPersistenceBatch: Sendable {
   let profileEvents: [Data]
-  let textNoteEvents: [RelayPersistenceEvent]
-  let repostEvents: [RelayPersistenceEvent]
   let reactionEvents: [Data]
   let zapReceipts: [ValidatedZapReceipt]
   let followEvents: [RelayFollowPersistenceEvent]
   let threadActivityEvents: [RelayActivityPersistenceEvent]
-  let profileFetchedTextNoteIDs: Set<String>
 
   var isEmpty: Bool {
     profileEvents.isEmpty
-      && textNoteEvents.isEmpty
-      && repostEvents.isEmpty
       && reactionEvents.isEmpty
       && zapReceipts.isEmpty
       && followEvents.isEmpty
       && threadActivityEvents.isEmpty
-      && profileFetchedTextNoteIDs.isEmpty
   }
 }
 
 struct RelayPersistenceResult: Sendable {
-  let textNoteSummaries: [PersistedTextNoteSummary]
   let activityItems: [ActivityItem]
   let didPersistProfiles: Bool
   let errorDescription: String?
@@ -172,7 +161,6 @@ actor RelayPersistenceActor {
   func ingest(_ batch: RelayPersistenceBatch) -> RelayPersistenceResult {
     guard !batch.isEmpty else {
       return RelayPersistenceResult(
-        textNoteSummaries: [],
         activityItems: [],
         didPersistProfiles: false,
         errorDescription: nil
@@ -181,7 +169,6 @@ actor RelayPersistenceActor {
 
     let decoder = JSONDecoder()
     var profileCache: [String: RUserProfile] = [:]
-    var textNoteSummaries: [PersistedTextNoteSummary] = []
     var activityItems: [ActivityItem] = []
     var didPersistProfiles = false
     var insertedReactionCount = 0
@@ -194,34 +181,6 @@ actor RelayPersistenceActor {
       didPersistProfiles = upsertProfileEvent(event, profileCache: &profileCache)
         || didPersistProfiles
     }
-
-    for pendingEvent in batch.textNoteEvents {
-      guard let event = try? decoder.decode(Event.self, from: pendingEvent.encodedEvent) else {
-        continue
-      }
-      if let summary = insertTextNoteEvent(
-        event,
-        origin: pendingEvent.origin,
-        profileCache: &profileCache
-      ) {
-        textNoteSummaries.append(summary)
-      }
-    }
-
-    for pendingEvent in batch.repostEvents {
-      guard let event = try? decoder.decode(Event.self, from: pendingEvent.encodedEvent) else {
-        continue
-      }
-      if let summary = insertRepostEvent(
-        event,
-        origin: pendingEvent.origin,
-        profileCache: &profileCache
-      ) {
-        textNoteSummaries.append(summary)
-      }
-    }
-
-    markProfileFetchedTextNotes(batch.profileFetchedTextNoteIDs)
 
     for data in batch.reactionEvents {
       guard let event = try? decoder.decode(Event.self, from: data),
@@ -318,7 +277,6 @@ actor RelayPersistenceActor {
         threadActivityInsertionsSincePrune = 0
       }
       return RelayPersistenceResult(
-        textNoteSummaries: textNoteSummaries,
         activityItems: activityItems,
         didPersistProfiles: didPersistProfiles,
         errorDescription: nil
@@ -326,7 +284,6 @@ actor RelayPersistenceActor {
     } catch {
       modelContext.rollback()
       return RelayPersistenceResult(
-        textNoteSummaries: [],
         activityItems: [],
         didPersistProfiles: false,
         errorDescription: error.localizedDescription
@@ -385,142 +342,6 @@ actor RelayPersistenceActor {
     }
     profile.createdAt = eventDate
     return metadataChanged
-  }
-
-  private func insertTextNoteEvent(
-    _ event: Event,
-    origin: PersistedTextNoteSummary.Origin,
-    profileCache: inout [String: RUserProfile]
-  ) -> PersistedTextNoteSummary? {
-    guard TextNoteFeedPolicy.accepts(content: event.content) else { return nil }
-    if let existing = textNote(eventID: event.id) {
-      existing.backfillEventTags(from: event)
-      return nil
-    }
-
-    let textNote = RTextNote.create(with: event)
-    textNote.userProfile = existingProfileForPublicKey(
-      event.publicKey,
-      profileCache: &profileCache
-    )
-    modelContext.insert(textNote)
-    return PersistedTextNoteSummary(
-      eventId: textNote.eventId,
-      publicKey: textNote.publicKey,
-      content: textNote.content,
-      createdAt: textNote.createdAt,
-      replyEventId: textNote.replyEventId.isEmpty ? nil : textNote.replyEventId,
-      hashtags: textNote.taggedHashtags,
-      isSensitiveContent: textNote.isSensitiveContent,
-      sensitiveContentReason: textNote.sensitiveContentReason,
-      origin: origin,
-      eventTags: textNote.eventTags
-    )
-  }
-
-  private func insertRepostEvent(
-    _ event: Event,
-    origin: PersistedTextNoteSummary.Origin,
-    profileCache: inout [String: RUserProfile]
-  ) -> PersistedTextNoteSummary? {
-    let targetTextNote: RTextNote?
-    if let embeddedEvent = RRepost.embeddedTextNoteEvent(from: event) {
-      guard TextNoteFeedPolicy.accepts(content: embeddedEvent.content) else { return nil }
-      targetTextNote = upsertEmbeddedTextNoteEvent(embeddedEvent, profileCache: &profileCache)
-    } else if let targetEventID = RRepost.targetEventID(from: event) {
-      targetTextNote = textNote(eventID: targetEventID)
-    } else {
-      targetTextNote = nil
-    }
-
-    if let targetTextNote,
-      !TextNoteFeedPolicy.accepts(content: targetTextNote.content)
-    {
-      return nil
-    }
-
-    let repost: RRepost
-    if let existing = storedRepost(eventID: event.id) {
-      guard existing.targetTextNote == nil, let targetTextNote else { return nil }
-      existing.targetTextNote = targetTextNote
-      existing.targetPublicKey = targetTextNote.publicKey
-      repost = existing
-    } else {
-      guard let created = RRepost.create(with: event, targetTextNote: targetTextNote) else {
-        return nil
-      }
-      repost = created
-      modelContext.insert(repost)
-    }
-
-    repost.userProfile = existingProfileForPublicKey(
-      event.publicKey,
-      profileCache: &profileCache
-    )
-
-    guard let targetTextNote else {
-      guard let reference = RRepost.originalReference(from: event) else { return nil }
-      return PersistedTextNoteSummary(
-        id: repost.eventId,
-        eventId: reference.id,
-        publicKey: reference.publicKey ?? repost.targetPublicKey,
-        content: "",
-        createdAt: repost.createdAt,
-        eventCreatedAt: repost.createdAt,
-        origin: origin,
-        repost: FeedRepost(repost: repost),
-        unresolvedRepostReference: reference
-      )
-    }
-
-    return PersistedTextNoteSummary(
-      id: repost.eventId,
-      eventId: targetTextNote.eventId,
-      publicKey: targetTextNote.publicKey,
-      content: targetTextNote.content,
-      createdAt: repost.createdAt,
-      eventCreatedAt: targetTextNote.createdAt,
-      hashtags: targetTextNote.taggedHashtags,
-      isSensitiveContent: targetTextNote.isSensitiveContent,
-      sensitiveContentReason: targetTextNote.sensitiveContentReason,
-      origin: origin,
-      repost: FeedRepost(repost: repost)
-    )
-  }
-
-  private func storedRepost(eventID: String) -> RRepost? {
-    let targetEventID = eventID
-    var descriptor = FetchDescriptor<RRepost>(
-      predicate: #Predicate { $0.eventId == targetEventID }
-    )
-    descriptor.fetchLimit = 1
-    return try? modelContext.fetch(descriptor).first
-  }
-
-  private func upsertEmbeddedTextNoteEvent(
-    _ event: Event,
-    profileCache: inout [String: RUserProfile]
-  ) -> RTextNote {
-    if let existing = textNote(eventID: event.id) {
-      existing.backfillEventTags(from: event)
-      return existing
-    }
-
-    let textNote = RTextNote.create(with: event)
-    textNote.userProfile = existingProfileForPublicKey(
-      event.publicKey,
-      profileCache: &profileCache
-    )
-    modelContext.insert(textNote)
-    return textNote
-  }
-
-  private func markProfileFetchedTextNotes(_ eventIDs: Set<String>) {
-    guard !eventIDs.isEmpty else { return }
-    let fetchDate = Date()
-    for eventID in eventIDs {
-      textNote(eventID: eventID)?.lastProfileFetchDate = fetchDate
-    }
   }
 
   private func insertReactionEvent(_ event: Event) -> RReaction? {
@@ -631,24 +452,7 @@ actor RelayPersistenceActor {
     return activityItem
   }
 
-  private func textNote(eventID: String) -> RTextNote? {
-    let targetEventID = eventID
-    var descriptor = FetchDescriptor<RTextNote>(
-      predicate: #Predicate { $0.eventId == targetEventID }
-    )
-    descriptor.fetchLimit = 1
-    return try? modelContext.fetch(descriptor).first
-  }
-
   private func exists<Model: PersistentModel>(_ type: Model.Type, eventID: String) -> Bool {
-    if type == RRepost.self {
-      let targetEventID = eventID
-      var descriptor = FetchDescriptor<RRepost>(
-        predicate: #Predicate { $0.eventId == targetEventID }
-      )
-      descriptor.fetchLimit = 1
-      return ((try? modelContext.fetch(descriptor)) ?? []).isEmpty == false
-    }
     if type == RReaction.self {
       let targetEventID = eventID
       var descriptor = FetchDescriptor<RReaction>(
@@ -835,7 +639,6 @@ final class NostrRelay: NSObject, @unchecked Sendable {
   private static let rawFeedEventKinds = [1, 6]
   private static let reactionHistoryWindow: TimeInterval = -6 * 60 * 60
   private static let reactionSubscriptionLimit = 500
-  private static let maxBufferedTextNotes = 120
   private static let maxBufferedProfiles = 180
   private static let maxBufferedReactions = 200
   private static let maxPendingZapReceipts = 200
@@ -873,7 +676,6 @@ final class NostrRelay: NSObject, @unchecked Sendable {
   let modelContainer: ModelContainer
   private let persistenceActor: RelayPersistenceActor
   private let homeLiveAdmission: (String, Int64, FeedItem?) -> HomeLiveAdmissionResult
-  var onTextNotesPersisted: (([PersistedTextNoteSummary]) -> Void)?
   var onActivityItemsPersisted: (([ActivityItem]) -> Void)?
   var onProfilesPersisted: (() -> Void)?
   /// Reports every followers page with all followers found so far in the
@@ -926,11 +728,9 @@ final class NostrRelay: NSObject, @unchecked Sendable {
   private var muteListSubs: [MuteListSub] = []
   private var repostLookupSubs: [RepostLookupSub] = []
   private var repostLookupQueue: [String] = []
-  private var pendingRepostLookupsByTargetID: [String: [PendingRepostEvent]] = [:]
+  private var pendingRepostLookupsByTargetID: [String: [Event]] = [:]
   private var activeRepostLookupTargetIDs = Set<String>()
   private var textNoteFeedScope: TextNoteFeedScope = .global
-  private var pendingTextNoteEvents: [PendingTextNoteEvent] = []
-  private var pendingRepostEvents: [PendingRepostEvent] = []
   private var pendingProfileEvents: [Event] = []
   private var pendingReactionEvents: [Event] = []
   private var pendingZapReceipts: [ValidatedZapReceipt] = []
@@ -939,7 +739,6 @@ final class NostrRelay: NSObject, @unchecked Sendable {
   private var zapReceiptEventIDs = Set<String>()
   private var pendingFollowNotificationEvents: [RelayFollowPersistenceEvent] = []
   private var pendingThreadActivityEvents: [PendingThreadActivityEvent] = []
-  private var profileFetchedTextNoteIDs = Set<String>()
   private var flushWorkItem: DispatchWorkItem?
   private var profileRefreshWorkItem: DispatchWorkItem?
   private var persistenceTask: Task<Void, Never>?
@@ -2004,16 +1803,11 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     }
   }
 
-  private func enqueueRepostOriginalLookup(
-    repostEvent event: Event,
-    origin: PersistedTextNoteSummary.Origin
-  ) {
-    guard let targetEventID = RRepost.targetEventID(from: event) else { return }
-
+  private func enqueueRepostOriginalLookup(repostEvent event: Event, targetEventID: String) {
     var pendingEvents = pendingRepostLookupsByTargetID[targetEventID] ?? []
-    guard !pendingEvents.contains(where: { $0.event.id == event.id }) else { return }
+    guard !pendingEvents.contains(where: { $0.id == event.id }) else { return }
 
-    pendingEvents.append(PendingRepostEvent(event: event, origin: origin))
+    pendingEvents.append(event)
     pendingRepostLookupsByTargetID[targetEventID] = pendingEvents
 
     if !activeRepostLookupTargetIDs.contains(targetEventID)
@@ -2089,20 +1883,8 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     unsubscribe(subscriptionID: sub.subscription.id)
     flushPendingEvents()
 
-    let originalEvent = sub.receivedEvents.first {
-      $0.id == sub.targetEventID && !$0.content.isEmpty && $0.kind == .textNote
-    }
-    let pendingReposts = pendingRepostLookupsByTargetID.removeValue(forKey: sub.targetEventID) ?? []
-
-    if originalEvent != nil {
-      for pendingRepost in pendingReposts
-      where NostrEventIngestionGate.shared.hasClaimed(pendingRepost.event.id)
-        || NostrEventIngestionGate.shared.claim(pendingRepost.event.id)
-      {
-        enqueueRepostEvent(pendingRepost.event, origin: pendingRepost.origin)
-      }
-      flushPendingEvents()
-    }
+    // A note the relay sent reached the event store when it was parsed.
+    pendingRepostLookupsByTargetID.removeValue(forKey: sub.targetEventID)
 
     drainRepostLookupQueue()
   }
@@ -2417,16 +2199,6 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     var newPublicKeysInPage = 0
   }
 
-  private struct PendingTextNoteEvent {
-    let event: Event
-    let origin: PersistedTextNoteSummary.Origin
-  }
-
-  private struct PendingRepostEvent {
-    let event: Event
-    let origin: PersistedTextNoteSummary.Origin
-  }
-
   private struct PendingThreadActivityEvent {
     let event: Event
     let targetPublicKey: String
@@ -2674,15 +2446,12 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     profileRefreshWorkItem?.cancel()
     profileRefreshWorkItem = nil
     pendingProfileEvents.removeAll()
-    pendingTextNoteEvents.removeAll()
-    pendingRepostEvents.removeAll()
     pendingReactionEvents.removeAll()
     pendingZapReceipts.removeAll()
     pendingZapReceiptValidation.removeAll()
     activeZapReceiptValidationIDs.removeAll()
     pendingFollowNotificationEvents.removeAll()
     pendingThreadActivityEvents.removeAll()
-    profileFetchedTextNoteIDs.removeAll()
     profileSub = nil
     textNoteSub = nil
     reactionSub = nil
@@ -2820,30 +2589,6 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     }
 
     scheduleFlush(immediate: pendingProfileEvents.count >= Self.writeBatchSize)
-  }
-
-  private func enqueueTextNoteEvent(
-    _ event: Event,
-    origin: PersistedTextNoteSummary.Origin
-  ) {
-    pendingTextNoteEvents.append(PendingTextNoteEvent(event: event, origin: origin))
-    if pendingTextNoteEvents.count > Self.maxBufferedTextNotes {
-      pendingTextNoteEvents.removeFirst(pendingTextNoteEvents.count - Self.maxBufferedTextNotes)
-    }
-
-    scheduleFlush(immediate: pendingTextNoteEvents.count >= Self.writeBatchSize)
-  }
-
-  private func enqueueRepostEvent(
-    _ event: Event,
-    origin: PersistedTextNoteSummary.Origin
-  ) {
-    pendingRepostEvents.append(PendingRepostEvent(event: event, origin: origin))
-    if pendingRepostEvents.count > Self.maxBufferedTextNotes {
-      pendingRepostEvents.removeFirst(pendingRepostEvents.count - Self.maxBufferedTextNotes)
-    }
-
-    scheduleFlush(immediate: pendingRepostEvents.count >= Self.writeBatchSize)
   }
 
   private func enqueueReactionEvent(_ event: Event) {
@@ -3015,26 +2760,20 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     flushWorkItem = nil
 
     let profileEvents = pendingProfileEvents
-    let textNoteEvents = pendingTextNoteEvents
-    let repostEvents = pendingRepostEvents
     let reactionEvents = pendingReactionEvents
     let zapReceipts = pendingZapReceipts
     let followNotificationEvents = pendingFollowNotificationEvents
     let threadActivityEvents = pendingThreadActivityEvents
-    let profileFetchedTextNoteIDs = self.profileFetchedTextNoteIDs
     pendingProfileEvents.removeAll()
-    pendingTextNoteEvents.removeAll()
-    pendingRepostEvents.removeAll()
     pendingReactionEvents.removeAll()
     pendingZapReceipts.removeAll()
     pendingFollowNotificationEvents.removeAll()
     pendingThreadActivityEvents.removeAll()
-    self.profileFetchedTextNoteIDs.removeAll()
 
-    guard !profileEvents.isEmpty || !textNoteEvents.isEmpty || !repostEvents.isEmpty
+    guard !profileEvents.isEmpty
       || !reactionEvents.isEmpty || !followNotificationEvents.isEmpty
       || !zapReceipts.isEmpty
-      || !threadActivityEvents.isEmpty || !profileFetchedTextNoteIDs.isEmpty
+      || !threadActivityEvents.isEmpty
     else {
       return
     }
@@ -3042,14 +2781,6 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     let encoder = JSONEncoder()
     let batch = RelayPersistenceBatch(
       profileEvents: profileEvents.compactMap { try? encoder.encode($0) },
-      textNoteEvents: textNoteEvents.compactMap { pendingEvent in
-        guard let data = try? encoder.encode(pendingEvent.event) else { return nil }
-        return RelayPersistenceEvent(encodedEvent: data, origin: pendingEvent.origin)
-      },
-      repostEvents: repostEvents.compactMap { pendingEvent in
-        guard let data = try? encoder.encode(pendingEvent.event) else { return nil }
-        return RelayPersistenceEvent(encodedEvent: data, origin: pendingEvent.origin)
-      },
       reactionEvents: reactionEvents.compactMap { try? encoder.encode($0) },
       zapReceipts: zapReceipts,
       followEvents: followNotificationEvents,
@@ -3059,8 +2790,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
           encodedEvent: data,
           targetPublicKey: pendingEvent.targetPublicKey
         )
-      },
-      profileFetchedTextNoteIDs: profileFetchedTextNoteIDs
+      }
     )
 
     guard !batch.isEmpty else { return }
@@ -3088,18 +2818,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
       onProfilesPersisted?()
       retryPendingZapReceiptValidation()
     }
-    onTextNotesPersisted?(result.textNoteSummaries)
     onActivityItemsPersisted?(result.activityItems)
-  }
-
-  private func textNote(eventID: String, in context: ModelContext) -> RTextNote? {
-    let targetEventID = eventID
-    var descriptor = FetchDescriptor<RTextNote>(
-      predicate: #Predicate { $0.eventId == targetEventID }
-    )
-    descriptor.fetchLimit = 1
-
-    return try? context.fetch(descriptor).first
   }
 
   private func profileForPublicKey(
@@ -3193,14 +2912,14 @@ final class NostrRelay: NSObject, @unchecked Sendable {
       textNotePageSubs[pageIndex].receivedEvents.append(event)
     }
 
-    let shouldPersistEvent =
+    let isFeedRequestEvent =
       pageScope.map { scope in
         feedItem.map { scope.matches($0) } ?? scope.isGlobal
       } == true
       || (isFeedLiveEvent && (feedItem.map { textNoteFeedScope.matches($0) } ?? textNoteFeedScope.isGlobal))
       || scopeAllowsLookup
 
-    guard shouldPersistEvent else { return }
+    guard isFeedRequestEvent else { return }
 
     if isFeedLiveEvent {
       advanceHomeLiveCursor(to: Int64(event.createdAt.timestamp))
@@ -3224,25 +2943,17 @@ final class NostrRelay: NSObject, @unchecked Sendable {
       }
     }
 
-    let origin = originForRepost(isFeedLiveEvent: isFeedLiveEvent)
+    guard NostrEventIngestionGate.shared.claim(event.id) else { return }
 
-    if feedItem != nil
-      || RRepost.targetEventID(from: event).map(hasCachedTextNote(eventID:)) == true
-    {
-      guard NostrEventIngestionGate.shared.claim(event.id) else { return }
-      enqueueRepostEvent(event, origin: origin)
-    } else {
-      enqueueRepostOriginalLookup(repostEvent: event, origin: origin)
+    // The repost itself is already on its way to the event store. A repost
+    // that names its note without the author's key cannot become a reference
+    // row, so its note is looked up on this relay, unless the store has it;
+    // the store is asked off the main thread.
+    guard feedItem == nil, let targetEventID = RRepost.targetEventID(from: event) else { return }
+    Task { @MainActor [weak self] in
+      guard await NostrEventStore.shared.hasEvent(id: targetEventID, kind: 1) == false else { return }
+      self?.enqueueRepostOriginalLookup(repostEvent: event, targetEventID: targetEventID)
     }
-  }
-
-  private func originForRepost(isFeedLiveEvent: Bool) -> PersistedTextNoteSummary.Origin {
-    isFeedLiveEvent && bootstrapedTextNotes ? .liveRelay : .historicalRelay
-  }
-
-  private func hasCachedTextNote(eventID: String) -> Bool {
-    let context = ModelContext(modelContainer)
-    return textNote(eventID: eventID, in: context) != nil
   }
 
   func parse(_ message: RelayMessage) {
@@ -3353,18 +3064,14 @@ final class NostrRelay: NSObject, @unchecked Sendable {
           textNotePageSubs[pageIndex].receivedEvents.append(event)
         }
 
-        if isProfileFetchEvent {
-          profileFetchedTextNoteIDs.insert(event.id)
-        }
-
-        let shouldPersistEvent =
+        let isFeedRequestEvent =
           isProfileFetchEvent
           || isEventLookupEvent
           || isRepostLookupEvent
           || pageScope?.matches(event) == true
           || (isFeedLiveEvent && textNoteFeedScope.matches(event))
 
-        guard shouldPersistEvent else { return }
+        guard isFeedRequestEvent else { return }
         guard !event.content.isEmpty else { return }
 
         if isFeedLiveEvent {
@@ -3391,11 +3098,8 @@ final class NostrRelay: NSObject, @unchecked Sendable {
           }
         }
 
-        guard NostrEventIngestionGate.shared.claim(event.id) else { return }
-
-        let origin: PersistedTextNoteSummary.Origin =
-          isFeedLiveEvent && bootstrapedTextNotes ? .liveRelay : .historicalRelay
-        enqueueTextNoteEvent(event, origin: origin)
+        // The note is already on its way to the event store (`parse`).
+        _ = NostrEventIngestionGate.shared.claim(event.id)
       case .recommentServer:
         ()
       case .custom(let kind):

@@ -32,13 +32,22 @@
   NIP-65 write relays only when External Relay Reads allows it (setting off,
   a stored account's own profile, or approval on that profile screen). Crew
   routing is exempt, as described under Circle of Trust and relay privacy.
+- Notes and reposts are stored only in the event store. SwiftData's
+  `RTextNote` and `RRepost` rows are no longer written; the rows cached before
+  the store existed are read as older history until local-relay stage 7
+  removes them. Wipe Local Data also empties the event store: the relays stay
+  disconnected until it is empty, and ids seen before can be stored again.
 - A bare kind `6` repost is retained as a typed unresolved row instead of being
-  discarded when its original note is absent. Resolution is visibility-driven:
+  discarded when its original note is absent. A repost whose `e` tag has no
+  author (`p` tag) cannot become a reference row; its note is looked up on the
+  relay that sent it, unless the store already holds it (asked off the main
+  thread). Resolution is visibility-driven:
   cache and configured relays are tried first; with External Relay Reads
   protection disabled the row continues automatically through its relay hint
   and the author's NIP-65 write relays, while enabled protection presents the
   same authenticated external-relay action used by quoted notes. Resolving the
-  original replaces the row in place and never creates a second feed item.
+  original replaces the row in place and never creates a second feed item
+  (`NostrData.announceResolvedRepost`); nothing is written for it.
 - Every relay socket is opened by `RelayTransport`: the long-lived feed
   connection, one-shot queries, publishing and messages. It is the only code
   that creates WebSocket tasks, all on one `URLSession`. Each caller still
@@ -88,11 +97,25 @@
   thread cards, merged with older rows only SwiftData holds. A repost counts
   for the note its first `e` tag names, a reply for the note it answers
   directly. A card reads again only when the store adds a repost or reply
-  that points at it.
+  that points at it, and reads asynchronously.
+- The main thread reads the event store through its own read-only
+  connection; every other thread reads through the pool. A synchronous read
+  on the main thread (a cached page, a lookup) therefore never waits for a
+  reader connection that ingestion or a lookup at lower priority holds, the
+  priority inversion the Thread Performance Checker reported.
 - The app's own events reach the store only once a relay accepted them
   (`NostrData.storeAcceptedEvent`). A repost or reaction shows before any
   relay answers, but if every relay refuses it, nothing of it stays in the
   store.
+- Every other read of stored notes and reposts asks the event store first
+  and SwiftData only for history from before the store existed: note lookups
+  (quotes, a repost's original, whether a repost's note is already on the
+  device), a thread's focused note and reply summaries, the key's own notes
+  for notifications, recent notes for profile search, hashtag suggestions
+  (read from the store's tag index) and the keys protected from profile cache
+  pruning. Reads that need only ids, keys or tags
+  (`recentEventSummariesNow`, `recentTagValuesNow`, `hasEvent`) never
+  decode the stored events.
 - Hashtags (`t` tags) are stored lowercased and matched without case.
 - The event store keeps other people's events for 30 days
   (`NostrEventStore.retention`). Pruning runs at most once a day when the app

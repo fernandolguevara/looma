@@ -833,6 +833,10 @@ struct FeedEventView: View, Equatable {
       guard newValue else { return }
       pendingReactionEventID = nil
     }
+    .onChange(of: isReposted) { _, newValue in
+      guard newValue else { return }
+      pendingRepostEventID = nil
+    }
     .onChange(of: event.id) { _, _ in
       isPublishingFollow = false
       followStateOverride = nil
@@ -1123,7 +1127,7 @@ struct FeedEventView: View, Equatable {
         loadingTitle: "Loading reposted note",
         accessibilityNoun: "reposted note",
         onResolvedTextNote: { item in
-          _ = nostrData.resolvePersistedRepost(eventID: repostEventID, with: item)
+          nostrData.announceResolvedRepost(eventID: repostEventID, with: item)
         }
       )
     } else {
@@ -1849,19 +1853,6 @@ struct FeedEventView: View, Equatable {
         isPublishingRepost = true
       }
       UIImpactFeedbackGenerator(style: .light).impactOccurred()
-      if event.kind == 1 {
-        _ = nostrData.persistPublishedRepost(
-          repostEvent.event,
-          originalEventID: event.id,
-          originalPublicKey: event.pubkey,
-          originalContent: event.content,
-          originalCreatedAt: event.createdAt,
-          originalIsSensitiveContent: event.isSensitiveContent,
-          originalSensitiveContentReason: event.sensitiveContentReason
-        )
-      } else {
-        _ = nostrData.persistPublishedGenericRepost(repostEvent.event)
-      }
       publishRepost(repostEvent, to: relayUrls)
     } catch {
       EfimerousManager.shared.showMessage("Could not create repost")
@@ -1894,9 +1885,6 @@ struct FeedEventView: View, Equatable {
     }
 
     guard failedCount < relayCount else {
-      if let pendingRepostEventID {
-        removeCachedRepost(eventID: pendingRepostEventID)
-      }
       withAnimation(.easeOut(duration: 0.15)) {
         pendingRepostEventID = nil
       }
@@ -1904,23 +1892,9 @@ struct FeedEventView: View, Equatable {
       return
     }
 
+    // The repost stays shown as pending until the event store has it and
+    // the card reads it back (`isReposted`).
     nostrData.storeAcceptedEvent(published)
-    pendingRepostEventID = nil
-  }
-
-  private func removeCachedRepost(eventID: String) {
-    let targetEventID = eventID
-    var descriptor = FetchDescriptor<RRepost>(
-      predicate: #Predicate { $0.eventId == targetEventID }
-    )
-    descriptor.fetchLimit = 1
-
-    guard let repost = try? modelContext.fetch(descriptor).first else {
-      return
-    }
-
-    modelContext.delete(repost)
-    try? modelContext.save()
   }
 
   private func publishReaction(_ reactionEvent: PostEventContent, to relayUrls: [URL]) {
@@ -2566,6 +2540,10 @@ struct EventView: View {
     .onChange(of: isLiked) { _, newValue in
       guard newValue else { return }
       pendingReactionEventID = nil
+    }
+    .onChange(of: isReposted) { _, newValue in
+      guard newValue else { return }
+      pendingRepostEventID = nil
     }
     .onChange(of: event.id) { _, _ in
       hasRevealedContentWarning = false
@@ -3359,19 +3337,6 @@ struct EventView: View {
         isPublishingRepost = true
       }
       UIImpactFeedbackGenerator(style: .light).impactOccurred()
-      if event.kind == 1 {
-        _ = nostrData.persistPublishedRepost(
-          repostEvent.event,
-          originalEventID: event.id,
-          originalPublicKey: event.pubkey,
-          originalContent: event.content,
-          originalCreatedAt: event.createdAt,
-          originalIsSensitiveContent: event.isSensitiveContent,
-          originalSensitiveContentReason: event.sensitiveContentReason
-        )
-      } else {
-        _ = nostrData.persistPublishedGenericRepost(repostEvent.event)
-      }
       publishRepost(repostEvent, to: relayUrls)
     } catch {
       EfimerousManager.shared.showMessage("Could not create repost")
@@ -3404,9 +3369,6 @@ struct EventView: View {
     }
 
     guard failedCount < relayCount else {
-      if let pendingRepostEventID {
-        removeCachedRepost(eventID: pendingRepostEventID)
-      }
       withAnimation(.easeOut(duration: 0.15)) {
         pendingRepostEventID = nil
       }
@@ -3414,23 +3376,9 @@ struct EventView: View {
       return
     }
 
+    // The repost stays shown as pending until the event store has it and
+    // the card reads it back (`isReposted`).
     nostrData.storeAcceptedEvent(published)
-    pendingRepostEventID = nil
-  }
-
-  private func removeCachedRepost(eventID: String) {
-    let targetEventID = eventID
-    var descriptor = FetchDescriptor<RRepost>(
-      predicate: #Predicate { $0.eventId == targetEventID }
-    )
-    descriptor.fetchLimit = 1
-
-    guard let repost = try? modelContext.fetch(descriptor).first else {
-      return
-    }
-
-    modelContext.delete(repost)
-    try? modelContext.save()
   }
 
   private func publishReaction(_ reactionEvent: PostEventContent, to relayUrls: [URL]) {

@@ -44,7 +44,7 @@ final class EventEngagementReaderTests: XCTestCase {
     ], at: 140)
     try await store.insert([root, reply, nested, mention, repost])
 
-    let engagement = EventEngagementReader.engagement(for: [root.id, reply.id], store: store)
+    let engagement = await EventEngagementReader.engagement(for: [root.id, reply.id], store: store)
 
     XCTAssertEqual(engagement.replyIDs(to: root.id), [reply.id], "Only the direct reply, not the nested one or the mention")
     XCTAssertEqual(engagement.replyIDs(to: reply.id), [nested.id])
@@ -71,11 +71,13 @@ final class EventEngagementReaderTests: XCTestCase {
     try await store.insert([note])
     let model = StoredEngagementModel(store: store, ingester: ingester)
     model.track(note.id)
+    await model.pendingRead?.value
     XCTAssertEqual(model.engagement, EventEngagementReader.Engagement())
 
     let reply = try event(bob, kind: 1, tags: [eTag(note.id)], content: "reply", at: 110)
     ingester.submit(reply)
     await ingester.flushNow()
+    await model.pendingRead?.value
 
     XCTAssertEqual(model.engagement.replyIDs(to: note.id), [reply.id])
   }

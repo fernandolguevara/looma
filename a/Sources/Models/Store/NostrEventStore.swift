@@ -36,9 +36,23 @@ final class NostrEventStore: @unchecked Sendable {
   static let shared = NostrEventStore.openDefault()
 
   private let writer: any DatabaseWriter
+  /// A read-only connection only the main thread uses. The pool's readers are
+  /// shared with ingestion and lookups running at lower priority; a screen's
+  /// synchronous read waiting for one of them is a priority inversion (the
+  /// Thread Performance Checker reported it), so the main thread never asks
+  /// the pool. Every other thread reads through the pool.
+  private let mainThreadReader: any DatabaseReader
 
-  init(writer: any DatabaseWriter) throws {
+  /// The connection for a synchronous read on the calling thread.
+  private var synchronousReader: any DatabaseReader {
+    Thread.isMainThread ? mainThreadReader : writer
+  }
+
+  /// `mainThreadReader` defaults to `writer`, which is what an in-memory
+  /// store (tests, the fallback) needs: a single connection.
+  init(writer: any DatabaseWriter, mainThreadReader: (any DatabaseReader)? = nil) throws {
     self.writer = writer
+    self.mainThreadReader = mainThreadReader ?? writer
     try Self.migrator.migrate(writer)
   }
 
@@ -54,11 +68,15 @@ final class NostrEventStore: @unchecked Sendable {
       configuration.prepareDatabase { db in
         try db.execute(sql: "PRAGMA synchronous = NORMAL")
       }
-      let pool = try DatabasePool(
-        path: directory.appendingPathComponent("events.sqlite").path,
-        configuration: configuration
-      )
-      return try NostrEventStore(writer: pool)
+      let path = directory.appendingPathComponent("events.sqlite").path
+      let pool = try DatabasePool(path: path, configuration: configuration)
+      // Opened once the pool has created the file in WAL mode, so the
+      // read-only connection sees every committed write.
+      var mainThreadConfiguration = Configuration()
+      mainThreadConfiguration.readonly = true
+      mainThreadConfiguration.label = "EventStore.mainThread"
+      let mainThreadReader = try DatabaseQueue(path: path, configuration: mainThreadConfiguration)
+      return try NostrEventStore(writer: pool, mainThreadReader: mainThreadReader)
     } catch {
       print("[EventStore] Using an in-memory store: \(error)")
       // An in-memory queue with the same schema cannot fail to open.
@@ -279,6 +297,13 @@ final class NostrEventStore: @unchecked Sendable {
     }
   }
 
+  /// Removes every stored event and deletion record, for Wipe Local Data.
+  func removeAll() async throws {
+    try await writer.write { db in
+      try db.execute(sql: "DELETE FROM tags; DELETE FROM events; DELETE FROM deletions")
+    }
+  }
+
   // MARK: Reading
 
   /// Which notes and reposts a feed page may hold. A note or repost matches
@@ -323,7 +348,7 @@ final class NostrEventStore: @unchecked Sendable {
     guard !scoped || !alternatives.isEmpty else { return [] }
     let scopeSQL = alternatives.isEmpty ? "" : "AND (" + alternatives.joined(separator: " OR ") + ")"
     arguments += [query.limit]
-    return (try? writer.read { db in
+    return (try? synchronousReader.read { db in
       try Self.events(db, sql: """
         SELECT json FROM events
         WHERE kind IN (1, 6) AND created_at <= ? \(scopeSQL)
@@ -335,15 +360,90 @@ final class NostrEventStore: @unchecked Sendable {
   /// For a synchronous read during layout or from a cache method. Indexed
   /// lookups take well under a millisecond; anything larger should use the
   /// async reads.
+  /// Whether the store holds this event with this kind, without reading it.
+  func hasEvent(id: String, kind: Int) async -> Bool {
+    let exists = try? await writer.read { db in
+      try Bool.fetchOne(
+        db,
+        sql: "SELECT EXISTS(SELECT 1 FROM events WHERE id = ? AND kind = ?)",
+        arguments: [id, kind]
+      )
+    }
+    return exists == true
+  }
+
+  /// The id, author (lowercased) and time of a stored event, read without
+  /// decoding it.
+  struct EventSummary: Equatable, Sendable {
+    let id: String
+    let pubkey: String
+    let createdAt: Int
+  }
+
+  /// The newest events of these kinds, optionally by these authors, without
+  /// reading their content: enough to collect ids or keys.
+  func recentEventSummariesNow(
+    kinds: [Int],
+    authors: [String]? = nil,
+    limit: Int
+  ) -> [EventSummary] {
+    guard !kinds.isEmpty, limit > 0 else { return [] }
+    var conditions = ["kind IN (\(Array(repeating: "?", count: kinds.count).joined(separator: ",")))"]
+    var arguments = StatementArguments(kinds)
+    if let authors {
+      guard !authors.isEmpty else { return [] }
+      conditions.append("pubkey IN (\(Array(repeating: "?", count: authors.count).joined(separator: ",")))")
+      arguments += StatementArguments(authors.map { $0.lowercased() })
+    }
+    arguments += [limit]
+    let sql = """
+      SELECT id, pubkey, created_at FROM events
+      WHERE \(conditions.joined(separator: " AND "))
+      ORDER BY created_at DESC, id ASC LIMIT ?
+      """
+    return (try? synchronousReader.read { db in
+      try Row.fetchAll(db, sql: sql, arguments: arguments).map {
+        EventSummary(id: $0["id"], pubkey: $0["pubkey"], createdAt: $0["created_at"])
+      }
+    }) ?? []
+  }
+
+  /// The values of one single-letter tag on the newest `limit` events of
+  /// these kinds, with the id of the event carrying each (`t` values are
+  /// lowercased, as stored).
+  func recentTagValuesNow(
+    name: String,
+    kinds: [Int],
+    limit: Int
+  ) -> [(eventID: String, value: String)] {
+    guard !kinds.isEmpty, limit > 0 else { return [] }
+    var arguments = StatementArguments(kinds)
+    arguments += [limit, name]
+    let sql = """
+      SELECT recent.id, tags.value FROM (
+        SELECT rowid, id FROM events
+        WHERE kind IN (\(Array(repeating: "?", count: kinds.count).joined(separator: ",")))
+        ORDER BY created_at DESC, id ASC LIMIT ?
+      ) AS recent
+      JOIN tags ON tags.event = recent.rowid
+      WHERE tags.name = ?
+      """
+    return (try? synchronousReader.read { db in
+      try Row.fetchAll(db, sql: sql, arguments: arguments).map {
+        (eventID: $0[0] as String, value: $0[1] as String)
+      }
+    }) ?? []
+  }
+
   func eventNow(id: String) -> Event? {
-    try? writer.read { db in
+    try? synchronousReader.read { db in
       try Self.events(db, sql: "SELECT json FROM events WHERE id = ?", arguments: [id]).first
     }
   }
 
   /// The synchronous form of `events(matching:)`, for small indexed reads.
   func eventsNow(matching filter: StoreFilter) -> [Event] {
-    (try? writer.read { db in try Self.fetch(filter, in: db) }) ?? []
+    (try? synchronousReader.read { db in try Self.fetch(filter, in: db) }) ?? []
   }
 
   func event(id: String) async throws -> Event? {

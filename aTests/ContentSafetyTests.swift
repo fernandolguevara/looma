@@ -399,9 +399,9 @@ struct ContentSafetyTests {
     let draft = NIP01.textNote(content: "Test post", isSensitive: true, sensitiveReason: "Spoilers")
     let event = try PostEventContent(privateKeyHex: privateKeyHex, draft: draft).event
     let fresh = FeedItem(textNoteEvent: event)
-    let cached = FeedItem(summary: PersistedTextNoteSummary(
+    let cached = FeedItem(textNote: RTextNote(
       eventId: event.id, publicKey: event.publicKey, content: event.content,
-      createdAt: Date(), hashtags: [], isSensitiveContent: true, sensitiveContentReason: "Spoilers"
+      createdAt: Date(), isSensitiveContent: true, sensitiveContentReason: "Spoilers"
     ))
     let thread = ThreadProtocolStrategies.contentWarning(from: fresh.tags)
     #expect(thread.reason == "Spoilers")
@@ -429,7 +429,7 @@ struct ContentSafetyTests {
       )
       let event = try PostEventContent(privateKeyHex: privateKeyHex, draft: draft).event
       let fresh = FeedItem(textNoteEvent: event)
-      let cached = FeedItem(summary: PersistedTextNoteSummary(
+      let cached = FeedItem(textNote: RTextNote(
         eventId: event.id, publicKey: event.publicKey, content: event.content,
         createdAt: Date(), isSensitiveContent: fresh.isSensitiveContent,
         sensitiveContentReason: fresh.sensitiveContentReason
@@ -487,16 +487,16 @@ struct ContentSafetyTests {
     let event = try PostEventContent(privateKeyHex: privateKeyHex, draft: draft).event
     #expect(FeedItem(textNoteEvent: event).isSensitiveContent)
 
-    let cachedSummary = PersistedTextNoteSummary(
+    // A row SwiftData cached before the event store, stored unmarked.
+    let cachedNote = RTextNote(
       eventId: event.id,
       publicKey: event.publicKey,
       content: event.content,
       createdAt: Date(),
-      hashtags: ["nsfw"],
-      isSensitiveContent: false
+      isSensitiveContent: false,
+      taggedHashtagsText: "nsfw"
     )
-    #expect(FeedItem(summary: cachedSummary).isSensitiveContent)
-    #expect(cachedSummary.isSensitiveContent)
+    #expect(FeedItem(textNote: cachedNote).isSensitiveContent)
   }
 
   @Test func bundledLegalDocumentsAreCompleteAndUseSecurePublicURLs() throws {

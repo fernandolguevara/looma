@@ -72,6 +72,31 @@ final class RelayEventIngester: @unchecked Sendable {
     await enqueueWrite(takePending())?.value
   }
 
+  /// Empties the event store, for Wipe Local Data: what was waiting is
+  /// dropped, writes already taken finish first, and ids seen before can be
+  /// stored again. Returns once the store is empty.
+  func removeAll() async {
+    let removal: Task<Void, Never> = lock.withLock {
+      pending.removeAll()
+      recentIDs.removeAll()
+      recentOrder.removeAll()
+      isFlushScheduled = false
+      let previous = lastWrite
+      let store = store
+      let removal = Task.detached(priority: .utility) {
+        await previous?.value
+        do {
+          try await store.removeAll()
+        } catch {
+          print("[EventStore] Could not empty the store: \(error)")
+        }
+      }
+      lastWrite = removal
+      return removal
+    }
+    await removal.value
+  }
+
   /// Calls `observer` on the main thread with the events each write added
   /// to the store, in the order they were written.
   @discardableResult

@@ -247,6 +247,40 @@ final class NostrEventStoreTests: XCTestCase {
     XCTAssertEqual(laterReports.ids, [])
   }
 
+  func testLightReadsReturnIdsKeysAndTagsWithoutTheEvents() async throws {
+    let store = try store()
+    let older = try event(alice, kind: 1, tags: [EventTag(id: "t", otherInformation: "Nostr")], content: "a", at: 100)
+    let newer = try event(bob, kind: 1, tags: [EventTag(id: "t", otherInformation: "swift")], content: "b", at: 200)
+    let repost = try event(bob, kind: 6, tags: [
+      EventTag(id: "e", otherInformation: older.id),
+      EventTag(id: "p", otherInformation: older.publicKey),
+    ], at: 300)
+    try await store.insert([older, newer, repost])
+
+    XCTAssertEqual(store.recentEventSummariesNow(kinds: [1], limit: 10).map(\.id), [newer.id, older.id])
+    XCTAssertEqual(
+      store.recentEventSummariesNow(kinds: [1], authors: [older.publicKey.uppercased()], limit: 10).map(\.id),
+      [older.id]
+    )
+    XCTAssertEqual(store.recentEventSummariesNow(kinds: [1], authors: [], limit: 10), [])
+
+    // The limit counts notes, not tags: only the newest note's hashtag.
+    let tags = store.recentTagValuesNow(name: "t", kinds: [1], limit: 1)
+    XCTAssertEqual(tags.map(\.eventID), [newer.id])
+    XCTAssertEqual(tags.map(\.value), ["swift"])
+    XCTAssertEqual(
+      store.recentTagValuesNow(name: "p", kinds: [6], limit: 10).map(\.value),
+      [older.publicKey]
+    )
+
+    let hasNote = await store.hasEvent(id: older.id, kind: 1)
+    let hasRepost = await store.hasEvent(id: older.id, kind: 6)
+    let hasMissing = await store.hasEvent(id: "missing", kind: 1)
+    XCTAssertTrue(hasNote)
+    XCTAssertFalse(hasRepost)
+    XCTAssertFalse(hasMissing)
+  }
+
   func testVerifierRemembersSignaturesButStillChecksTheContent() throws {
     let verifier = NostrEventVerifier()
     let note = try event(alice, kind: 1, content: "signed", at: 100)

@@ -2454,8 +2454,14 @@ final class FeedEventSupplementStore: ObservableObject {
 
   private var modelContainer: ModelContainer?
   private weak var nostrData: NostrData?
-  private var textNoteObserverID: UUID?
   private var storeObserverID: UUID?
+  /// Reposts and replies from the event store for `storedEngagementIDs`. It
+  /// is read asynchronously, so the main thread never waits for the store;
+  /// `refresh` uses the last result and runs again when a new one differs.
+  private var storedEngagement = EventEngagementReader.Engagement()
+  private var storedEngagementIDs = Set<String>()
+  private var storedEngagementTask: Task<Void, Never>?
+  private var loadingStoredEngagementIDs: Set<String>?
   private var activityObserverID: UUID?
   private var profileObserverID: UUID?
   private var visibleItems: [FeedItem] = []
@@ -2470,11 +2476,6 @@ final class FeedEventSupplementStore: ObservableObject {
 
     self.modelContainer = modelContainer
     self.nostrData = nostrData
-    textNoteObserverID = nostrData.observePersistedTextNotes { [weak self] summaries in
-      Task { @MainActor in
-        self?.refreshIfAffected(by: summaries)
-      }
-    }
     storeObserverID = RelayEventIngester.shared.observeStoredEvents { [weak self] events in
       self?.refreshIfAffected(byStored: events)
     }
@@ -2526,24 +2527,27 @@ final class FeedEventSupplementStore: ObservableObject {
     return (visibleItems + cachedItems).filter { seen.insert($0.id).inserted }
   }
 
-  private func refreshIfAffected(by summaries: [PersistedTextNoteSummary]) {
-    let targetEventIDs = Set(presentedItems.map(\.eventId))
-    guard summaries.contains(where: { summary in
-      targetEventIDs.contains(summary.eventId)
-        || summary.replyEventId.map(targetEventIDs.contains) == true
-    }) else {
-      return
-    }
-    refresh()
-  }
-
   /// Reposts and replies the event store just added for a presented note.
   private func refreshIfAffected(byStored events: [Event]) {
-    guard EventEngagementReader.touches(events, eventIDs: Set(presentedItems.map(\.eventId)))
-    else {
-      return
+    let eventIDs = Set(presentedItems.map(\.eventId))
+    guard EventEngagementReader.touches(events, eventIDs: eventIDs) else { return }
+    loadStoredEngagement(for: eventIDs)
+  }
+
+  /// Reads the store's reposts and replies for these notes off the main
+  /// thread; supplements are rebuilt only when the answer changed.
+  private func loadStoredEngagement(for eventIDs: Set<String>) {
+    storedEngagementTask?.cancel()
+    loadingStoredEngagementIDs = eventIDs
+    storedEngagementTask = Task { [weak self] in
+      let engagement = await EventEngagementReader.engagement(for: eventIDs)
+      guard !Task.isCancelled, let self else { return }
+      self.loadingStoredEngagementIDs = nil
+      self.storedEngagementIDs = eventIDs
+      guard engagement != self.storedEngagement else { return }
+      self.storedEngagement = engagement
+      self.refresh()
     }
-    refresh()
   }
 
   private func refreshIfAffected(by items: [ActivityItem]) {
@@ -2641,8 +2645,12 @@ final class FeedEventSupplementStore: ObservableObject {
       in: context
     )
     // Reposts and replies from the event store, merged with the older rows
-    // only SwiftData still holds.
-    let storedEngagement = EventEngagementReader.engagement(for: targetEventIDs)
+    // only SwiftData still holds. A newly presented note is read in the
+    // background and shown with its store counts once they arrive.
+    let storedEngagement = storedEngagement
+    if targetEventIDs != storedEngagementIDs, targetEventIDs != loadingStoredEngagementIDs {
+      loadStoredEngagement(for: targetEventIDs)
+    }
     let textRepliesByEventID = fetchTextReplies(
       for: targetEventIDs,
       in: context
@@ -2885,18 +2893,15 @@ final class FeedEventSupplementStore: ObservableObject {
 
   deinit {
     let nostrData = nostrData
-    let textNoteObserverID = textNoteObserverID
     let activityObserverID = activityObserverID
     let profileObserverID = profileObserverID
     let profileMetadataRequests = profileMetadataRequests
     if let storeObserverID {
       RelayEventIngester.shared.removeObserver(storeObserverID)
     }
+    storedEngagementTask?.cancel()
 
     Task { @MainActor in
-      if let textNoteObserverID {
-        nostrData?.removePersistedTextNoteObserver(textNoteObserverID)
-      }
       if let activityObserverID {
         nostrData?.removePersistedActivityObserver(activityObserverID)
       }

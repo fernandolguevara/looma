@@ -196,4 +196,37 @@ final class FeedStoreReaderTests: XCTestCase {
     XCTAssertEqual(row.content, "the note")
     XCTAssertEqual(row.repost?.publicKey, repost.publicKey)
   }
+
+  @MainActor
+  func testHashtagSuggestionsCountStoredNotesThenOlderSwiftDataOnes() async throws {
+    let schema = Schema([RTextNote.self, RRepost.self, RUserProfile.self])
+    let container = try ModelContainer(
+      for: schema, configurations: [ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)]
+    )
+    let store = try NostrEventStore(writer: DatabaseQueue())
+    let first = try event(alice, kind: 1, tags: [
+      EventTag(id: "t", otherInformation: "#Nostr"),
+      EventTag(id: "t", otherInformation: "nostr"),
+    ], content: "first", at: 200)
+    let second = try event(bob, kind: 1, tags: [EventTag(id: "t", otherInformation: "nostr")], content: "second", at: 210)
+    try await store.insert([first, second])
+    let context = ModelContext(container)
+    context.insert(RTextNote(
+      eventId: "legacy", publicKey: try publicKey(carol), content: "old",
+      createdAt: Date(timeIntervalSince1970: 50), taggedHashtagsText: "nostr swiftui"
+    ))
+    context.insert(RTextNote(
+      eventId: first.id, publicKey: first.publicKey, content: "first",
+      createdAt: Date(timeIntervalSince1970: 200), taggedHashtagsText: "nostr"
+    ))
+    try context.save()
+
+    let counts = HashtagCompletion.cachedCounts(in: context, noteLimit: 10, store: store)
+    XCTAssertEqual(counts["nostr"], 3, "Once per note, and the note both stores hold counts once")
+    XCTAssertEqual(counts["swiftui"], 1)
+
+    let storeOnly = HashtagCompletion.cachedCounts(in: context, noteLimit: 2, store: store)
+    XCTAssertEqual(storeOnly["nostr"], 2, "A store that fills the limit leaves SwiftData out")
+    XCTAssertNil(storeOnly["swiftui"])
+  }
 }

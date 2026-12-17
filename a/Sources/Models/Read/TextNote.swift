@@ -4,71 +4,6 @@ import Foundation
 import NostrKit
 import SwiftData
 
-struct PersistedTextNoteSummary: Hashable, Sendable {
-  enum Origin: Hashable, Sendable {
-    case historicalRelay
-    case liveRelay
-    case localPublish
-  }
-
-  let id: String
-  let eventId: String
-  let publicKey: String
-  let content: String
-  let createdAt: Date
-  let eventCreatedAt: Date
-  let replyEventId: String?
-  let hashtags: [String]
-  let isSensitiveContent: Bool
-  let sensitiveContentReason: String
-  let origin: Origin
-  let repost: FeedRepost?
-  /// A kind 6 repost whose original note has not been resolved yet. Keeping
-  /// the typed reference lets the visible row finish the lookup lazily under
-  /// the selected account's external-relay privacy policy.
-  let unresolvedRepostReference: NostrEventReference?
-  /// The note's `e` tags, so a row built from this summary keeps its reply
-  /// context (the answered note's author and relay hint).
-  let eventTags: [NostrTag]
-
-  var actorPublicKey: String {
-    repost?.publicKey ?? publicKey
-  }
-
-  init(
-    id: String? = nil,
-    eventId: String,
-    publicKey: String,
-    content: String,
-    createdAt: Date,
-    eventCreatedAt: Date? = nil,
-    replyEventId: String? = nil,
-    hashtags: [String] = [],
-    isSensitiveContent: Bool = false,
-    sensitiveContentReason: String = "",
-    origin: Origin = .historicalRelay,
-    repost: FeedRepost? = nil,
-    unresolvedRepostReference: NostrEventReference? = nil,
-    eventTags: [NostrTag] = []
-  ) {
-    self.id = id ?? eventId
-    self.eventId = eventId
-    self.publicKey = publicKey
-    self.content = content
-    self.createdAt = createdAt
-    self.eventCreatedAt = eventCreatedAt ?? createdAt
-    self.replyEventId = replyEventId
-    self.hashtags = hashtags
-    self.isSensitiveContent = isSensitiveContent
-      || ContentSafetyPolicy.hasSensitiveHashtag(hashtags)
-    self.sensitiveContentReason = sensitiveContentReason
-    self.origin = origin
-    self.repost = repost
-    self.unresolvedRepostReference = unresolvedRepostReference
-    self.eventTags = eventTags
-  }
-}
-
 enum TextNoteFeedPolicy {
   static let maximumFutureSkew: TimeInterval = 5 * 60
 
@@ -372,11 +307,6 @@ enum TextNoteFeedScope: Equatable {
   func matches(_ note: RTextNote) -> Bool {
     matches(publicKey: note.publicKey, content: note.content)
       || matches(hashtags: note.taggedHashtags)
-  }
-
-  func matches(_ summary: PersistedTextNoteSummary) -> Bool {
-    matches(actorPublicKey: summary.actorPublicKey, contentPublicKey: summary.publicKey, content: summary.content)
-      || matches(hashtags: summary.hashtags)
   }
 
   func matches(_ event: Event) -> Bool {
@@ -1057,26 +987,6 @@ struct FeedItem: Identifiable, Hashable, Sendable {
     )
   }
 
-  init(summary: PersistedTextNoteSummary) {
-    self.init(
-      id: summary.id,
-      eventId: summary.eventId,
-      pubkey: summary.publicKey,
-      createdAt: summary.createdAt,
-      eventCreatedAt: summary.eventCreatedAt,
-      createdAtTimestamp: Int64(summary.createdAt.timeIntervalSince1970),
-      content: summary.content,
-      tags: summary.hashtags.map { NostrTag(id: "t", values: [$0]) } + summary.eventTags,
-      replyTo: summary.replyEventId,
-      rootEventId: nil,
-      hashtags: summary.hashtags,
-      isSensitiveContent: summary.isSensitiveContent,
-      sensitiveContentReason: summary.sensitiveContentReason,
-      repost: summary.repost,
-      unresolvedRepostReference: summary.unresolvedRepostReference
-    )
-  }
-
   var sensitiveContentLabel: String {
     let trimmedReason = sensitiveContentReason.trimmingCharacters(in: .whitespacesAndNewlines)
     return trimmedReason.isEmpty ? "Sensitive content" : trimmedReason
@@ -1161,6 +1071,9 @@ extension TextNoteFeedScope {
 }
 
 // MARK: Event data module (temporal text note)
+/// A note SwiftData cached before the event store existed. Nothing writes
+/// these anymore: feeds, threads and lookups read them only as older history,
+/// and local-relay stage 7 removes them.
 @Model
 class RTextNote {
   @Attribute(.unique) var eventId: String
@@ -1174,12 +1087,12 @@ class RTextNote {
   var replyEventId: String = ""
   var isSensitiveContent: Bool = false
   var sensitiveContentReason: String = ""
+  /// No longer written; kept so existing stores open without a migration.
   var lastProfileFetchDate: Date?
   var taggedHashtagsText: String = ""
   /// The note's `e` tags as JSON (`[[name, value...]]`): the reply context of a
   /// row read from the cache needs the answered note's author and relay hint,
-  /// which the ids above do not keep. Empty for rows stored before it existed,
-  /// until the note arrives again (`backfillEventTags`).
+  /// which the ids above do not keep. Empty for rows stored before it existed.
   var eventTagsJSON: String = ""
 
   init(
@@ -1226,12 +1139,6 @@ class RTextNote {
       guard let name = array.first else { return nil }
       return NostrTag(id: name, values: Array(array.dropFirst()))
     }
-  }
-
-  /// Stores the `e` tags of a note saved before they were kept.
-  func backfillEventTags(from event: Event) {
-    guard eventTagsJSON.isEmpty else { return }
-    eventTagsJSON = Self.eventTagsJSON(from: event)
   }
 
   var taggedHashtags: [String] {
@@ -1304,6 +1211,8 @@ class RTextNote {
   }
 }
 
+/// A repost SwiftData cached before the event store existed; read only as
+/// older history, like `RTextNote`.
 @Model
 class RRepost {
   @Attribute(.unique) var eventId: String
@@ -1357,49 +1266,6 @@ class TextNoteVM: ObservableObject {
 }
 
 extension RTextNote {
-  static func create(with event: Event) -> RTextNote {
-    let sensitiveWarning = contentWarning(from: event)
-    let replyTargets = replyTargets(from: event)
-    return RTextNote(
-      eventId: event.id,
-      publicKey: event.publicKey,
-      content: event.content,
-      createdAt: Date(timeIntervalSince1970: Double(event.createdAt.timestamp)),
-      rootEventId: replyTargets.root,
-      replyEventId: replyTargets.reply,
-      isSensitiveContent: sensitiveWarning.isSensitive,
-      sensitiveContentReason: sensitiveWarning.reason,
-      taggedHashtagsText: hashtags(from: event).joined(separator: " "),
-      eventTagsJSON: eventTagsJSON(from: event)
-    )
-  }
-
-  static func eventTagsJSON(from event: Event) -> String {
-    let arrays = event.tags
-      .filter { $0.id.lowercased() == "e" }
-      .map { [$0.id] + $0.otherInformation }
-    guard !arrays.isEmpty,
-      let data = try? JSONEncoder().encode(arrays),
-      let json = String(data: data, encoding: .utf8)
-    else {
-      return ""
-    }
-    return json
-  }
-
-  static func hashtags(from event: Event) -> [String] {
-    event.tags
-      .filter { $0.id.lowercased() == "t" }
-      .compactMap { $0.otherInformation.first?.lowercased() }
-      .map { String($0.drop(while: { $0 == "#" })) }
-      .filter { !$0.isEmpty }
-      .uniqued()
-  }
-
-  private static func contentWarning(from event: Event) -> (isSensitive: Bool, reason: String) {
-    ContentSafetyPolicy.contentWarning(from: event.tags.map(NostrTag.init(eventTag:)))
-  }
-
   /// The note an event answers directly and the root of its thread (NIP-10
   /// markers, positional `e` tags otherwise); empty when it answers nothing.
   static func replyTargets(from event: Event) -> (root: String, reply: String) {
@@ -1431,21 +1297,6 @@ extension RTextNote {
 }
 
 extension RRepost {
-  static func create(with event: Event, targetTextNote: RTextNote? = nil) -> RRepost? {
-    guard let targetEventId = targetEventID(from: event) else { return nil }
-    let targetPublicKey = targetPublicKey(from: event) ?? targetTextNote?.publicKey ?? ""
-    guard !targetPublicKey.isEmpty else { return nil }
-
-    return RRepost(
-      eventId: event.id,
-      publicKey: event.publicKey,
-      createdAt: Date(timeIntervalSince1970: Double(event.createdAt.timestamp)),
-      targetEventId: targetEventId,
-      targetPublicKey: targetPublicKey,
-      targetTextNote: targetTextNote
-    )
-  }
-
   static func targetEventID(from event: Event) -> String? {
     event.tags.first { $0.id.lowercased() == "e" }?.otherInformation.first
   }

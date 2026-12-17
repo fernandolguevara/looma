@@ -281,8 +281,10 @@ Each stage ships on its own and keeps the app working.
    people's events 30 days, and serves quote, reply-parent and repost lookups
    and thread caches. Cached feed pages (Home and profiles) read it,
    merged with SwiftData rows from the same span of time, and new feed rows
-   are announced by the store, not by SwiftData. Next: stop writing feed rows
-   to SwiftData.)*
+   are announced by the store, not by SwiftData. Card counts, note lookups,
+   thread summaries, notifications, profile search and hashtag suggestions
+   read the store first. Notes and reposts are no longer written to SwiftData;
+   its older rows are read as history until stage 7.)*
 4. **Profiles and lists.** Kind 0, kind 3, relay lists; follow changes merge
    three ways.
 5. **Direct messages.**

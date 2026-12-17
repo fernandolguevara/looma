@@ -35,16 +35,18 @@ enum EventEngagementReader {
   /// busy note cannot hold up the screen that asked.
   static let maximumEvents = 2_000
 
+  /// Read asynchronously, so the screen asking never waits on the store's
+  /// connections while background work holds them.
   static func engagement(
     for eventIDs: Set<String>,
     store: NostrEventStore = .shared
-  ) -> Engagement {
+  ) async -> Engagement {
     guard !eventIDs.isEmpty else { return Engagement() }
-    let events = store.eventsNow(matching: StoreFilter(
+    let events = (try? await store.events(matching: StoreFilter(
       kinds: [1, 6],
       tags: ["e": Array(eventIDs)],
       limit: maximumEvents
-    ))
+    ))) ?? []
     return engagement(in: events, for: eventIDs)
   }
 
@@ -84,7 +86,8 @@ enum EventEngagementReader {
 }
 
 /// Reposts and replies the event store holds for one note, read again only
-/// when the store adds an event that reposts or answers it.
+/// when the store adds an event that reposts or answers it. Reads are
+/// asynchronous: the card shows what it had until the answer arrives.
 @MainActor
 final class StoredEngagementModel: ObservableObject {
   @Published private(set) var engagement = EventEngagementReader.Engagement()
@@ -93,6 +96,8 @@ final class StoredEngagementModel: ObservableObject {
   private let ingester: RelayEventIngester
   private var eventID: String?
   private var observerID: UUID?
+  /// The read in flight, if any; tests wait on it.
+  private(set) var pendingRead: Task<Void, Never>?
 
   init(store: NostrEventStore = .shared, ingester: RelayEventIngester = .shared) {
     self.store = store
@@ -102,6 +107,7 @@ final class StoredEngagementModel: ObservableObject {
   func track(_ eventID: String) {
     guard self.eventID != eventID else { return }
     self.eventID = eventID
+    engagement = EventEngagementReader.Engagement()
     if observerID == nil {
       observerID = ingester.observeStoredEvents { [weak self] events in
         self?.receive(events)
@@ -117,13 +123,19 @@ final class StoredEngagementModel: ObservableObject {
 
   private func reload() {
     guard let eventID else { return }
-    let next = EventEngagementReader.engagement(for: [eventID], store: store)
-    if next != engagement {
-      engagement = next
+    pendingRead?.cancel()
+    let store = store
+    pendingRead = Task { [weak self] in
+      let next = await EventEngagementReader.engagement(for: [eventID], store: store)
+      guard !Task.isCancelled, let self, self.eventID == eventID else { return }
+      if next != self.engagement {
+        self.engagement = next
+      }
     }
   }
 
   deinit {
+    pendingRead?.cancel()
     if let observerID {
       ingester.removeObserver(observerID)
     }

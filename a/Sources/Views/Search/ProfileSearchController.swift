@@ -1,5 +1,6 @@
 // a
 
+import NostrKit
 import SwiftData
 import SwiftUI
 
@@ -523,6 +524,13 @@ final class ProfileSearchController {
     return scores
   }
 
+  private struct RecentNote {
+    let eventID: String
+    let publicKey: String
+    let content: String
+    let createdAt: Int64
+  }
+
   private struct PostSignals {
     var likeScores: [String: Int] = [:]
     var watcherMatches = Set<String>()
@@ -537,7 +545,24 @@ final class ProfileSearchController {
       sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
     )
     noteDescriptor.fetchLimit = 220
-    let notes = (try? modelContext.fetch(noteDescriptor)) ?? []
+    // The newest notes: the event store's, plus older ones only SwiftData holds.
+    let storedNotes = NostrEventStore.shared
+      .eventsNow(matching: StoreFilter(kinds: [1], limit: 220))
+      .map { RecentNote(eventID: $0.id, publicKey: $0.publicKey, content: $0.content, createdAt: Int64($0.createdAt.timestamp)) }
+    let storedIDs = Set(storedNotes.map(\.eventID))
+    let legacyNotes = ((try? modelContext.fetch(noteDescriptor)) ?? [])
+      .filter { !storedIDs.contains($0.eventId) }
+      .map {
+        RecentNote(
+          eventID: $0.eventId,
+          publicKey: $0.publicKey,
+          content: $0.content,
+          createdAt: Int64($0.createdAt.timeIntervalSince1970)
+        )
+      }
+    let notes = (storedNotes + legacyNotes)
+      .sorted { $0.createdAt > $1.createdAt }
+      .prefix(220)
 
     var likeScoresByEventID: [String: Int] = [:]
     var reactionDescriptor = FetchDescriptor<RReaction>(
@@ -552,7 +577,7 @@ final class ProfileSearchController {
     var signals = PostSignals()
 
     for note in notes where TextNoteFeedPolicy.accepts(content: note.content) {
-      signals.likeScores[note.publicKey, default: 0] += likeScoresByEventID[note.eventId, default: 0]
+      signals.likeScores[note.publicKey, default: 0] += likeScoresByEventID[note.eventID, default: 0]
 
       let normalizedContent = note.content.lowercased()
       if watcherTerms.contains(where: { normalizedContent.contains($0) }) {

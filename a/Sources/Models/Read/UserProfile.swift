@@ -463,6 +463,13 @@ actor ProfileCacheMaintenance {
       protectedKeys.insert(repost.targetPublicKey)
     }
 
+    // The same from the event store: authors of its newest notes and reposts,
+    // and the authors those reposts point at.
+    let store = NostrEventStore.shared
+    protectedKeys.formUnion(store.recentEventSummariesNow(kinds: [1], limit: 2_000).map(\.pubkey))
+    protectedKeys.formUnion(store.recentEventSummariesNow(kinds: [6], limit: 1_000).map(\.pubkey))
+    protectedKeys.formUnion(store.recentTagValuesNow(name: "p", kinds: [6], limit: 1_000).map(\.value))
+
     var reactionDescriptor = FetchDescriptor<RReaction>(
       sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
     )

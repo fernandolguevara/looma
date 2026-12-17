@@ -997,19 +997,19 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
       return item
     }
 
-    if target.focused.nostrKind == 1 {
-      let context = ModelContext(nostrData.modelContainer)
-      var descriptor = FetchDescriptor<RTextNote>(
-        predicate: #Predicate { $0.eventId == eventID }
-      )
-      descriptor.fetchLimit = 1
-      if let note = try? context.fetch(descriptor).first {
-        return ThreadItem(textNote: note)
-      }
+    // Any event the app has seen and verified, from the feed or elsewhere.
+    if let item = NostrEventStore.shared.eventNow(id: eventID).flatMap(ThreadItem.init(event:)) {
+      return item
     }
 
-    // Any event the app has seen and verified, from the feed or elsewhere.
-    return NostrEventStore.shared.eventNow(id: eventID).flatMap(ThreadItem.init(event:))
+    // A note cached before the event store existed.
+    guard target.focused.nostrKind == 1 else { return nil }
+    let context = ModelContext(nostrData.modelContainer)
+    var descriptor = FetchDescriptor<RTextNote>(
+      predicate: #Predicate { $0.eventId == eventID }
+    )
+    descriptor.fetchLimit = 1
+    return (try? context.fetch(descriptor).first).map(ThreadItem.init(textNote:))
   }
 
   func cachedReplies(for target: ThreadTarget, limit: Int) -> [ThreadItem] {
@@ -1102,6 +1102,30 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
       }
     }
 
+    // Direct replies the event store holds; the same reply from both stores
+    // counts once.
+    if !noteParentIDs.isEmpty {
+      let storedReplies = NostrEventStore.shared.eventsNow(matching: StoreFilter(
+        kinds: [1],
+        tags: ["e": Array(noteParentIDs)],
+        limit: Self.maximumSummarizedReplies
+      ))
+      for note in storedReplies {
+        let parentID = RTextNote.replyTargets(from: note).reply
+        guard noteParentIDs.contains(parentID) else { continue }
+        stored.append(
+          ThreadStoredReply(
+            parentKey: "e:\(parentID)",
+            reply: ThreadReplyStub(
+              id: note.id,
+              publicKey: note.publicKey,
+              createdAt: Date(timeIntervalSince1970: TimeInterval(note.createdAt.timestamp))
+            )
+          )
+        )
+      }
+    }
+
     return Self.replySummaries(for: replies, stored: stored)
   }
 
@@ -1125,9 +1149,7 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
   @MainActor func persistPublishedEvent(_ event: Event) -> ThreadItem? {
     guard let item = ThreadItem(event: event) else { return nil }
     persist([item])
-    if event.kind.integerValue == 1 {
-      _ = nostrData.persistPublishedTextNote(event)
-    }
+    nostrData.storeAcceptedEvent(event)
     return item
   }
 
