@@ -34,6 +34,38 @@ final class HomeFeedBackpressureTests: XCTestCase {
     )
   }
 
+  func testFollowChangeAsksWhenOnlySomeRelaysReturnTheFollowList() {
+    func result(answered: Int, of requested: Int) -> NIP02FollowListFetchResult {
+      NIP02FollowListFetchResult(
+        didCompleteAllRelays: answered == requested,
+        snapshot: nil,
+        completedRelayCount: answered,
+        requestedRelayCount: requested
+      )
+    }
+
+    XCTAssertEqual(
+      FollowListReadDecision(result: result(answered: 3, of: 3), acceptsIncompleteRead: false),
+      .proceed
+    )
+    XCTAssertEqual(
+      FollowListReadDecision(result: result(answered: 2, of: 3), acceptsIncompleteRead: false),
+      .needsConfirmation(answeredRelayCount: 2, requestedRelayCount: 3)
+    )
+    // Confirmed by the person: build on what the answering relays returned.
+    XCTAssertEqual(
+      FollowListReadDecision(result: result(answered: 2, of: 3), acceptsIncompleteRead: true),
+      .proceed
+    )
+    // Nothing to build on, confirmed or not.
+    for accepts in [false, true] {
+      XCTAssertEqual(
+        FollowListReadDecision(result: result(answered: 0, of: 3), acceptsIncompleteRead: accepts),
+        .unavailable
+      )
+    }
+  }
+
   func testAuthorOutboxGroupsAuthorsByRelayAndExcludesConfiguredRelays() throws {
     let alice = String(repeating: "a", count: 64)
     let bob = String(repeating: "b", count: 64)
@@ -393,6 +425,60 @@ final class HomeFeedBackpressureTests: XCTestCase {
     let item = FeedItem(summary: summary)
     XCTAssertTrue(item.isReply)
     XCTAssertFalse(item.isEligibleForFeed)
+  }
+
+  @MainActor
+  func testStoredNotesKeepTheReplyContextOfTheirParent() throws {
+    let schema = Schema([RTextNote.self, RRepost.self, RUserProfile.self])
+    let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
+    let container = try ModelContainer(for: schema, configurations: [configuration])
+    let parent = String(repeating: "b", count: 64)
+    let parentAuthor = String(repeating: "c", count: 64)
+    let hint = "wss://relay.example.com"
+    let object: [String: Any] = [
+      "id": String(repeating: "e", count: 64),
+      "pubkey": String(repeating: "d", count: 64),
+      "created_at": 1_700_000_000,
+      "kind": 1,
+      "tags": [["e", parent, hint, "reply", parentAuthor], ["p", parentAuthor], ["t", "nostr"]],
+      "content": "Same",
+      "sig": String(repeating: "0", count: 128),
+    ]
+    let event = try JSONDecoder().decode(
+      Event.self,
+      from: JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+    )
+
+    // Through the store and back: the answered note keeps its author and hint.
+    let context = ModelContext(container)
+    context.insert(RTextNote.create(with: event))
+    try context.save()
+    let eventID = event.id
+    let stored = try XCTUnwrap(
+      ModelContext(container).fetch(
+        FetchDescriptor<RTextNote>(predicate: #Predicate { $0.eventId == eventID })
+      ).first
+    )
+    XCTAssertEqual(stored.eventTags, [NostrTag(id: "e", values: [parent, hint, "reply", parentAuthor])])
+    let reference = ThreadReplyContext(feedItem: FeedItem(textNote: stored))?.parentEventReference
+    XCTAssertEqual(reference?.id, parent)
+    XCTAssertEqual(reference?.publicKey, parentAuthor)
+    XCTAssertEqual(reference?.relayHints, [hint])
+
+    // A note stored before its tags were kept gets them when it arrives again.
+    let older = RTextNote(
+      eventId: "older",
+      publicKey: event.publicKey,
+      content: "Same",
+      createdAt: Date(),
+      replyEventId: parent
+    )
+    XCTAssertNil(ThreadReplyContext(feedItem: FeedItem(textNote: older))?.parentAuthorPublicKey)
+    older.backfillEventTags(from: event)
+    XCTAssertEqual(
+      ThreadReplyContext(feedItem: FeedItem(textNote: older))?.parentAuthorPublicKey,
+      parentAuthor
+    )
   }
 
   @MainActor

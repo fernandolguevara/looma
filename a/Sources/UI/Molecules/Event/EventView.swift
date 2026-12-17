@@ -134,8 +134,6 @@ enum EventViewLayout {
   /// The author above the text, everything at full width; the focused post of
   /// a thread.
   case threadFocus
-  /// Like the focused post, with feed spacing; chosen in Settings for feeds.
-  case fullWidth
 }
 
 enum EventCardLayoutMetrics {
@@ -147,6 +145,85 @@ enum EventCardLayoutMetrics {
   /// Where the content column starts: the author's name and the post's text
   /// begin here, and so does the repost line above them.
   static var contentLeadingInset: CGFloat { avatarColumnWidth + avatarContentSpacing }
+
+  /// The space above and below a card, and the height of the avatar's frame.
+  static let cardVerticalPadding: CGFloat = 2
+  static let avatarFrameHeight: CGFloat = 48
+  /// From the card's top: the avatar's center and the bottom of its circle.
+  static var avatarCenterY: CGFloat { cardVerticalPadding + avatarFrameHeight / 2 }
+  static var avatarCircleBottom: CGFloat { avatarCenterY + avatarSize / 2 }
+  /// From the card's leading edge: the avatar's center and its left side.
+  static var avatarCenterX: CGFloat { avatarColumnWidth / 2 }
+  static var avatarCircleLeading: CGFloat { avatarCenterX - avatarSize / 2 }
+}
+
+/// The line that joins a reply to the post it answers, Threads-style: it leaves
+/// the parent's avatar, runs down the avatar column and turns into the avatar of
+/// the reply, which sits one column in.
+private enum ReplyThreadMetrics {
+  static let lineWidth: CGFloat = 2
+  /// The space between the line's ends and an avatar.
+  static let avatarGap: CGFloat = 4
+  static let turnRadius: CGFloat = 12
+  /// Between the parent's actions and the reply.
+  static let spacing: CGFloat = 12
+  static let lineColor = Color(uiColor: .systemGray4)
+}
+
+/// The line under the parent's avatar, down to the end of the parent. Without
+/// an avatar (a status or approval card) it starts at the top.
+private struct ReplyThreadStem: View {
+  let startsBelowAvatar: Bool
+
+  var body: some View {
+    Rectangle()
+      .fill(ReplyThreadMetrics.lineColor)
+      .frame(width: ReplyThreadMetrics.lineWidth)
+      .frame(maxHeight: .infinity)
+      .padding(
+        .top,
+        startsBelowAvatar
+          ? EventCardLayoutMetrics.avatarCircleBottom + ReplyThreadMetrics.avatarGap
+          : 0
+      )
+      .padding(
+        .leading,
+        EventCardLayoutMetrics.avatarCenterX - ReplyThreadMetrics.lineWidth / 2
+      )
+      .accessibilityHidden(true)
+  }
+}
+
+/// The rest of the line, over the reply's leading space: down from the top,
+/// then a turn into the reply's avatar.
+private struct ReplyThreadElbow: Shape {
+  /// Where the line ends: just before the indented reply's avatar.
+  static var endX: CGFloat {
+    EventCardLayoutMetrics.contentLeadingInset + EventCardLayoutMetrics.avatarCircleLeading
+      - ReplyThreadMetrics.avatarGap
+  }
+
+  func path(in rect: CGRect) -> Path {
+    let x = EventCardLayoutMetrics.avatarCenterX
+    let y = EventCardLayoutMetrics.avatarCenterY
+    let radius = ReplyThreadMetrics.turnRadius
+    var path = Path()
+    path.move(to: CGPoint(x: x, y: 0))
+    path.addLine(to: CGPoint(x: x, y: y - radius))
+    path.addQuadCurve(to: CGPoint(x: x + radius, y: y), control: CGPoint(x: x, y: y))
+    path.addLine(to: CGPoint(x: Self.endX, y: y))
+    return path
+  }
+
+  static var line: some View {
+    ReplyThreadElbow()
+      .stroke(
+        ReplyThreadMetrics.lineColor,
+        style: StrokeStyle(lineWidth: ReplyThreadMetrics.lineWidth, lineCap: .round)
+      )
+      .frame(width: endX, height: EventCardLayoutMetrics.avatarCenterY + ReplyThreadMetrics.lineWidth)
+      .accessibilityHidden(true)
+  }
 }
 
 private enum EventPublicationTime {
@@ -233,7 +310,7 @@ private struct EventCardSurface<ActionsMenu: View, Content: View>: View {
       eventLayout
     }
     .frame(maxWidth: .infinity, alignment: .leading)
-    .padding(.vertical, 2)
+    .padding(.vertical, EventCardLayoutMetrics.cardVerticalPadding)
   }
 
   @ViewBuilder
@@ -250,8 +327,8 @@ private struct EventCardSurface<ActionsMenu: View, Content: View>: View {
         .frame(maxWidth: .infinity, alignment: .leading)
       }
 
-    case .threadFocus, .fullWidth:
-      VStack(alignment: .leading, spacing: layout == .threadFocus ? 12 : 8) {
+    case .threadFocus:
+      VStack(alignment: .leading, spacing: 12) {
         HStack(alignment: .top, spacing: EventCardLayoutMetrics.avatarContentSpacing) {
           avatarButton
           authorHeader
@@ -276,7 +353,10 @@ private struct EventCardSurface<ActionsMenu: View, Content: View>: View {
         )
           .allowsHitTesting(false)
       }
-      .frame(width: EventCardLayoutMetrics.avatarColumnWidth, height: 48)
+      .frame(
+        width: EventCardLayoutMetrics.avatarColumnWidth,
+        height: EventCardLayoutMetrics.avatarFrameHeight
+      )
       .contentShape(Circle())
     }
     .buttonStyle(.plain)
@@ -390,7 +470,7 @@ private struct EventCardSurface<ActionsMenu: View, Content: View>: View {
       }
     }
     // The legend lines up with the text, wherever the layout puts it.
-    .padding(.leading, layout == .fullWidth ? 0 : EventCardLayoutMetrics.contentLeadingInset)
+    .padding(.leading, EventCardLayoutMetrics.contentLeadingInset)
     .contentShape(Rectangle())
   }
 
@@ -682,27 +762,17 @@ struct FeedEventView: View, Equatable {
       )
   }
 
-  /// For a note that answers another: the answered note as a card, so the
-  /// reply reads in context. When the note already quotes its parent, or the
-  /// parent is not addressed by event id, a single "Replying to <name>" line
-  /// stands in, so the parent is never shown twice.
-  @ViewBuilder
-  private var replyContextView: some View {
-    if let context = event.replyContext {
-      if let parent = context.parentEventReference, !quotesNote(id: parent.id) {
-        EventReferencePreview(
-          reference: parent,
-          sourceEventID: event.id,
-          missingTitle: "Replied note not found.",
-          unavailableTitle: "Replied note unavailable.",
-          loadingTitle: "Loading replied note",
-          accessibilityNoun: "replied note",
-          replyContextTitle: context.answersNoteInThread ? "Replying in a thread" : "Replying to"
-        )
-      } else {
-        replyContextLine(context)
-      }
-    }
+  /// For a note that answers another, Threads-style: the answered note as a
+  /// full post above, this note one column in below it, joined by the thread
+  /// line. When the note already quotes its parent, or the parent is not
+  /// addressed by event id, a single "Replying to <name>" line stands in
+  /// instead, so the parent is never shown twice.
+  private var threadedReplyParent: NostrEventReference? {
+    guard event.repost == nil,
+      let parent = event.replyContext?.parentEventReference,
+      !quotesNote(id: parent.id)
+    else { return nil }
+    return parent
   }
 
   private func quotesNote(id: String) -> Bool {
@@ -785,10 +855,32 @@ struct FeedEventView: View, Equatable {
     return false
   }
 
+  @ViewBuilder
   private var cardSurface: some View {
+    if let parent = threadedReplyParent {
+      VStack(alignment: .leading, spacing: 0) {
+        EventReferencePreview(
+          reference: parent,
+          sourceEventID: event.id,
+          missingTitle: "Replied note not found.",
+          unavailableTitle: "Replied note unavailable.",
+          loadingTitle: "Loading replied note",
+          accessibilityNoun: "replied note",
+          role: .replyParent
+        )
+        eventSurface(showsReplyLine: false)
+          .padding(.leading, EventCardLayoutMetrics.contentLeadingInset)
+          .overlay(alignment: .topLeading) { ReplyThreadElbow.line }
+      }
+    } else {
+      eventSurface(showsReplyLine: true)
+    }
+  }
+
+  private func eventSurface(showsReplyLine: Bool) -> some View {
     EventCardSurface(
       event: event,
-      layout: coordinator.fullWidthFeedPosts ? .fullWidth : .standard,
+      layout: .standard,
       displayName: displayName,
       profileAvatarURL: profileAvatarURL,
       isAuthorNIP05Verified: isAuthorNIP05Verified,
@@ -803,7 +895,9 @@ struct FeedEventView: View, Equatable {
         eventActionsMenu
       },
       content: {
-        replyContextView
+        if showsReplyLine, let context = event.replyContext {
+          replyContextLine(context)
+        }
         eventContentAndActions
       }
     )
@@ -1207,19 +1301,15 @@ struct FeedEventView: View, Equatable {
   @ViewBuilder
   private var eventFooter: some View {
     VStack(alignment: .leading, spacing: 8) {
-      HStack(spacing: 0) {
+      HStack(spacing: EventActionMetrics.rowSpacing) {
         reactionControl
-          .frame(maxWidth: .infinity, alignment: .leading)
         commentControl
-          .frame(maxWidth: .infinity, alignment: .leading)
         repostControl
-          .frame(maxWidth: .infinity, alignment: .leading)
         if zapCount > 0 {
           zapReceiptIndicator
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
         shareControl
-          .frame(maxWidth: .infinity, alignment: .leading)
+        Spacer(minLength: 0)
       }
 
       if !zapSenders.isEmpty {
@@ -1317,16 +1407,7 @@ struct FeedEventView: View, Equatable {
   @ViewBuilder
   private var shareControl: some View {
     Button(action: openShareSheet) {
-      Image(systemName: "paperplane")
-        .font(.system(size: 17, weight: .semibold))
-        .foregroundColor(.primary)
-        .frame(
-          maxWidth: .infinity,
-          minHeight: 36,
-          maxHeight: 36,
-          alignment: isReelStyle ? .center : .leading
-        )
-        .contentShape(Rectangle())
+      EventShareIconLabel()
     }
     .buttonStyle(.plain)
     .accessibilityLabel("Share")
@@ -2078,36 +2159,20 @@ struct FeedEventView: View, Equatable {
     }
 
     let shouldFollow = !isFollowingAuthor
-    let relayUrls = nostrData.storedRelays.activeRelayAddresses.compactMap { URL(string: $0) }
-    guard !relayUrls.isEmpty else {
-      EfimerousManager.shared.showMessage("Select at least one relay")
-      return
-    }
-
     isPublishingFollow = true
     didOfferFollow = true
     Task { @MainActor in
       defer { isPublishingFollow = false }
-      guard let privateKeyHex = await keyManager.authorizedPrivateKey(for: .follow),
-        let currentUserPublicKey = privkey_to_pubkey(privkey: privateKeyHex),
-        currentUserPublicKey != event.pubkey
-      else {
-        return
-      }
-      do {
-        let result = try await NIP02FollowListCoordinator.shared.mutate(
-          ownerPublicKey: currentUserPublicKey,
-          targetPublicKey: event.pubkey,
-          shouldFollow: shouldFollow,
-          privateKeyHex: privateKeyHex,
-          relayURLs: relayUrls,
-          modelContainer: nostrData.modelContainer,
-          contentSafety: contentSafety
-        )
-        followStateOverride = result.isFollowing
-        EfimerousManager.shared.showMessage(result.isFollowing ? "Following" : "Unfollowed")
-      } catch {
-        EfimerousManager.shared.showMessage(error.localizedDescription)
+      if let isFollowing = await FollowListChange.publish(
+        targetPublicKey: event.pubkey,
+        shouldFollow: shouldFollow,
+        acceptsIncompleteRead: false,
+        keyManager: keyManager,
+        nostrData: nostrData,
+        contentSafety: contentSafety,
+        presenter: eventPresenter
+      ) {
+        followStateOverride = isFollowing
       }
     }
   }
@@ -2140,16 +2205,119 @@ final class FeedEventPresenter: ObservableObject {
   }
 
   @Published var sheet: Sheet?
+  /// A follow change that waits for the person: some relays did not return
+  /// their follow list.
+  @Published var followConfirmation: FollowConfirmation?
+}
+
+/// A follow or unfollow to confirm because only some relays returned the
+/// account's follow list. One that did not answer may hold a newer list.
+struct FollowConfirmation: Identifiable {
+  let id = UUID()
+  let targetPublicKey: String
+  let shouldFollow: Bool
+  let answeredRelayCount: Int
+  let requestedRelayCount: Int
+
+  var title: String { shouldFollow ? "Follow Anyway?" : "Unfollow Anyway?" }
+  var actionTitle: String { shouldFollow ? "Follow Anyway" : "Unfollow Anyway" }
+  var message: String {
+    let unanswered = requestedRelayCount - answeredRelayCount
+    return "\(unanswered) of \(requestedRelayCount) relays didn’t return your follow list. If one of them has a newer list, for example from another app, the changes in it will be lost."
+  }
+}
+
+/// Follows or unfollows an account from a feed row or a profile. When only
+/// some relays return the follow list, it asks through the presenter before
+/// building on what they returned.
+@MainActor
+enum FollowListChange {
+  /// The new follow state, or nil when nothing was published: no key, an
+  /// error (already shown), or a confirmation now waiting.
+  static func publish(
+    targetPublicKey: String,
+    shouldFollow: Bool,
+    acceptsIncompleteRead: Bool,
+    keyManager: KeyManager,
+    nostrData: NostrData,
+    contentSafety: ContentSafetyStore,
+    presenter: FeedEventPresenter
+  ) async -> Bool? {
+    let relayURLs = nostrData.storedRelays.activeRelayAddresses.compactMap(URL.init(string:))
+    guard !relayURLs.isEmpty else {
+      EfimerousManager.shared.showMessage("Select at least one relay")
+      return nil
+    }
+    guard let privateKeyHex = await keyManager.authorizedPrivateKey(for: .follow),
+      let ownerPublicKey = privkey_to_pubkey(privkey: privateKeyHex),
+      ownerPublicKey != targetPublicKey
+    else {
+      return nil
+    }
+
+    do {
+      let result = try await NIP02FollowListCoordinator.shared.mutate(
+        ownerPublicKey: ownerPublicKey,
+        targetPublicKey: targetPublicKey,
+        shouldFollow: shouldFollow,
+        privateKeyHex: privateKeyHex,
+        relayURLs: relayURLs,
+        acceptsIncompleteRead: acceptsIncompleteRead,
+        modelContainer: nostrData.modelContainer,
+        contentSafety: contentSafety
+      )
+      EfimerousManager.shared.showMessage(result.isFollowing ? "Following" : "Unfollowed")
+      return result.isFollowing
+    } catch FollowListMutationError.incompleteRead(let answered, let requested) {
+      presenter.followConfirmation = FollowConfirmation(
+        targetPublicKey: targetPublicKey,
+        shouldFollow: shouldFollow,
+        answeredRelayCount: answered,
+        requestedRelayCount: requested
+      )
+      return nil
+    } catch {
+      EfimerousManager.shared.showMessage(error.localizedDescription)
+      return nil
+    }
+  }
 }
 
 private struct FeedEventPresentations: ViewModifier {
   @ObservedObject var presenter: FeedEventPresenter
   @EnvironmentObject private var keyManager: KeyManager
   @EnvironmentObject private var navigation: AppNavigation
+  @EnvironmentObject private var nostrData: NostrData
+  @EnvironmentObject private var contentSafety: ContentSafetyStore
 
   func body(content: Content) -> some View {
     content
       .environmentObject(presenter)
+      .alert(
+        presenter.followConfirmation?.title ?? "",
+        isPresented: Binding(
+          get: { presenter.followConfirmation != nil },
+          set: { if !$0 { presenter.followConfirmation = nil } }
+        ),
+        presenting: presenter.followConfirmation
+      ) { confirmation in
+        Button(confirmation.actionTitle, role: confirmation.shouldFollow ? nil : .destructive) {
+          Task { @MainActor in
+            _ = await FollowListChange.publish(
+              targetPublicKey: confirmation.targetPublicKey,
+              shouldFollow: confirmation.shouldFollow,
+              acceptsIncompleteRead: true,
+              keyManager: keyManager,
+              nostrData: nostrData,
+              contentSafety: contentSafety,
+              presenter: presenter
+            )
+          }
+        }
+        Button("Cancel", role: .cancel) {}
+      } message: { confirmation in
+        Text(confirmation.message)
+      }
       .sheet(item: $presenter.sheet) { sheet in
         switch sheet {
         case .share(let event, let authorDisplayName, let authorAvatarURL):
@@ -2256,6 +2424,12 @@ struct EventView: View {
       layout: layout,
       onComment: onComment
     )
+  }
+
+  /// The note a feed reply answers, shown in full above the reply. Its own
+  /// reply context is not shown: only the direct parent appears in a feed.
+  init(replyParent item: FeedItem) {
+    self.init(event: EventViewModel(feedItem: item))
   }
 
   private init(
@@ -2681,19 +2855,15 @@ struct EventView: View {
   @ViewBuilder
   private var eventFooter: some View {
     VStack(alignment: .leading, spacing: 8) {
-      HStack(spacing: 0) {
+      HStack(spacing: EventActionMetrics.rowSpacing) {
         reactionControl
-          .frame(maxWidth: .infinity, alignment: .leading)
         commentControl
-          .frame(maxWidth: .infinity, alignment: .leading)
         repostControl
-          .frame(maxWidth: .infinity, alignment: .leading)
         if zapCount > 0 {
           zapReceiptIndicator
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
         shareControl
-          .frame(maxWidth: .infinity, alignment: .leading)
+        Spacer(minLength: 0)
       }
 
       if !zapSenders.isEmpty {
@@ -2798,16 +2968,7 @@ struct EventView: View {
   @ViewBuilder
   private var shareControl: some View {
     Button(action: openShareSheet) {
-      Image(systemName: "paperplane")
-        .font(.system(size: 17, weight: .semibold))
-        .foregroundColor(.primary)
-        .frame(
-          maxWidth: .infinity,
-          minHeight: 36,
-          maxHeight: 36,
-          alignment: .leading
-        )
-        .contentShape(Rectangle())
+      EventShareIconLabel()
     }
     .buttonStyle(.plain)
     .accessibilityLabel("Share")
@@ -3744,6 +3905,70 @@ private struct ZapSendersSheet: View {
   }
 }
 
+/// The size and spacing of a post's actions. In a row (feeds, threads) they sit
+/// together from the leading edge, Threads-style: a small icon, its count
+/// beside it, a fixed gap to the next. In the reel's column they keep their
+/// larger, centered form.
+enum EventActionMetrics {
+  static let rowIconSize: CGFloat = 15
+  static let rowIconWeight: Font.Weight = .medium
+  static let rowCountFont: Font = .footnote
+  static let iconFrame: CGFloat = 22
+  static let iconCountSpacing: CGFloat = 4
+  /// Between one action and the next in a row.
+  static let rowSpacing: CGFloat = 18
+  /// The tappable height of an action in a row.
+  static let rowHeight: CGFloat = 36
+
+  static let columnIconSize: CGFloat = 17
+  static let columnIconFrame: CGFloat = 24
+  static let columnHeight: CGFloat = 44
+
+  static func iconFont(_ axis: EventActionLabelAxis) -> Font {
+    axis == .vertical
+      ? .system(size: columnIconSize, weight: .semibold)
+      : .system(size: rowIconSize, weight: rowIconWeight)
+  }
+
+  static func countFont(_ axis: EventActionLabelAxis) -> Font {
+    axis == .vertical ? .caption.weight(.semibold) : rowCountFont
+  }
+
+  static func iconFrameSize(_ axis: EventActionLabelAxis) -> CGFloat {
+    axis == .vertical ? columnIconFrame : iconFrame
+  }
+}
+
+private extension View {
+  /// The tappable frame of one action: its own width in a row, the column's
+  /// width in the reel.
+  func eventActionFrame(_ axis: EventActionLabelAxis) -> some View {
+    frame(
+      maxWidth: axis == .vertical ? .infinity : nil,
+      minHeight: axis == .vertical ? EventActionMetrics.columnHeight : EventActionMetrics.rowHeight,
+      maxHeight: axis == .vertical ? nil : EventActionMetrics.rowHeight,
+      alignment: axis == .vertical ? .center : .leading
+    )
+    .contentShape(Rectangle())
+  }
+}
+
+private struct EventShareIconLabel: View {
+  @Environment(\.eventActionLabelAxis) private var axis
+
+  var body: some View {
+    Image(systemName: "paperplane")
+      .font(EventActionMetrics.iconFont(axis))
+      .foregroundStyle(Color.primary)
+      .frame(
+        width: EventActionMetrics.iconFrameSize(axis),
+        height: EventActionMetrics.iconFrameSize(axis)
+      )
+      .offset(y: 1)
+      .eventActionFrame(axis)
+  }
+}
+
 private struct EventCountIconLabel: View {
   let systemImage: String
   let activeSystemImage: String
@@ -3757,36 +3982,33 @@ private struct EventCountIconLabel: View {
   var body: some View {
     let layout = axis == .vertical
       ? AnyLayout(VStackLayout(spacing: 2))
-      : AnyLayout(HStackLayout(spacing: 2))
+      : AnyLayout(HStackLayout(spacing: EventActionMetrics.iconCountSpacing))
     return layout {
       ZStack {
         Image(systemName: isActive ? activeSystemImage : systemImage)
-          .font(.system(size: 17, weight: .semibold))
+          .font(EventActionMetrics.iconFont(axis))
 
         if showsCheck {
           Image(systemName: "checkmark")
-            .font(.system(size: 8, weight: .bold))
+            .font(.system(size: 7, weight: .bold))
         }
       }
       .foregroundStyle(isActive ? activeColor : Color.primary)
-      .frame(width: 24, height: 24)
+      .frame(
+        width: EventActionMetrics.iconFrameSize(axis),
+        height: EventActionMetrics.iconFrameSize(axis)
+      )
       .offset(y: 1)
 
       if count > 0 {
         Text(compactCount)
-          .font(axis == .vertical ? .caption.weight(.semibold) : .subheadline.weight(.light))
+          .font(EventActionMetrics.countFont(axis))
           .monospacedDigit()
           .foregroundStyle(isActive ? activeColor : Color.primary)
           .lineLimit(1)
       }
     }
-    .frame(
-      maxWidth: .infinity,
-      minHeight: axis == .vertical ? 44 : 36,
-      maxHeight: axis == .vertical ? nil : 36,
-      alignment: axis == .vertical ? .center : .leading
-    )
-    .contentShape(Rectangle())
+    .eventActionFrame(axis)
   }
 
   private var compactCount: String {
@@ -4341,25 +4563,19 @@ private struct LikeControlLabel: View {
   var body: some View {
     let layout = axis == .vertical
       ? AnyLayout(VStackLayout(spacing: 2))
-      : AnyLayout(HStackLayout(spacing: 2))
+      : AnyLayout(HStackLayout(spacing: EventActionMetrics.iconCountSpacing))
     return layout {
       heartIcon
 
       if count > 0 {
         Text(compactCount)
-          .font(axis == .vertical ? .caption.weight(.semibold) : .subheadline.weight(.light))
+          .font(EventActionMetrics.countFont(axis))
           .monospacedDigit()
           .foregroundColor(isLiked ? Self.likeColor : .primary)
           .lineLimit(1)
       }
     }
-    .frame(
-      maxWidth: .infinity,
-      minHeight: axis == .vertical ? 44 : 36,
-      maxHeight: axis == .vertical ? nil : 36,
-      alignment: axis == .vertical ? .center : .leading
-    )
-    .contentShape(Rectangle())
+    .eventActionFrame(axis)
     .onAppear {
       updatePulse(isPublishing)
     }
@@ -4372,7 +4588,10 @@ private struct LikeControlLabel: View {
     heartGlyph
       .opacity(isPublishing ? (isPulsing ? 0.7 : 1) : 1)
       .symbolEffect(.bounce.up, options: .speed(1.15), value: reduceMotion ? nil : popID)
-      .frame(width: 24, height: 24)
+      .frame(
+        width: EventActionMetrics.iconFrameSize(axis),
+        height: EventActionMetrics.iconFrameSize(axis)
+      )
   }
 
   private var heartGlyph: some View {
@@ -4383,7 +4602,7 @@ private struct LikeControlLabel: View {
 
       Image(systemName: "heart")
     }
-    .font(.system(size: 17, weight: .semibold))
+    .font(EventActionMetrics.iconFont(axis))
     .foregroundStyle(isLiked ? Self.likeColor : .primary)
   }
 
@@ -4688,6 +4907,45 @@ private struct EventInlineMedia: View {
   }
 }
 
+/// A reply's parent while it loads: the shape of a post, avatar column and all,
+/// so the thread line has an avatar to leave from and the row keeps its layout.
+private struct ReplyParentSkeleton: View {
+  var accessibilityLabel = "Loading replied note"
+
+  var body: some View {
+    HStack(alignment: .top, spacing: EventCardLayoutMetrics.avatarContentSpacing) {
+      Circle()
+        .fill(SkeletonTone.strong)
+        .frame(width: EventCardLayoutMetrics.avatarSize, height: EventCardLayoutMetrics.avatarSize)
+        .frame(
+          width: EventCardLayoutMetrics.avatarColumnWidth,
+          height: EventCardLayoutMetrics.avatarFrameHeight
+        )
+
+      VStack(alignment: .leading, spacing: 8) {
+        Capsule()
+          .fill(SkeletonTone.strong)
+          .frame(width: 140, height: 12)
+        Capsule()
+          .fill(SkeletonTone.soft)
+          .frame(width: 96, height: 10)
+        Capsule()
+          .fill(SkeletonTone.medium)
+          .frame(maxWidth: .infinity, minHeight: 12, maxHeight: 12)
+        Capsule()
+          .fill(SkeletonTone.soft)
+          .frame(maxWidth: 220, minHeight: 12, maxHeight: 12)
+      }
+      .padding(.top, 6)
+    }
+    .padding(.vertical, EventCardLayoutMetrics.cardVerticalPadding)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .skeletonShimmer()
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel(accessibilityLabel)
+  }
+}
+
 struct MentionedNoteSkeleton: View {
   var accessibilityLabel = "Loading mentioned note"
 
@@ -4885,12 +5143,17 @@ struct EventReferencePreview: View {
   var unavailableTitle = "Mentioned note unavailable."
   var loadingTitle = "Loading mentioned note"
   var accessibilityNoun = "mentioned note"
-  /// Set when the card is the context of a reply ("Replying to"). That card is
-  /// compact: two lines of text and a thumbnail of the first picture instead
-  /// of the full media, so a feed of replies stays light and never loads the
-  /// same media twice. Nil for a quoted note, which shows everything.
-  var replyContextTitle: String? = nil
+  var role: Role = .quote
   var onResolvedTextNote: ((FeedItem) -> Void)? = nil
+
+  enum Role {
+    /// A note quoted in another one's text: a card inside that note.
+    case quote
+    /// The note a feed reply answers: a full post above the reply, with the
+    /// thread line down its avatar column. A status, an approval or a poll
+    /// stays a card, in the content column.
+    case replyParent
+  }
 
   @EnvironmentObject private var keyManager: KeyManager
 
@@ -4917,12 +5180,18 @@ private struct EventReferenceCard: View {
     case resolvedLookupOnly(LookupOnlyPreviewModel)
     case externalRelayAuthorization([URL])
     case notFound
+
+    var isResolved: Bool {
+      switch self {
+      case .resolved, .resolvedLookupOnly: true
+      case .loading, .externalRelayAuthorization, .notFound: false
+      }
+    }
   }
 
   let configuration: EventReferencePreview
   private var reference: NostrEventReference { configuration.reference }
   private var sourceEventID: String { configuration.sourceEventID }
-  private var replyContextTitle: String? { configuration.replyContextTitle }
 
   @EnvironmentObject private var nostrData: NostrData
   @EnvironmentObject private var navigation: AppNavigation
@@ -4937,17 +5206,23 @@ private struct EventReferenceCard: View {
   @State private var isAuthorizingExternalRelay = false
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 8) {
-      if let replyContextTitle {
-        Label(replyContextTitle, systemImage: "arrow.turn.up.left")
-          .font(.caption)
-          .foregroundStyle(.secondary)
-          .lineLimit(1)
+    Group {
+      switch configuration.role {
+      case .quote:
+        // Only a placeholder keeps a minimum height (centered in it), so the
+        // row does not jump while the quote loads. Resolved content takes its
+        // own height, or a short quote gets more space above than at its side.
+        phaseContent
+          .frame(
+            maxWidth: .infinity,
+            minHeight: displayPhase.isResolved ? nil : 88,
+            alignment: .leading
+          )
+          .embedCard()
+      case .replyParent:
+        replyParentContent
       }
-      phaseContent
     }
-    .frame(maxWidth: .infinity, minHeight: replyContextTitle == nil ? 88 : 0, alignment: .leading)
-    .embedCard()
     .task {
       await resolveReference()
     }
@@ -4972,6 +5247,37 @@ private struct EventReferenceCard: View {
     }
   }
 
+  /// The answered note as a post, or its loading placeholder, both with the
+  /// avatar column the thread line leaves from. Any other phase keeps the
+  /// card, in the content column.
+  @ViewBuilder
+  private var replyParentContent: some View {
+    let current = displayPhase
+    let showsPost = replyParentShowsPost(current)
+    Group {
+      switch current {
+      case .loading:
+        ReplyParentSkeleton(accessibilityLabel: configuration.loadingTitle)
+      case .resolved(let preview) where showsPost:
+        EventView(replyParent: preview.item)
+      default:
+        phaseContent
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .embedCard()
+          .padding(.leading, EventCardLayoutMetrics.contentLeadingInset)
+      }
+    }
+    .padding(.bottom, ReplyThreadMetrics.spacing)
+    .background(alignment: .topLeading) {
+      ReplyThreadStem(startsBelowAvatar: showsPost || current == .loading)
+    }
+  }
+
+  private func replyParentShowsPost(_ phase: Phase) -> Bool {
+    guard case .resolved(let preview) = phase else { return false }
+    return !shouldHide(preview.item)
+  }
+
   @ViewBuilder
   private var phaseContent: some View {
     Group {
@@ -4992,16 +5298,12 @@ private struct EventReferenceCard: View {
       case .resolved(let preview):
         if shouldHide(preview.item) {
           statusLabel(configuration.unavailableTitle, systemImage: "eye.slash")
-        } else if replyContextTitle != nil {
-          compactPreview(preview)
         } else {
           resolvedPreview(preview)
         }
       case .resolvedLookupOnly(let preview):
         if shouldHide(preview.event) {
           statusLabel(configuration.unavailableTitle, systemImage: "eye.slash")
-        } else if replyContextTitle != nil {
-          compactLookupOnlyPreview(preview)
         } else {
           resolvedLookupOnlyPreview(preview)
         }
@@ -5066,83 +5368,6 @@ private struct EventReferenceCard: View {
     }
   }
 
-  /// The answered note of a reply: author, two lines and, when it has media,
-  /// a small thumbnail of the first picture or a symbol for a video. Opening
-  /// it pushes that note's thread, where the media is shown in full.
-  private func compactPreview(_ preview: EventReferencePreviewModel) -> some View {
-    let quotedPresentation = EventRenderCache.shared.rendered(
-      for: EventViewModel(feedItem: preview.item)
-    )
-    let excerpt = excerpt(from: quotedPresentation)
-    let thumbnail = ReplyContextThumbnail.Media(
-      presentation: quotedPresentation,
-      loadsImage: loadsThumbnail(for: preview.item)
-    )
-
-    return Button {
-      navigation.push(.event(reference: reference))
-    } label: {
-      HStack(alignment: .top, spacing: 10) {
-        VStack(alignment: .leading, spacing: 6) {
-          QuotedAuthorHeader(
-            publicKey: preview.item.pubkey,
-            profile: preview.profile,
-            date: preview.item.eventCreatedAt
-          )
-
-          Text(excerpt.isEmpty ? (thumbnail?.label ?? "Note") : excerpt)
-            .font(.subheadline)
-            .foregroundStyle(excerpt.isEmpty ? .secondary : .primary)
-            .lineLimit(2)
-            .multilineTextAlignment(.leading)
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-
-        if let thumbnail {
-          ReplyContextThumbnail(media: thumbnail, isBlurred: coordinator.blurredImages)
-        }
-      }
-      .frame(maxWidth: .infinity, alignment: .leading)
-      .contentShape(Rectangle())
-    }
-    .buttonStyle(.plain)
-    .accessibilityLabel("Open \(configuration.accessibilityNoun) by \(displayName(for: preview))")
-  }
-
-  /// A poll or voice message answered by a reply: its author and one line
-  /// that names it, without the poll or the player.
-  private func compactLookupOnlyPreview(_ preview: LookupOnlyPreviewModel) -> some View {
-    VStack(alignment: .leading, spacing: 6) {
-      QuotedAuthorHeader(
-        publicKey: preview.event.publicKey,
-        profile: preview.profile,
-        date: preview.event.createdAt
-      )
-
-      Group {
-        switch preview.event.content {
-        case .poll(let poll):
-          Label(poll.question.isEmpty ? "Poll" : poll.question, systemImage: "chart.bar")
-        case .voiceMessage:
-          Label("Voice message", systemImage: "waveform")
-        }
-      }
-      .font(.subheadline)
-      .foregroundStyle(.secondary)
-      .lineLimit(2)
-    }
-    .frame(maxWidth: .infinity, alignment: .leading)
-    .accessibilityElement(children: .combine)
-  }
-
-  /// A thumbnail follows the rules of the media it stands for: it loads only
-  /// when attachments load on their own and the note has no content warning.
-  private func loadsThumbnail(for item: FeedItem) -> Bool {
-    guard coordinator.selectedAttachmentLoadingMode == .automatically else { return false }
-    return EventViewModel(feedItem: item)
-      .contentPresentation(hideGeneralWarnings: coordinator.hideGeneralContentWarnings) == .display
-  }
-
   /// A quoted poll or voice message: the author (who opens their profile, as
   /// there is no thread to open) above the poll or the player.
   private func resolvedLookupOnlyPreview(_ preview: LookupOnlyPreviewModel) -> some View {
@@ -5172,8 +5397,32 @@ private struct EventReferenceCard: View {
         NostrPollView(poll: poll)
       case .voiceMessage(let message):
         VoiceMessageEmbed(message: message)
+      case .picture(let post):
+        pictureContent(post, tags: preview.event.tags)
       }
     }
+  }
+
+  /// A picture post: its title and description above its pictures, which
+  /// follow the same loading, blur and full-screen rules as a note's.
+  @ViewBuilder
+  private func pictureContent(_ post: NostrPicturePost, tags: [NostrTag]) -> some View {
+    if !post.title.isEmpty {
+      Text(post.title)
+        .font(.subheadline.weight(.semibold))
+        .foregroundStyle(.primary)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .multilineTextAlignment(.leading)
+    }
+    if !post.description.isEmpty {
+      Text(post.description)
+        .font(.subheadline)
+        .foregroundStyle(.primary)
+        .lineLimit(4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .multilineTextAlignment(.leading)
+    }
+    EventInlineMedia(presentation: EventPresentationModel(picturePost: post, tags: tags))
   }
 
   @MainActor
@@ -5464,6 +5713,21 @@ struct EventPresentationModel {
 
   func aspectRatio(for url: URL) -> CGFloat? {
     mediaDimensions[url]?.aspectRatio
+  }
+}
+
+extension EventPresentationModel {
+  /// A picture post's pictures as media, shaped by their `imeta` dimensions.
+  /// The text is drawn by the card, not here.
+  init(picturePost post: NostrPicturePost, tags: [NostrTag]) {
+    self.init(
+      contentFormatted: nil,
+      contentWithoutImageLinks: nil,
+      embeds: post.pictures.map { .image($0.url) },
+      mediaDimensions: NIP92MediaMetadata.dimensionsByURL(from: tags),
+      inlineImage: nil,
+      soundCloud: nil
+    )
   }
 }
 

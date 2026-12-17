@@ -1181,7 +1181,8 @@ class NostrData: ObservableObject {
           isSensitiveContent: textNote.isSensitiveContent,
           sensitiveContentReason: textNote.sensitiveContentReason,
           origin: .historicalRelay,
-          repost: FeedRepost(repost: repost)
+          repost: FeedRepost(repost: repost),
+          eventTags: textNote.eventTags
         )
       ])
       return true
@@ -1997,6 +1998,7 @@ class NostrData: ObservableObject {
     do {
       let textNote: RTextNote
       if let existingNote = try context.fetch(noteDescriptor).first {
+        existingNote.backfillEventTags(from: event)
         textNote = existingNote
       } else {
         textNote = RTextNote.create(with: event)
@@ -2025,7 +2027,8 @@ class NostrData: ObservableObject {
           hashtags: textNote.taggedHashtags,
           isSensitiveContent: textNote.isSensitiveContent,
           sensitiveContentReason: textNote.sensitiveContentReason,
-          origin: .localPublish
+          origin: .localPublish,
+          eventTags: textNote.eventTags
         )
       ])
       return true

@@ -393,7 +393,10 @@ actor RelayPersistenceActor {
     profileCache: inout [String: RUserProfile]
   ) -> PersistedTextNoteSummary? {
     guard TextNoteFeedPolicy.accepts(content: event.content) else { return nil }
-    guard textNote(eventID: event.id) == nil else { return nil }
+    if let existing = textNote(eventID: event.id) {
+      existing.backfillEventTags(from: event)
+      return nil
+    }
 
     let textNote = RTextNote.create(with: event)
     textNote.userProfile = existingProfileForPublicKey(
@@ -410,7 +413,8 @@ actor RelayPersistenceActor {
       hashtags: textNote.taggedHashtags,
       isSensitiveContent: textNote.isSensitiveContent,
       sensitiveContentReason: textNote.sensitiveContentReason,
-      origin: origin
+      origin: origin,
+      eventTags: textNote.eventTags
     )
   }
 
@@ -498,6 +502,7 @@ actor RelayPersistenceActor {
     profileCache: inout [String: RUserProfile]
   ) -> RTextNote {
     if let existing = textNote(eventID: event.id) {
+      existing.backfillEventTags(from: event)
       return existing
     }
 

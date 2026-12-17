@@ -1071,35 +1071,19 @@ struct ProfileDetailView: View {
     }
 
     let shouldFollow = !isFollowing
-    let relayUrls = activeRelayURLs
-    guard !relayUrls.isEmpty else {
-      EfimerousManager.shared.showMessage("Select at least one relay")
-      return
-    }
-
     isPublishingFollow = true
     Task { @MainActor in
       defer { isPublishingFollow = false }
-      guard let privateKeyHex = await keyManager.authorizedPrivateKey(for: .follow),
-        let currentUserSigningPublicKey = privkey_to_pubkey(privkey: privateKeyHex),
-        currentUserSigningPublicKey != publicKey
-      else {
-        return
-      }
-      do {
-        let result = try await NIP02FollowListCoordinator.shared.mutate(
-          ownerPublicKey: currentUserSigningPublicKey,
-          targetPublicKey: publicKey,
-          shouldFollow: shouldFollow,
-          privateKeyHex: privateKeyHex,
-          relayURLs: relayUrls,
-          modelContainer: nostrData.modelContainer,
-          contentSafety: contentSafety
-        )
-        followStateOverride = result.isFollowing
-        EfimerousManager.shared.showMessage(result.isFollowing ? "Following" : "Unfollowed")
-      } catch {
-        EfimerousManager.shared.showMessage(error.localizedDescription)
+      if let isFollowing = await FollowListChange.publish(
+        targetPublicKey: publicKey,
+        shouldFollow: shouldFollow,
+        acceptsIncompleteRead: false,
+        keyManager: keyManager,
+        nostrData: nostrData,
+        contentSafety: contentSafety,
+        presenter: eventPresenter
+      ) {
+        followStateOverride = isFollowing
       }
     }
   }

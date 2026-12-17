@@ -11,9 +11,6 @@ class Coordinator: ObservableObject {
 
   @AppStorage("blurredImages") var blurredImages: Bool = true  //  TODO: Load images only when unblurred
   @AppStorage("autoplayVideos") var autoplayVideos: Bool = true
-  /// Feed and profile posts put the author above the text and use the whole
-  /// width, like the focused post of a thread. Off keeps the avatar column.
-  @AppStorage("fullWidthFeedPosts") var fullWidthFeedPosts: Bool = false
   @Published var hideGeneralContentWarnings: Bool {
     didSet {
       defaults.set(hideGeneralContentWarnings, forKey: Self.contentWarningPreferenceKey)

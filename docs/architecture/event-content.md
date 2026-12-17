@@ -107,9 +107,9 @@ is created at all; the caches below only make a created view cheaper.
 
 Direct messages play decrypted local files and never go through this cache.
 
-## Articles, polls and voice messages
+## Articles, polls, voice messages and picture posts
 
-Three embeds are not notes and have no thread. They are **lookup-only**: the
+These embeds are not notes and have no thread. They are **lookup-only**: the
 app resolves them by id (or by `naddr` coordinate) to draw a card inside the
 post that mentions them. They are never requested by feeds, profiles or
 threads, never persisted and never the focus of a thread, so none of the
@@ -121,6 +121,7 @@ is a typed model with a parser, a renderer fallback, fixtures and tests.
 | Article (NIP-23) | 30023 via `naddr` | `NostrAddressReference`, `NostrArticle` | `ArticleReferencePreview` |
 | Poll (NIP-88) | 1068 | `NostrPoll`, `NostrPollTally` | `NostrPollView` |
 | Voice message (NIP-A0) | 1222, 1244 | `NostrVoiceMessage` | `VoiceMessageEmbed` |
+| Picture post (NIP-68) | 20 | `NostrPicturePost` | the lookup-only card's picture content |
 
 - **Parsing** lives in `NostrAddressReference.swift` and `LookupOnlyEvents.swift`.
   `LookupOnlyEvent` is the typed result: it keeps the id, kind, author, creation
@@ -150,6 +151,13 @@ is a typed model with a parser, a renderer fallback, fixtures and tests.
   A quoted poll or voice message follows the same safety rules as a quoted
   note (content warnings, blocked authors, hidden events) and has no thread
   to open, so its author line opens the author's profile.
+- **Picture posts** are kind 20 events whose pictures are `imeta` tags. A
+  picture counts when its address is http(s) and its stated `m` type, if any,
+  is an image; the same address counts once, at most 20. The `title` tag and
+  the content (the description) are shown above the pictures, which use the
+  note media renderer (`EventPresentationModel(picturePost:tags:)`, sized by
+  their `imeta` dimensions) and its loading, blur and full-screen rules. A
+  kind 20 event without a picture is unsupported.
 - **Articles** have no reader in the app: the card opens the article's public
   page. Only published articles get a card, never drafts.
 - **Polls** count votes the NIP-88 way (`NostrPollTally`): one response per
@@ -160,7 +168,10 @@ is a typed model with a parser, a renderer fallback, fixtures and tests.
 - **Voice messages** play through the chat's `VoiceMessagePlayer`. A remote
   file cannot be analyzed without downloading it, so the waveform and duration
   come from the event's `imeta` tag; without them the player shows a flat
-  waveform and learns the duration when audio loads. Failures are classified
+  waveform and learns the duration when audio loads. The waveform is always
+  resampled to the 44 bars a direct message draws (averaged when the event
+  sends more points, interpolated when it sends fewer), so the bars look the
+  same in a post and in a chat. Failures are classified
   (`VoiceMessagePlaybackFailure`): offline and unavailable files can be retried,
   a format the device cannot decode (WebM or Opus from web clients) cannot, and
   offers the file in the browser.
