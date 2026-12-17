@@ -11,6 +11,8 @@
 		A0C0DE000000000000000029 /* EmbeddedEventTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE000000000000000028 /* EmbeddedEventTests.swift */; };
 		A0C0DE000000000000000113 /* TransportTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE000000000000000112 /* TransportTests.swift */; };
 		A0C0DE000000000000000117 /* JobTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE000000000000000116 /* JobTests.swift */; };
+		A0C0DE00000000000000011B /* EventStoreBenchmarkTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE00000000000000011C /* EventStoreBenchmarkTests.swift */; };
+		A0C0DE00000000000000011A /* GRDB in Frameworks */ = {isa = PBXBuildFile; productRef = A0C0DE000000000000000119 /* GRDB */; };
 		00B66D112EB80000007FF8F2 /* ProfileSearchTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00B66D102EB80000007FF8F2 /* ProfileSearchTests.swift */; };
 		C7A1B2C3D4E5F60718293A41 /* CrewGraphTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C7A1B2C3D4E5F60718293A42 /* CrewGraphTests.swift */; };
 		00B66E112EB90000007FF8F2 /* HomeFeedBackpressureTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00B66E102EB90000007FF8F2 /* HomeFeedBackpressureTests.swift */; };
@@ -333,6 +335,7 @@
 		A0C0DE000000000000000028 /* EmbeddedEventTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EmbeddedEventTests.swift; sourceTree = "<group>"; };
 		A0C0DE000000000000000112 /* TransportTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TransportTests.swift; sourceTree = "<group>"; };
 		A0C0DE000000000000000116 /* JobTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JobTests.swift; sourceTree = "<group>"; };
+		A0C0DE00000000000000011C /* EventStoreBenchmarkTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EventStoreBenchmarkTests.swift; sourceTree = "<group>"; };
 		00B66D102EB80000007FF8F2 /* ProfileSearchTests.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = ProfileSearchTests.swift; sourceTree = "<group>"; };
 		C7A1B2C3D4E5F60718293A42 /* CrewGraphTests.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = CrewGraphTests.swift; sourceTree = "<group>"; };
 		00B66E102EB90000007FF8F2 /* HomeFeedBackpressureTests.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = HomeFeedBackpressureTests.swift; sourceTree = "<group>"; };
@@ -628,6 +631,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				A0C0DE00000000000000011A /* GRDB in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -1006,6 +1010,7 @@
 				A0C0DE000000000000000028 /* EmbeddedEventTests.swift */,
 				A0C0DE000000000000000112 /* TransportTests.swift */,
 				A0C0DE000000000000000116 /* JobTests.swift */,
+				A0C0DE00000000000000011C /* EventStoreBenchmarkTests.swift */,
 				C7A1B2C3D4E5F60718293A42 /* CrewGraphTests.swift */,
 				00B66E102EB90000007FF8F2 /* HomeFeedBackpressureTests.swift */,
 				00B66F102EBA0000007FF8F2 /* LinkPreviewTests.swift */,
@@ -1426,6 +1431,9 @@
 				00B66C0C2EB70000007FF8F2 /* PBXTargetDependency */,
 			);
 			name = aTests;
+			packageProductDependencies = (
+				A0C0DE000000000000000119 /* GRDB */,
+			);
 			productName = aTests;
 			productReference = 00B66C022EB70000007FF8F2 /* aTests.xctest */;
 			productType = "com.apple.product-type.bundle.unit-test";
@@ -1490,6 +1498,7 @@
 				14CDB0FE2A03F42F003D6787 /* XCRemoteSwiftPackageReference "NostrKit" */,
 				14CDB11C2A04624C003D6787 /* XCRemoteSwiftPackageReference "SDWebImageSVGCoder" */,
 				14CDB11F2A046274003D6787 /* XCRemoteSwiftPackageReference "SDWebImageSwiftUI" */,
+				A0C0DE000000000000000118 /* XCRemoteSwiftPackageReference "GRDB.swift" */,
 			);
 			productRefGroup = 14CDB0E72A03F3A6003D6787 /* Products */;
 			projectDirPath = "";
@@ -1702,6 +1711,7 @@
 				A0C0DE000000000000000029 /* EmbeddedEventTests.swift in Sources */,
 				A0C0DE000000000000000113 /* TransportTests.swift in Sources */,
 				A0C0DE000000000000000117 /* JobTests.swift in Sources */,
+				A0C0DE00000000000000011B /* EventStoreBenchmarkTests.swift in Sources */,
 				C7A1B2C3D4E5F60718293A41 /* CrewGraphTests.swift in Sources */,
 				00B66E112EB90000007FF8F2 /* HomeFeedBackpressureTests.swift in Sources */,
 				00B66F112EBA0000007FF8F2 /* LinkPreviewTests.swift in Sources */,
@@ -2183,6 +2193,14 @@
 				minimumVersion = 2.0.0;
 			};
 		};
+		A0C0DE000000000000000118 /* XCRemoteSwiftPackageReference "GRDB.swift" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/groue/GRDB.swift";
+			requirement = {
+				kind = upToNextMajorVersion;
+				minimumVersion = 7.0.0;
+			};
+		};
 /* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
@@ -2210,6 +2228,11 @@
 			isa = XCSwiftPackageProductDependency;
 			package = 14CDB11F2A046274003D6787 /* XCRemoteSwiftPackageReference "SDWebImageSwiftUI" */;
 			productName = SDWebImageSwiftUI;
+		};
+		A0C0DE000000000000000119 /* GRDB */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = A0C0DE000000000000000118 /* XCRemoteSwiftPackageReference "GRDB.swift" */;
+			productName = GRDB;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};
