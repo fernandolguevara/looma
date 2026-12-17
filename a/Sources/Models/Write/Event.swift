@@ -2663,14 +2663,13 @@ private struct NIP01RelayOK {
   }
 }
 
-private final class NostrEventPublishOperation: NSObject, URLSessionWebSocketDelegate {
+private final class NostrEventPublishOperation {
   private let event: Event
   private let relayURL: URL
   private let completion: (Result<URL, Error>) -> Void
   private let stateQueue = DispatchQueue(label: "nostr.event.publish.state.\(UUID().uuidString)")
 
-  private var session: URLSession?
-  private var webSocketTask: URLSessionWebSocketTask?
+  private var socket: RelaySocket?
   private var timeoutWorkItem: DispatchWorkItem?
   private var didComplete = false
 
@@ -2684,101 +2683,56 @@ private final class NostrEventPublishOperation: NSObject, URLSessionWebSocketDel
     self.completion = completion
   }
 
+  /// The socket's handler keeps the operation alive until `finish` closes it.
   func start() {
-    let session = URLSession(
-      configuration: .ephemeral,
-      delegate: self,
-      delegateQueue: nil
-    )
-    let webSocketTask = session.webSocketTask(with: .nostrRelayWebSocket(relayURL))
-    self.session = session
-    self.webSocketTask = webSocketTask
-
-    let timeoutWorkItem = DispatchWorkItem { [weak self] in
-      guard let self else { return }
-      finish(.failure(NostrPublishError.relayTimeout(relayURL)))
-    }
-    self.timeoutWorkItem = timeoutWorkItem
-
-    webSocketTask.resume()
-    DispatchQueue.global(qos: .utility).asyncAfter(
-      deadline: .now() + 10,
-      execute: timeoutWorkItem
-    )
-  }
-
-  func urlSession(
-    _ session: URLSession,
-    webSocketTask: URLSessionWebSocketTask,
-    didOpenWithProtocol protocol: String?
-  ) {
-    receiveNext()
-
-    do {
-      let message = try ClientMessage.event(event).string()
-      webSocketTask.send(.string(message)) { [weak self] error in
-        guard let self, let error else { return }
-        finish(.failure(error))
+    stateQueue.async { [self] in
+      let timeoutWorkItem = DispatchWorkItem { [weak self] in
+        guard let self else { return }
+        finish(.failure(NostrPublishError.relayTimeout(relayURL)))
       }
-    } catch {
-      finish(.failure(error))
+      self.timeoutWorkItem = timeoutWorkItem
+      socket = RelayTransport.shared.open(relayURL, on: stateQueue) { socket, socketEvent in
+        self.handle(socketEvent, on: socket)
+      }
+      DispatchQueue.global(qos: .utility).asyncAfter(
+        deadline: .now() + 10,
+        execute: timeoutWorkItem
+      )
     }
   }
 
-  func urlSession(
-    _ session: URLSession,
-    webSocketTask: URLSessionWebSocketTask,
-    didCloseWith closeCode: URLSessionWebSocketTask.CloseCode,
-    reason: Data?
-  ) {
-    let reasonText = reason
-      .flatMap { String(data: $0, encoding: .utf8) }
-      .flatMap { $0.isEmpty ? nil : $0 }
-      ?? "code \(closeCode.rawValue)"
-    finish(.failure(NostrPublishError.relayClosed(relayURL, reasonText)))
-  }
-
-  func urlSession(
-    _ session: URLSession,
-    task: URLSessionTask,
-    didCompleteWithError error: Error?
-  ) {
-    guard let error else { return }
-    finish(.failure(error))
-  }
-
-  private func receiveNext() {
-    guard let webSocketTask else { return }
-
-    webSocketTask.receive { [weak self] result in
-      guard let self else { return }
-
-      switch result {
-      case .success(let message):
-        switch message {
-        case .string(let text):
-          handleRelayMessage(text)
-        case .data(let data):
-          if let text = String(data: data, encoding: .utf8) {
-            handleRelayMessage(text)
-          } else {
-            receiveNext()
-          }
-        @unknown default:
-          receiveNext()
+  private func handle(_ socketEvent: RelaySocketEvent, on socket: RelaySocket) {
+    switch socketEvent {
+    case .opened:
+      do {
+        let message = try ClientMessage.event(event).string()
+        socket.send(message) { [weak self] error in
+          guard let self, let error else { return }
+          finish(.failure(error))
         }
-      case .failure(let error):
+      } catch {
         finish(.failure(error))
       }
+    case .frame(.text(let text)):
+      handleRelayMessage(text)
+    case .frame(.binary(let data)):
+      if let text = String(data: data, encoding: .utf8) {
+        handleRelayMessage(text)
+      }
+    case .receiveFailed(let error), .failed(let error):
+      finish(.failure(error))
+    case .closed(let closeCode, let reason):
+      let reasonText = reason
+        .flatMap { String(data: $0, encoding: .utf8) }
+        .flatMap { $0.isEmpty ? nil : $0 }
+        ?? "code \(closeCode.rawValue)"
+      finish(.failure(NostrPublishError.relayClosed(relayURL, reasonText)))
     }
   }
 
   private func handleRelayMessage(_ text: String) {
-    guard let relayOK = NIP01RelayOK(text: text), relayOK.eventId == event.id else {
-      // NOTICE, AUTH, and unrelated frames are not terminal publish responses.
-      receiveNext()
-      return
-    }
+    // NOTICE, AUTH, and unrelated frames are not terminal publish responses.
+    guard let relayOK = NIP01RelayOK(text: text), relayOK.eventId == event.id else { return }
 
     if relayOK.confirmsStoredEvent {
       finish(.success(relayURL))
@@ -2788,15 +2742,14 @@ private final class NostrEventPublishOperation: NSObject, URLSessionWebSocketDel
   }
 
   private func finish(_ result: Result<URL, Error>) {
-    stateQueue.async { [weak self] in
-      guard let self, !didComplete else { return }
+    stateQueue.async { [self] in
+      guard !didComplete else { return }
 
       didComplete = true
       timeoutWorkItem?.cancel()
-      webSocketTask?.cancel(with: .goingAway, reason: nil)
-      session?.invalidateAndCancel()
-      webSocketTask = nil
-      session = nil
+      timeoutWorkItem = nil
+      socket?.close()
+      socket = nil
 
       DispatchQueue.main.async { [completion] in
         completion(result)

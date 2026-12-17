@@ -1218,13 +1218,12 @@ struct NostrMessagingTransport: MessagingTransport {
     authPrivateKeyHex: String?,
     completion: @escaping (Result<URL, Error>) -> Void
   ) {
-    DispatchQueue.global(qos: .background).async {
+    let completionQueue = DispatchQueue(label: "nostr.messaging.publish.\(UUID().uuidString)")
+    completionQueue.async {
       do {
         let message = ClientMessage.event(event)
         let eventMessageString = try message.string()
-        let session = URLSession(configuration: .default)
-        let webSocketTask = session.webSocketTask(with: .nostrRelayWebSocket(relayURL))
-        let completionQueue = DispatchQueue(label: "nostr.messaging.publish.\(UUID().uuidString)")
+        var socket: RelaySocket?
         var didComplete = false
         var authChallenge: String?
         var authEventID: String?
@@ -1238,17 +1237,14 @@ struct NostrMessagingTransport: MessagingTransport {
             guard !didComplete else { return }
 
             didComplete = true
-            webSocketTask.cancel(with: .goingAway, reason: nil)
-            session.invalidateAndCancel()
+            socket?.close()
+            socket = nil
             completion(result)
           }
         }
 
-        func sendEvent() {
-          guard !didSendEvent else { return }
-
-          didSendEvent = true
-          webSocketTask.send(.string(eventMessageString)) { error in
+        func send(_ text: String) {
+          socket?.send(text) { error in
             if let error {
               finish(.failure(NostrPublishError.relayRejected(
                 relayURL,
@@ -1256,6 +1252,13 @@ struct NostrMessagingTransport: MessagingTransport {
               )))
             }
           }
+        }
+
+        func sendEvent() {
+          guard !didSendEvent else { return }
+
+          didSendEvent = true
+          send(eventMessageString)
         }
 
         func sendAuth(challenge: String) {
@@ -1281,14 +1284,7 @@ struct NostrMessagingTransport: MessagingTransport {
             )
             authEventID = auth.event.id
             isAuthInFlight = true
-            webSocketTask.send(.string(try auth.messageString())) { error in
-              if let error {
-                finish(.failure(NostrPublishError.relayRejected(
-                  relayURL,
-                  error.localizedDescription
-                )))
-              }
-            }
+            send(try auth.messageString())
           } catch {
             finish(.failure(error))
           }
@@ -1298,88 +1294,66 @@ struct NostrMessagingTransport: MessagingTransport {
           guard didAuthenticate, !didRetryEventAfterAuth else { return }
 
           didRetryEventAfterAuth = true
-          webSocketTask.send(.string(eventMessageString)) { error in
-            if let error {
-              finish(.failure(NostrPublishError.relayRejected(
-                relayURL,
-                error.localizedDescription
-              )))
-            }
-          }
+          send(eventMessageString)
         }
 
-        func receiveNext() {
-          webSocketTask.receive { result in
-            switch result {
-            case .success(let message):
-              switch message {
-              case .string(let text):
-                if let relayOK = MessagingRelayOK(text: text) {
-                  if relayOK.eventId == event.id {
-                    if relayOK.accepted || Self.relayAlreadyHasEvent(relayOK.message) {
-                      finish(.success(relayURL))
-                    } else if relayOK.message.hasPrefix("auth-required:") {
-                      guard let authChallenge else {
-                        finish(.failure(NostrPublishError.relayRejected(relayURL, relayOK.message)))
-                        return
-                      }
-
-                      sendAuth(challenge: authChallenge)
-                      receiveNext()
-                    } else {
-                      finish(.failure(NostrPublishError.relayRejected(relayURL, relayOK.message)))
-                    }
-                    return
-                  }
-
-                  if relayOK.eventId == authEventID {
-                    isAuthInFlight = false
-                    if relayOK.accepted {
-                      didAuthenticate = true
-                      resendEventAfterAuth()
-                      receiveNext()
-                    } else {
-                      finish(.failure(NostrPublishError.relayRejected(relayURL, relayOK.message)))
-                    }
-                    return
-                  }
-
-                  receiveNext()
+        func handle(_ text: String) {
+          if let relayOK = MessagingRelayOK(text: text) {
+            if relayOK.eventId == event.id {
+              if relayOK.accepted || Self.relayAlreadyHasEvent(relayOK.message) {
+                finish(.success(relayURL))
+              } else if relayOK.message.hasPrefix("auth-required:") {
+                guard let authChallenge else {
+                  finish(.failure(NostrPublishError.relayRejected(relayURL, relayOK.message)))
                   return
                 }
 
-                if let auth = MessagingRelayAuthChallenge(text: text) {
-                  authChallenge = auth.challenge
-                  sendAuth(challenge: auth.challenge)
-                  receiveNext()
-                  return
-                }
-
-                receiveNext()
-              case .data:
-                receiveNext()
-              @unknown default:
-                receiveNext()
+                sendAuth(challenge: authChallenge)
+              } else {
+                finish(.failure(NostrPublishError.relayRejected(relayURL, relayOK.message)))
               }
-            case .failure(let error):
-              finish(.failure(NostrPublishError.relayRejected(
-                relayURL,
-                error.localizedDescription
-              )))
+              return
             }
+
+            if relayOK.eventId == authEventID {
+              isAuthInFlight = false
+              if relayOK.accepted {
+                didAuthenticate = true
+                resendEventAfterAuth()
+              } else {
+                finish(.failure(NostrPublishError.relayRejected(relayURL, relayOK.message)))
+              }
+            }
+            return
+          }
+
+          if let auth = MessagingRelayAuthChallenge(text: text) {
+            authChallenge = auth.challenge
+            sendAuth(challenge: auth.challenge)
           }
         }
 
-        webSocketTask.resume()
-        receiveNext()
+        socket = RelayTransport.shared.open(relayURL, on: completionQueue) { _, socketEvent in
+          switch socketEvent {
+          case .frame(.text(let text)):
+            handle(text)
+          case .receiveFailed(let error):
+            finish(.failure(NostrPublishError.relayRejected(
+              relayURL,
+              error.localizedDescription
+            )))
+          case .opened, .frame(.binary), .closed, .failed:
+            break
+          }
+        }
 
-        DispatchQueue.global(qos: .background).asyncAfter(deadline: .now() + 0.25) {
+        completionQueue.asyncAfter(deadline: .now() + 0.25) {
           if !isAuthInFlight && !didAuthenticate {
             sendEvent()
           }
         }
 
-        DispatchQueue.global(qos: .background).asyncAfter(deadline: .now() + 12) {
+        completionQueue.asyncAfter(deadline: .now() + 12) {
           finish(.failure(NostrPublishError.relayTimeout(relayURL)))
         }
       } catch {
@@ -1560,10 +1534,9 @@ struct NIP17MessagingRelayResolver: MessagingRelayResolver {
     publicKey: String,
     completion: @escaping (Result<Event?, Error>) -> Void
   ) {
-    DispatchQueue.global(qos: .background).async {
+    let completionQueue = DispatchQueue(label: "nostr.messaging.dm-relay.\(UUID().uuidString)")
+    completionQueue.async {
       do {
-        let session = URLSession(configuration: .default)
-        let webSocketTask = session.webSocketTask(with: .nostrRelayWebSocket(relayURL))
         let subscription = Subscription(filters: [
           .init(
             authors: [publicKey],
@@ -1572,7 +1545,7 @@ struct NIP17MessagingRelayResolver: MessagingRelayResolver {
           )
         ])
         let requestMessage = try ClientMessage.subscribe(subscription).string()
-        let completionQueue = DispatchQueue(label: "nostr.messaging.dm-relay.\(UUID().uuidString)")
+        var socket: RelaySocket?
         var didComplete = false
         var latestEvent: Event?
 
@@ -1581,61 +1554,48 @@ struct NIP17MessagingRelayResolver: MessagingRelayResolver {
 
           didComplete = true
           if let closeMessage = try? ClientMessage.unsubscribe(subscription.id).string() {
-            webSocketTask.send(.string(closeMessage)) { _ in }
+            socket?.send(closeMessage)
           }
-          webSocketTask.cancel(with: .goingAway, reason: nil)
-          session.invalidateAndCancel()
+          socket?.close()
+          socket = nil
           completion(result)
         }
 
-        func receiveNext() {
-          webSocketTask.receive { result in
-            completionQueue.async {
-              guard !didComplete else { return }
-
-              switch result {
-              case .success(let message):
-                switch message {
-                case .string(let text):
-                  if let relayMessage = try? RelayMessage(text: text) {
-                    switch relayMessage {
-                    case .event(let subscriptionID, let event):
-                      if subscriptionID == subscription.id,
-                        event.publicKey == publicKey,
-                        event.kind == .custom(10050)
-                      {
-                        latestEvent = event
-                      }
-                      receiveNext()
-                    case .other(let values):
-                      if values.count >= 2,
-                        values[0] == "EOSE",
-                        values[1] == subscription.id
-                      {
-                        finish(.success(latestEvent))
-                      } else {
-                        receiveNext()
-                      }
-                    case .notice:
-                      receiveNext()
-                    }
-                  } else {
-                    receiveNext()
-                  }
-                case .data:
-                  receiveNext()
-                @unknown default:
-                  receiveNext()
-                }
-              case .failure(let error):
-                finish(.failure(error))
-              }
+        func handle(_ text: String) {
+          guard let relayMessage = try? RelayMessage(text: text) else { return }
+          switch relayMessage {
+          case .event(let subscriptionID, let event):
+            if subscriptionID == subscription.id,
+              event.publicKey == publicKey,
+              event.kind == .custom(10050)
+            {
+              latestEvent = event
             }
+          case .other(let values):
+            if values.count >= 2,
+              values[0] == "EOSE",
+              values[1] == subscription.id
+            {
+              finish(.success(latestEvent))
+            }
+          case .notice:
+            break
           }
         }
 
-        webSocketTask.resume()
-        webSocketTask.send(.string(requestMessage)) { error in
+        let openedSocket = RelayTransport.shared.open(relayURL, on: completionQueue) { _, socketEvent in
+          guard !didComplete else { return }
+          switch socketEvent {
+          case .frame(.text(let text)):
+            handle(text)
+          case .receiveFailed(let error):
+            finish(.failure(error))
+          case .opened, .frame(.binary), .closed, .failed:
+            break
+          }
+        }
+        socket = openedSocket
+        openedSocket.send(requestMessage) { error in
           completionQueue.async {
             guard !didComplete else { return }
             if let error {
@@ -1643,7 +1603,6 @@ struct NIP17MessagingRelayResolver: MessagingRelayResolver {
               return
             }
 
-            receiveNext()
             completionQueue.asyncAfter(deadline: .now() + 8) {
               if let latestEvent {
                 finish(.success(latestEvent))
@@ -1868,8 +1827,7 @@ private final class MessagingInboxLiveRelayConnection: NSObject, @unchecked Send
   private let subscription: NostrKit.Subscription
   private let stateQueue = DispatchQueue(label: "nostr.messaging.live.relay.\(UUID().uuidString)")
 
-  private var session: URLSession?
-  private var webSocketTask: URLSessionWebSocketTask?
+  private var socket: RelaySocket?
   private var reconnectWorkItem: DispatchWorkItem?
   private var stopped = true
   private var reconnectAttempt = 0
@@ -1915,46 +1873,38 @@ private final class MessagingInboxLiveRelayConnection: NSObject, @unchecked Send
       self.reconnectWorkItem = nil
       self.reconnectScheduled = false
       if let message = try? ClientMessage.unsubscribe(self.subscription.id).string() {
-        self.webSocketTask?.send(.string(message)) { _ in }
+        self.socket?.send(message)
       }
-      self.webSocketTask?.cancel(with: .goingAway, reason: nil)
-      self.webSocketTask = nil
-      self.session?.invalidateAndCancel()
-      self.session = nil
+      self.socket?.close()
+      self.socket = nil
     }
   }
 
   private func connect() {
-    guard !stopped, webSocketTask == nil else { return }
+    guard !stopped, socket == nil else { return }
     authEventID = nil
     isAuthInFlight = false
     didAuthenticate = false
     reconnectScheduled = false
 
-    let session = URLSession(configuration: .default, delegate: self, delegateQueue: nil)
-    let task = session.webSocketTask(with: .nostrRelayWebSocket(relayURL))
-    self.session = session
-    webSocketTask = task
-    task.resume()
-    receiveNext()
+    socket = RelayTransport.shared.open(relayURL, on: stateQueue) { [weak self] socket, socketEvent in
+      self?.handle(socketEvent, from: socket)
+    }
   }
 
-  private func receiveNext() {
-    guard let task = webSocketTask, !stopped else { return }
-    task.receive { [weak self, weak task] result in
-      guard let self else { return }
-      self.stateQueue.async {
-        guard !self.stopped, task === self.webSocketTask else { return }
-        switch result {
-        case .failure:
-          self.scheduleReconnect()
-        case .success(let message):
-          if case .string(let text) = message {
-            self.handle(text)
-          }
-          self.receiveNext()
-        }
-      }
+  /// Events from a socket this connection already replaced are ignored.
+  private func handle(_ socketEvent: RelaySocketEvent, from socket: RelaySocket) {
+    guard !stopped, socket === self.socket else { return }
+    switch socketEvent {
+    case .opened:
+      reconnectAttempt = 0
+      sendSubscription()
+    case .frame(.text(let text)):
+      handle(text)
+    case .receiveFailed, .closed:
+      scheduleReconnect()
+    case .frame(.binary), .failed:
+      break
     }
   }
 
@@ -2007,19 +1957,19 @@ private final class MessagingInboxLiveRelayConnection: NSObject, @unchecked Send
 
   private func sendSubscription() {
     guard !stopped,
-      let task = webSocketTask,
+      let socket,
       let message = try? ClientMessage.subscribe(subscription).string()
     else {
       return
     }
-    task.send(.string(message)) { [weak self] error in
+    socket.send(message) { [weak self] error in
       guard error != nil else { return }
       self?.stateQueue.async { self?.scheduleReconnect() }
     }
   }
 
   private func sendAuth(challenge: String) {
-    guard !isAuthInFlight, !didAuthenticate, let task = webSocketTask else { return }
+    guard !isAuthInFlight, !didAuthenticate, let socket else { return }
     do {
       let auth = try NostrRelayAuth(
         challenge: challenge,
@@ -2028,7 +1978,7 @@ private final class MessagingInboxLiveRelayConnection: NSObject, @unchecked Send
       )
       authEventID = auth.event.id
       isAuthInFlight = true
-      task.send(.string(try auth.messageString())) { [weak self] error in
+      socket.send(try auth.messageString()) { [weak self] error in
         guard error != nil else { return }
         self?.stateQueue.async { self?.scheduleReconnect() }
       }
@@ -2040,10 +1990,8 @@ private final class MessagingInboxLiveRelayConnection: NSObject, @unchecked Send
   private func scheduleReconnect() {
     guard !stopped, !reconnectScheduled else { return }
     reconnectScheduled = true
-    webSocketTask?.cancel(with: .goingAway, reason: nil)
-    webSocketTask = nil
-    session?.invalidateAndCancel()
-    session = nil
+    socket?.close()
+    socket = nil
 
     reconnectAttempt += 1
     let delay = min(pow(2, Double(min(reconnectAttempt, 5))), 30)
@@ -2053,32 +2001,6 @@ private final class MessagingInboxLiveRelayConnection: NSObject, @unchecked Send
     }
     reconnectWorkItem = workItem
     stateQueue.asyncAfter(deadline: .now() + delay, execute: workItem)
-  }
-}
-
-extension MessagingInboxLiveRelayConnection: URLSessionWebSocketDelegate {
-  func urlSession(
-    _ session: URLSession,
-    webSocketTask: URLSessionWebSocketTask,
-    didOpenWithProtocol protocol: String?
-  ) {
-    stateQueue.async { [weak self, weak webSocketTask] in
-      guard let self, !self.stopped, webSocketTask === self.webSocketTask else { return }
-      self.reconnectAttempt = 0
-      self.sendSubscription()
-    }
-  }
-
-  func urlSession(
-    _ session: URLSession,
-    webSocketTask: URLSessionWebSocketTask,
-    didCloseWith closeCode: URLSessionWebSocketTask.CloseCode,
-    reason: Data?
-  ) {
-    stateQueue.async { [weak self, weak webSocketTask] in
-      guard let self, webSocketTask === self.webSocketTask else { return }
-      self.scheduleReconnect()
-    }
   }
 }
 
@@ -2655,10 +2577,9 @@ struct MessagingInboxSync {
     untilTimestamp: Int?,
     completion: @escaping (Result<MessagingGiftWrapPage, Error>) -> Void
   ) {
-    DispatchQueue.global(qos: .background).async {
+    let stateQueue = DispatchQueue(label: "nostr.messaging.inbox.relay.\(UUID().uuidString)")
+    stateQueue.async {
       do {
-        let session = URLSession(configuration: .default)
-        let webSocketTask = session.webSocketTask(with: .nostrRelayWebSocket(relayURL))
         let subscription = Subscription(filters: [
           .init(
             eventKinds: [.custom(1059)],
@@ -2669,7 +2590,7 @@ struct MessagingInboxSync {
           )
         ])
         let requestMessage = try ClientMessage.subscribe(subscription).string()
-        let stateQueue = DispatchQueue(label: "nostr.messaging.inbox.relay.\(UUID().uuidString)")
+        var socket: RelaySocket?
         var didComplete = false
         var events: [Event] = []
         var eventIDs = Set<String>()
@@ -2684,33 +2605,32 @@ struct MessagingInboxSync {
           didComplete = true
 
           if let closeMessage = try? ClientMessage.unsubscribe(subscription.id).string() {
-            webSocketTask.send(.string(closeMessage)) { _ in }
+            socket?.send(closeMessage)
           }
-          webSocketTask.cancel(with: .goingAway, reason: nil)
-          session.invalidateAndCancel()
+          socket?.close()
+          socket = nil
           completion(result)
         }
 
-        func fail(_ error: Error) {
-          stateQueue.async {
-            finish(.failure(error))
+        func send(_ text: String) {
+          socket?.send(text) { error in
+            guard let error else { return }
+            stateQueue.async {
+              finish(.failure(error))
+            }
           }
         }
 
         func sendRequest() {
           guard !didSendRequest else { return }
           didSendRequest = true
-          webSocketTask.send(.string(requestMessage)) { error in
-            if let error { fail(error) }
-          }
+          send(requestMessage)
         }
 
         func resendRequestAfterAuth() {
           guard didAuthenticate, !didRetryRequestAfterAuth else { return }
           didRetryRequestAfterAuth = true
-          webSocketTask.send(.string(requestMessage)) { error in
-            if let error { fail(error) }
-          }
+          send(requestMessage)
         }
 
         func sendAuth(challenge: String) {
@@ -2724,99 +2644,76 @@ struct MessagingInboxSync {
             )
             authEventID = auth.event.id
             isAuthInFlight = true
-            webSocketTask.send(.string(try auth.messageString())) { error in
-              if let error { fail(error) }
-            }
+            send(try auth.messageString())
           } catch {
             finish(.failure(error))
           }
         }
 
-        func receiveNext() {
-          webSocketTask.receive { result in
-            stateQueue.async {
-              guard !didComplete else { return }
-
-              switch result {
-              case .failure(let error):
-                finish(.failure(error))
-              case .success(let message):
-                switch message {
-                case .string(let text):
-                  if let relayOK = MessagingRelayOK(text: text), relayOK.eventId == authEventID {
-                    isAuthInFlight = false
-                    if relayOK.accepted {
-                      didAuthenticate = true
-                      resendRequestAfterAuth()
-                      receiveNext()
-                    } else {
-                      finish(.failure(NostrPublishError.relayRejected(relayURL, relayOK.message)))
-                    }
-                    return
-                  }
-
-                  if let auth = MessagingRelayAuthChallenge(text: text) {
-                    sendAuth(challenge: auth.challenge)
-                    receiveNext()
-                    return
-                  }
-
-                  if let relayMessage = try? RelayMessage(text: text) {
-                    switch relayMessage {
-                    case .event(let subscriptionID, let event):
-                      if subscriptionID == subscription.id,
-                        event.kind == .custom(1059),
-                        event.tags.contains(where: {
-                          $0.id == "p" && $0.otherInformation.first == recipientPublicKey
-                        }),
-                        eventIDs.insert(event.id).inserted
-                      {
-                        events.append(event)
-                      }
-                      receiveNext()
-                    case .other(let values):
-                      if let closed = MessagingRelayClosed(values: values),
-                        closed.subscriptionID == subscription.id
-                      {
-                        if closed.isAuthRequired {
-                          if didAuthenticate {
-                            resendRequestAfterAuth()
-                          } else if !isAuthInFlight {
-                            finish(
-                              .failure(NostrPublishError.relayRejected(relayURL, closed.message))
-                            )
-                            return
-                          }
-                          receiveNext()
-                        } else {
-                          finish(.success(MessagingGiftWrapPage(events: events, completedByEOSE: true)))
-                        }
-                      } else if values.count >= 2,
-                        values[0] == "EOSE",
-                        values[1] == subscription.id
-                      {
-                        finish(.success(MessagingGiftWrapPage(events: events, completedByEOSE: true)))
-                      } else {
-                        receiveNext()
-                      }
-                    case .notice:
-                      receiveNext()
-                    }
-                  } else {
-                    receiveNext()
-                  }
-                case .data:
-                  receiveNext()
-                @unknown default:
-                  receiveNext()
-                }
-              }
+        func handle(_ text: String) {
+          if let relayOK = MessagingRelayOK(text: text), relayOK.eventId == authEventID {
+            isAuthInFlight = false
+            if relayOK.accepted {
+              didAuthenticate = true
+              resendRequestAfterAuth()
+            } else {
+              finish(.failure(NostrPublishError.relayRejected(relayURL, relayOK.message)))
             }
+            return
+          }
+
+          if let auth = MessagingRelayAuthChallenge(text: text) {
+            sendAuth(challenge: auth.challenge)
+            return
+          }
+
+          guard let relayMessage = try? RelayMessage(text: text) else { return }
+          switch relayMessage {
+          case .event(let subscriptionID, let event):
+            if subscriptionID == subscription.id,
+              event.kind == .custom(1059),
+              event.tags.contains(where: {
+                $0.id == "p" && $0.otherInformation.first == recipientPublicKey
+              }),
+              eventIDs.insert(event.id).inserted
+            {
+              events.append(event)
+            }
+          case .other(let values):
+            if let closed = MessagingRelayClosed(values: values),
+              closed.subscriptionID == subscription.id
+            {
+              if closed.isAuthRequired {
+                if didAuthenticate {
+                  resendRequestAfterAuth()
+                } else if !isAuthInFlight {
+                  finish(.failure(NostrPublishError.relayRejected(relayURL, closed.message)))
+                }
+              } else {
+                finish(.success(MessagingGiftWrapPage(events: events, completedByEOSE: true)))
+              }
+            } else if values.count >= 2,
+              values[0] == "EOSE",
+              values[1] == subscription.id
+            {
+              finish(.success(MessagingGiftWrapPage(events: events, completedByEOSE: true)))
+            }
+          case .notice:
+            break
           }
         }
 
-        webSocketTask.resume()
-        receiveNext()
+        socket = RelayTransport.shared.open(relayURL, on: stateQueue) { _, socketEvent in
+          guard !didComplete else { return }
+          switch socketEvent {
+          case .frame(.text(let text)):
+            handle(text)
+          case .receiveFailed(let error):
+            finish(.failure(error))
+          case .opened, .frame(.binary), .closed, .failed:
+            break
+          }
+        }
 
         stateQueue.asyncAfter(deadline: .now() + 0.25) {
           if !isAuthInFlight && !didAuthenticate {

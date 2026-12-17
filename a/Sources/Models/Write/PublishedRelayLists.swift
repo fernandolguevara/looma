@@ -33,27 +33,18 @@ enum OwnedIdentityEventStoreError: LocalizedError {
   }
 }
 
-private struct OwnedIdentityEventRequest: Encodable {
-  let event: Event
-}
-
-private struct OwnedIdentityEventResponse: Decodable {
-  let events: [Event]
-}
-
 /// Durable best-effort delivery to Logic's HTTP recovery store. The queue holds
 /// only already-signed public events; private key material never enters it.
+/// Requests go through `IdentityEventHTTPTransport`.
 actor OwnedIdentityEventStore {
   static let shared = OwnedIdentityEventStore()
 
   private static let pendingDefaultsKey = "identityEvents.pending.v1"
-  private let endpoint: URL
-  private let session: URLSession
+  private let transport: IdentityEventHTTPTransport
   private var isDraining = false
 
-  init(endpoint: URL = OwnedIdentityEventPolicy.endpoint, session: URLSession = .shared) {
-    self.endpoint = endpoint
-    self.session = session
+  init(transport: IdentityEventHTTPTransport = IdentityEventHTTPTransport()) {
+    self.transport = transport
   }
 
   func enqueue(_ event: Event) {
@@ -77,7 +68,7 @@ actor OwnedIdentityEventStore {
     }
 
     savePending(event)
-    guard await upload(event) else {
+    guard await transport.upload(event) else {
       throw OwnedIdentityEventStoreError.uploadFailed
     }
     removePending(eventID: event.id)
@@ -88,20 +79,8 @@ actor OwnedIdentityEventStore {
     // was backgrounded. Retry the durable queue before reading recovery state.
     await drain()
 
-    let url = endpoint.appendingPathComponent(publicKey.lowercased())
-    do {
-      var request = URLRequest(url: url)
-      request.timeoutInterval = 10
-      request.cachePolicy = .reloadIgnoringLocalCacheData
-      let (data, response) = try await session.data(for: request)
-      guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-        return nil
-      }
-      return try JSONDecoder().decode(OwnedIdentityEventResponse.self, from: data).events.filter {
-        $0.publicKey.lowercased() == publicKey.lowercased() && OwnedIdentityEventPolicy.accepts($0)
-      }
-    } catch {
-      return nil
+    return await transport.events(publicKey: publicKey)?.filter {
+      $0.publicKey.lowercased() == publicKey.lowercased() && OwnedIdentityEventPolicy.accepts($0)
     }
   }
 
@@ -115,7 +94,7 @@ actor OwnedIdentityEventStore {
         removePending(eventID: event.id)
         continue
       }
-      guard await upload(event) else { continue }
+      guard await transport.upload(event) else { continue }
       removePending(eventID: event.id)
     }
   }
@@ -141,21 +120,6 @@ actor OwnedIdentityEventStore {
     var remaining = pendingEvents()
     remaining.removeAll { $0.id == eventID }
     persistPending(remaining)
-  }
-
-  private func upload(_ event: Event) async -> Bool {
-    do {
-      var request = URLRequest(url: endpoint)
-      request.httpMethod = "POST"
-      request.timeoutInterval = 10
-      request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-      request.httpBody = try NostrCanonicalJSON.encode(OwnedIdentityEventRequest(event: event))
-      let (_, response) = try await session.data(for: request)
-      guard let http = response as? HTTPURLResponse else { return false }
-      return (200..<300).contains(http.statusCode)
-    } catch {
-      return false
-    }
   }
 
   private func pendingEvents() -> [Event] {
@@ -1131,22 +1095,6 @@ enum PublishedRelayListHarvester {
   }
 }
 
-extension URLRequest {
-  /// A relay WebSocket request without permessage-deflate. URLSession
-  /// negotiates compression by default but fails with "Protocol error" on the
-  /// second compressed frame from common relays (e.g. strfry), so a query
-  /// would end after its first event. An empty extensions header opts out.
-  /// Every relay socket uses it: the long-lived feed connection, one-shot
-  /// queries, publishing and messages. A long-lived socket that kept
-  /// compression delivered one live event, then failed and reconnected in a
-  /// loop, so the feed stopped receiving posts on those relays.
-  static func nostrRelayWebSocket(_ url: URL) -> URLRequest {
-    var request = URLRequest(url: url)
-    request.setValue("", forHTTPHeaderField: "Sec-WebSocket-Extensions")
-    return request
-  }
-}
-
 /// One REQ against one relay, closed at EOSE, CLOSED or timeout. Only events
 /// whose id and signature verify are returned.
 enum NostrOneShotQuery {
@@ -1195,58 +1143,48 @@ enum NostrOneShotQuery {
     timeout: TimeInterval
   ) async -> (didComplete: Bool, events: [Event]) {
     await withCheckedContinuation { continuation in
-      DispatchQueue.global(qos: .utility).async {
-
-        let session = URLSession(configuration: .default)
-        let webSocketTask = session.webSocketTask(with: .nostrRelayWebSocket(relayURL))
-        let stateQueue = DispatchQueue(label: "nostr.one-shot.\(UUID().uuidString)")
+      let stateQueue = DispatchQueue(label: "nostr.one-shot.\(UUID().uuidString)")
+      stateQueue.async {
         var didFinish = false
         var eventsByID: [String: Event] = [:]
+        var socket: RelaySocket?
 
         func finish(didComplete: Bool) {
           guard !didFinish else { return }
           didFinish = true
-          webSocketTask.send(.string(closeMessage)) { _ in }
-          webSocketTask.cancel(with: .goingAway, reason: nil)
-          session.invalidateAndCancel()
+          socket?.send(closeMessage)
+          socket?.close()
+          socket = nil
           continuation.resume(returning: (didComplete, Array(eventsByID.values)))
         }
 
-        func receiveNext() {
-          webSocketTask.receive { result in
-            stateQueue.async {
-              guard !didFinish else { return }
-              guard case .success(let message) = result else {
+        func handle(_ socketEvent: RelaySocketEvent) {
+          guard !didFinish else { return }
+          switch socketEvent {
+          case .receiveFailed:
+            finish(didComplete: false)
+          case .frame(.text(let text)):
+            guard let relayMessage = try? RelayMessage(text: text) else { return }
+            switch relayMessage {
+            case .event(let eventSubscriptionID, let event):
+              if eventSubscriptionID == subscriptionID,
+                (try? NostrEventFactory.validateEventSignature(event)) != nil
+              {
+                eventsByID[event.id] = event
+              }
+            case .other(let values):
+              if values.count >= 2, values[1] == subscriptionID, values[0] == "EOSE" {
+                finish(didComplete: true)
+              } else if values.count >= 2, values[1] == subscriptionID, values[0] == "CLOSED" {
                 finish(didComplete: false)
-                return
               }
-              guard case .string(let text) = message,
-                let relayMessage = try? RelayMessage(text: text)
-              else {
-                receiveNext()
-                return
-              }
-
-              switch relayMessage {
-              case .event(let eventSubscriptionID, let event):
-                if eventSubscriptionID == subscriptionID,
-                  (try? NostrEventFactory.validateEventSignature(event)) != nil
-                {
-                  eventsByID[event.id] = event
-                }
-                receiveNext()
-              case .other(let values):
-                if values.count >= 2, values[1] == subscriptionID, values[0] == "EOSE" {
-                  finish(didComplete: true)
-                } else if values.count >= 2, values[1] == subscriptionID, values[0] == "CLOSED" {
-                  finish(didComplete: false)
-                } else {
-                  receiveNext()
-                }
-              case .notice:
-                receiveNext()
-              }
+            case .notice:
+              break
             }
+          case .opened, .frame(.binary), .closed, .failed:
+            // Only received frames decide the outcome, as they always have:
+            // a socket that ends reports it as a failed receive.
+            break
           }
         }
 
@@ -1255,15 +1193,14 @@ enum NostrOneShotQuery {
         stateQueue.asyncAfter(deadline: .now() + timeout) {
           finish(didComplete: false)
         }
-        webSocketTask.resume()
-        webSocketTask.send(.string(requestMessage)) { error in
+        let openedSocket = RelayTransport.shared.open(relayURL, on: stateQueue) { _, socketEvent in
+          handle(socketEvent)
+        }
+        socket = openedSocket
+        openedSocket.send(requestMessage) { error in
+          guard error != nil else { return }
           stateQueue.async {
-            guard !didFinish else { return }
-            if error != nil {
-              finish(didComplete: false)
-              return
-            }
-            receiveNext()
+            finish(didComplete: false)
           }
         }
       }

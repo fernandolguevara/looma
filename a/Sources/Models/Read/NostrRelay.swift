@@ -15,7 +15,7 @@
     - `subscribe()` / `unsubscribe()`: Convenience methods to manage all subscriptions at once.
 
  3. **Message Handling**
-    - `receiveMessage()`: Listens continuously for incoming WebSocket messages and forwards them to `parse()`.
+    - `handleSocketEvent(_:from:)`: Receives the socket's frames one at a time and forwards them to `parse()`.
     - `parse(_:)`: Processes messages based on type (event, notice, EOSE).
       Creates, updates, or links local records (`RUserProfile`, `RTextNote`, `RContactList`) using **SwiftData**.
       Temporary in-memory storage is used before the initial data bootstrap completes.
@@ -26,7 +26,7 @@
     - After bootstrap, new events continue through the same bounded write buffer.
 
  5. **Integration**
-    - Conforms to `URLSessionWebSocketDelegate` to manage WebSocket lifecycle callbacks.
+    - Opens its socket through `RelayTransport` and handles that socket's lifecycle events.
     - Works together with `NostrData` to manage relay connections and persisted data.
 
  In short, `NostrRelay` handles the live connection to Nostr relays, syncing network events into SwiftData models for offline and real-time use.
@@ -875,8 +875,9 @@ final class NostrRelay: NSObject, @unchecked Sendable {
   var onFollowersPage:
     ((_ ownerPublicKey: String, _ refreshID: UUID, _ publicKeys: Set<String>, _ isFinished: Bool) -> Void)?
 
-  var webSocketTask: URLSessionWebSocketTask?
-  private var webSocketSession: URLSession?
+  /// The socket this relay owns. Events from any other socket, such as one
+  /// retired by a reconnect, are ignored.
+  var connection: (any RelayConnection)?
   var connected = false
   var isConnecting = false
   var shouldReconnect = false
@@ -991,29 +992,21 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     pingTimer?.invalidate()
     pingTimer = nil
 
-    // Retire any previous attempt before installing the new connection. A URLSession
-    // retains its delegate until invalidated, so keeping these sessions around lets
-    // stale callbacks reopen subscriptions and schedule parallel reconnect loops.
-    let previousTask = webSocketTask
-    let previousSession = webSocketSession
-    webSocketTask = nil
-    webSocketSession = nil
-    previousTask?.cancel(with: .goingAway, reason: nil)
-    previousSession?.invalidateAndCancel()
+    // Retire any previous attempt before installing the new connection. A closed
+    // socket reports nothing more, so stale callbacks cannot reopen
+    // subscriptions or schedule parallel reconnect loops.
+    let previousConnection = connection
+    connection = nil
+    previousConnection?.close()
 
     shouldReconnect = true
     isConnecting = true
     connectionID = UUID().uuidString
-    let activeConnectionID = connectionID
     logRelay("CONNECT")
 
-    let request = URLRequest.nostrRelayWebSocket(url)
-    let session = URLSession(configuration: .default, delegate: self, delegateQueue: .main)
-    let task = session.webSocketTask(with: request)
-    webSocketSession = session
-    webSocketTask = task
-    task.resume()
-    receiveMessage(from: task, connectionID: activeConnectionID)
+    connection = RelayTransport.shared.open(url, on: .main) { [weak self] socket, event in
+      self?.handleSocketEvent(event, from: socket)
+    }
   }
 
   func needsProfileSub(for nextAuthors: Set<String>) -> Bool {
@@ -1053,13 +1046,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
       ])
       if let profileSub {
         if let cm = try? ClientMessage.subscribe(profileSub).string() {
-          self.webSocketTask?.send(
-            .string(cm),
-            completionHandler: { error in
-              if let error = error {
-                print(error)
-              }
-            })
+          send(cm)
         }
       }
     }
@@ -1068,13 +1055,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
   func unsubscribeProfiles() {
     if let profileSub = profileSub, connected {
       if let cm = try? ClientMessage.unsubscribe(profileSub.id).string() {
-        self.webSocketTask?.send(
-          .string(cm),
-          completionHandler: { error in
-            if let error {
-              print(error)
-            }
-          })
+        send(cm)
       }
     }
     self.profileSub = nil
@@ -1130,13 +1111,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
   func unsubscribeTextNotes() {
     if let textNoteSub = textNoteSub, connected {
       if let cm = try? ClientMessage.unsubscribe(textNoteSub.id).string() {
-        self.webSocketTask?.send(
-          .string(cm),
-          completionHandler: { error in
-            if let error {
-              print(error)
-            }
-          })
+        send(cm)
       }
     }
     self.textNoteSub = nil
@@ -2223,13 +2198,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
       return
     }
 
-    self.webSocketTask?.send(
-      .string(cm),
-      completionHandler: { error in
-        if let error {
-          print(error)
-        }
-      })
+    send(cm)
   }
 
   private func sendTextNotePageSubscribe(_ pageSub: TextNotePageSub) {
@@ -2271,13 +2240,15 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     }
 
     let message = "[\"REQ\",\(idJSON),\(filtersJSON.joined(separator: ","))]"
-    self.webSocketTask?.send(
-      .string(message),
-      completionHandler: { error in
-        if let error {
-          print(error)
-        }
-      })
+    send(message)
+  }
+
+  private func send(_ message: String) {
+    connection?.send(message) { error in
+      if let error {
+        print(error)
+      }
+    }
   }
 
   private func encodedJSONString<T: Encodable>(_ value: T) throws -> String {
@@ -2377,13 +2348,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
       return
     }
 
-    self.webSocketTask?.send(
-      .string(cm),
-      completionHandler: { error in
-        if let error {
-          print(error)
-        }
-      })
+    send(cm)
   }
 
   func subscribeReactions() {
@@ -2398,13 +2363,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
 
     if let reactionSub, connected {
       if let cm = try? ClientMessage.subscribe(reactionSub).string() {
-        self.webSocketTask?.send(
-          .string(cm),
-          completionHandler: { error in
-            if let error {
-              print(error)
-            }
-          })
+        send(cm)
       }
     }
   }
@@ -2412,13 +2371,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
   func unsubscribeReactions() {
     if let reactionSub = reactionSub, connected {
       if let cm = try? ClientMessage.unsubscribe(reactionSub.id).string() {
-        self.webSocketTask?.send(
-          .string(cm),
-          completionHandler: { error in
-            if let error {
-              print(error)
-            }
-          })
+        send(cm)
       }
     }
     self.reactionSub = nil
@@ -2609,13 +2562,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
       let sub = self.contactListSubs[indexOf]
       if connected {
         if let cm = try? ClientMessage.unsubscribe(sub.subscription.id).string() {
-          self.webSocketTask?.send(
-            .string(cm),
-            completionHandler: { error in
-              if let error {
-                print(error)
-              }
-            })
+          send(cm)
         }
       }
       self.contactListSubs.remove(at: indexOf)
@@ -2626,13 +2573,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     if connected {
       for sub in self.contactListSubs {
         if let cm = try? ClientMessage.unsubscribe(sub.subscription.id).string() {
-          self.webSocketTask?.send(
-            .string(cm),
-            completionHandler: { error in
-              if let error {
-                print(error)
-              }
-            })
+          send(cm)
         }
       }
     }
@@ -2764,15 +2705,12 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     pingTimer?.invalidate()
     pingTimer = nil
 
-    // Invalidate the generation before cancelling. didClose/receive completions may
-    // still arrive, but they can no longer mutate the next connection's state.
+    // A closed socket reports nothing more, so its late callbacks cannot mutate
+    // the next connection's state.
     connectionID = UUID().uuidString
-    let task = webSocketTask
-    let session = webSocketSession
-    webSocketTask = nil
-    webSocketSession = nil
-    task?.cancel(with: .goingAway, reason: nil)
-    session?.invalidateAndCancel()
+    let previousConnection = connection
+    connection = nil
+    previousConnection?.close()
     connected = false
   }
 
@@ -2796,42 +2734,56 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     }
   }
 
-  private func owns(_ task: URLSessionWebSocketTask, connectionID: String) -> Bool {
-    webSocketTask === task && self.connectionID == connectionID
+  private func owns(_ socket: any RelayConnection) -> Bool {
+    connection === socket
   }
 
-  private func receiveMessage(from task: URLSessionWebSocketTask, connectionID: String) {
-    task.receive(completionHandler: { [weak self, weak task] result in
-      guard let self, let task else { return }
-      DispatchQueue.main.async {
-        guard self.owns(task, connectionID: connectionID) else { return }
+  /// Every event of this relay's socket arrives here, on the main queue.
+  /// Events from a socket the relay no longer owns are ignored: a retired
+  /// connection must not change the state of the next one.
+  func handleSocketEvent(_ event: RelaySocketEvent, from socket: any RelayConnection) {
+    guard owns(socket) else { return }
 
-        switch result {
-        case .success(let message):
-          self.reconnectBackoff.recordHealthyConnection()
-          if case .string(let messageString) = message,
-            let relayMessage = try? RelayMessage(text: messageString)
-          {
-            self.parse(relayMessage)
-          }
-          self.receiveMessage(from: task, connectionID: connectionID)
-        case .failure(let error):
-          self.handleConnectionFailure(
-            task: task,
-            connectionID: connectionID,
-            message: "receive=\(error)"
-          )
-        }
+    switch event {
+    case .opened:
+      connected = true
+      isConnecting = false
+      shouldReconnect = true
+      reconnectWorkItem?.cancel()
+      reconnectWorkItem = nil
+      authors.removeAll()  // TODO:
+      startPing(for: socket)
+      subscribe()
+      logRelay("OPEN")
+    case .frame(let frame):
+      reconnectBackoff.recordHealthyConnection()
+      if case .text(let messageString) = frame,
+        let relayMessage = try? RelayMessage(text: messageString)
+      {
+        parse(relayMessage)
       }
-    })
+    case .receiveFailed(let error):
+      handleConnectionFailure(socket: socket, message: "receive=\(error)")
+    case .closed(let closeCode, _):
+      pingTimer?.invalidate()
+      pingTimer = nil
+      connected = false
+      isConnecting = false
+      connection = nil
+      socket.close()
+      logRelay("CLOSE code=\(closeCode)")
+      if shouldReconnect && closeCode != .normalClosure && closeCode != .goingAway {
+        retryConnect()
+      }
+    case .failed:
+      // A connection that ends also fails its pending receive, which is
+      // handled above.
+      break
+    }
   }
 
-  private func handleConnectionFailure(
-    task: URLSessionWebSocketTask,
-    connectionID: String,
-    message: String
-  ) {
-    guard owns(task, connectionID: connectionID) else { return }
+  private func handleConnectionFailure(socket: any RelayConnection, message: String) {
+    guard owns(socket) else { return }
 
     logRelay("ERROR \(message)")
     pingTimer?.invalidate()
@@ -2839,35 +2791,31 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     connected = false
     isConnecting = false
 
-    let session = webSocketSession
-    webSocketTask = nil
-    webSocketSession = nil
-    task.cancel(with: .goingAway, reason: nil)
-    session?.invalidateAndCancel()
+    connection = nil
+    socket.close()
     retryConnect()
   }
 
-  private func startPing(for task: URLSessionWebSocketTask, connectionID: String) {
+  private func startPing(for socket: any RelayConnection) {
     pingTimer?.invalidate()
     pingTimer = Timer.scheduledTimer(withTimeInterval: 30.0, repeats: true) {
-      [weak self, weak task] _ in
-      guard let self, let task, self.owns(task, connectionID: connectionID) else { return }
-      task.sendPing(pongReceiveHandler: { [weak self, weak task] error in
-        guard let self, let task else { return }
+      [weak self, weak socket] _ in
+      guard let self, let socket, self.owns(socket) else { return }
+      socket.sendPing { [weak self, weak socket] error in
+        guard let self, let socket else { return }
         DispatchQueue.main.async {
           guard let error else {
-            if self.owns(task, connectionID: connectionID) {
+            if self.owns(socket) {
               self.reconnectBackoff.recordHealthyConnection()
             }
             return
           }
           self.handleConnectionFailure(
-            task: task,
-            connectionID: connectionID,
+            socket: socket,
             message: "ping=\(error.localizedDescription)"
           )
         }
-      })
+      }
     }
   }
 
@@ -3666,44 +3614,6 @@ final class NostrRelay: NSObject, @unchecked Sendable {
 
         }
       }
-    }
-  }
-}
-
-extension NostrRelay: URLSessionWebSocketDelegate {
-  func urlSession(
-    _ session: URLSession, webSocketTask: URLSessionWebSocketTask,
-    didOpenWithProtocol protocol: String?
-  ) {
-    guard self.webSocketTask === webSocketTask else { return }
-
-    connected = true
-    isConnecting = false
-    shouldReconnect = true
-    reconnectWorkItem?.cancel()
-    reconnectWorkItem = nil
-    authors.removeAll()  // TODO:
-    startPing(for: webSocketTask, connectionID: connectionID)
-    subscribe()
-    logRelay("OPEN")
-  }
-
-  func urlSession(
-    _ session: URLSession, webSocketTask: URLSessionWebSocketTask,
-    didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?
-  ) {
-    guard self.webSocketTask === webSocketTask else { return }
-
-    pingTimer?.invalidate()
-    pingTimer = nil
-    connected = false
-    isConnecting = false
-    self.webSocketTask = nil
-    self.webSocketSession = nil
-    session.finishTasksAndInvalidate()
-    logRelay("CLOSE code=\(closeCode)")
-    if shouldReconnect && closeCode != .normalClosure && closeCode != .goingAway {
-      retryConnect()
     }
   }
 }

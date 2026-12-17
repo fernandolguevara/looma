@@ -9,6 +9,7 @@
 /* Begin PBXBuildFile section */
 		00B66C012EB70000007FF8F2 /* ThreadProtocolTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00B66C002EB70000007FF8F2 /* ThreadProtocolTests.swift */; };
 		A0C0DE000000000000000029 /* EmbeddedEventTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE000000000000000028 /* EmbeddedEventTests.swift */; };
+		A0C0DE000000000000000113 /* TransportTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE000000000000000112 /* TransportTests.swift */; };
 		00B66D112EB80000007FF8F2 /* ProfileSearchTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00B66D102EB80000007FF8F2 /* ProfileSearchTests.swift */; };
 		C7A1B2C3D4E5F60718293A41 /* CrewGraphTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C7A1B2C3D4E5F60718293A42 /* CrewGraphTests.swift */; };
 		00B66E112EB90000007FF8F2 /* HomeFeedBackpressureTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00B66E102EB90000007FF8F2 /* HomeFeedBackpressureTests.swift */; };
@@ -134,6 +135,7 @@
 		A0C0DE000000000000000004 /* RemoteVideoCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE000000000000000003 /* RemoteVideoCache.swift */; };
 		A0C0DE00000000000000000A /* RemoteVideoResourceLoader.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE000000000000000009 /* RemoteVideoResourceLoader.swift */; };
 		A0C0DE000000000000000008 /* ByteRangeSet.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE000000000000000007 /* ByteRangeSet.swift */; };
+		A0C0DE000000000000000111 /* Transports.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE000000000000000110 /* Transports.swift */; };
 		14CDB0EE2A03F3A8003D6787 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 14CDB0ED2A03F3A8003D6787 /* Assets.xcassets */; };
 		A1C0A1C0A1C0A1C0A1C0A102 /* AppIcon.icon in Resources */ = {isa = PBXBuildFile; fileRef = A1C0A1C0A1C0A1C0A1C0A101 /* AppIcon.icon */; };
 		14CDB0F22A03F3A9003D6787 /* Preview Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 14CDB0F12A03F3A9003D6787 /* Preview Assets.xcassets */; };
@@ -327,6 +329,7 @@
 		00B66C002EB70000007FF8F2 /* ThreadProtocolTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThreadProtocolTests.swift; sourceTree = "<group>"; };
 		00B66C022EB70000007FF8F2 /* aTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = aTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		A0C0DE000000000000000028 /* EmbeddedEventTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EmbeddedEventTests.swift; sourceTree = "<group>"; };
+		A0C0DE000000000000000112 /* TransportTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TransportTests.swift; sourceTree = "<group>"; };
 		00B66D102EB80000007FF8F2 /* ProfileSearchTests.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = ProfileSearchTests.swift; sourceTree = "<group>"; };
 		C7A1B2C3D4E5F60718293A42 /* CrewGraphTests.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = CrewGraphTests.swift; sourceTree = "<group>"; };
 		00B66E102EB90000007FF8F2 /* HomeFeedBackpressureTests.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = HomeFeedBackpressureTests.swift; sourceTree = "<group>"; };
@@ -453,6 +456,7 @@
 		A0C0DE000000000000000003 /* RemoteVideoCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteVideoCache.swift; sourceTree = "<group>"; };
 		A0C0DE000000000000000009 /* RemoteVideoResourceLoader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteVideoResourceLoader.swift; sourceTree = "<group>"; };
 		A0C0DE000000000000000007 /* ByteRangeSet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ByteRangeSet.swift; sourceTree = "<group>"; };
+		A0C0DE000000000000000110 /* Transports.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Transports.swift; sourceTree = "<group>"; };
 		14CDB0ED2A03F3A8003D6787 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		A1C0A1C0A1C0A1C0A1C0A101 /* AppIcon.icon */ = {isa = PBXFileReference; lastKnownFileType = folder.iconcomposer.icon; path = AppIcon.icon; sourceTree = "<group>"; };
 		14CDB0EF2A03F3A8003D6787 /* a.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = a.entitlements; sourceTree = "<group>"; };
@@ -645,6 +649,7 @@
 				A0C0DE000000000000000003 /* RemoteVideoCache.swift */,
 				A0C0DE000000000000000009 /* RemoteVideoResourceLoader.swift */,
 				A0C0DE000000000000000007 /* ByteRangeSet.swift */,
+				A0C0DE000000000000000110 /* Transports.swift */,
 				00B670002EBB0000007FF8F2 /* ContentSafety.swift */,
 				00D001002F00000000000001 /* Moderation.swift */,
 				00B676002EC10000007FF8F2 /* IncrementalListPagination.swift */,
@@ -994,6 +999,7 @@
 				00B66C002EB70000007FF8F2 /* ThreadProtocolTests.swift */,
 				00B66D102EB80000007FF8F2 /* ProfileSearchTests.swift */,
 				A0C0DE000000000000000028 /* EmbeddedEventTests.swift */,
+				A0C0DE000000000000000112 /* TransportTests.swift */,
 				C7A1B2C3D4E5F60718293A42 /* CrewGraphTests.swift */,
 				00B66E102EB90000007FF8F2 /* HomeFeedBackpressureTests.swift */,
 				00B66F102EBA0000007FF8F2 /* LinkPreviewTests.swift */,
@@ -1688,6 +1694,7 @@
 				00B66C012EB70000007FF8F2 /* ThreadProtocolTests.swift in Sources */,
 				00B66D112EB80000007FF8F2 /* ProfileSearchTests.swift in Sources */,
 				A0C0DE000000000000000029 /* EmbeddedEventTests.swift in Sources */,
+				A0C0DE000000000000000113 /* TransportTests.swift in Sources */,
 				C7A1B2C3D4E5F60718293A41 /* CrewGraphTests.swift in Sources */,
 				00B66E112EB90000007FF8F2 /* HomeFeedBackpressureTests.swift in Sources */,
 				00B66F112EBA0000007FF8F2 /* LinkPreviewTests.swift in Sources */,
@@ -1706,6 +1713,7 @@
 				A0C0DE000000000000000004 /* RemoteVideoCache.swift in Sources */,
 				A0C0DE00000000000000000A /* RemoteVideoResourceLoader.swift in Sources */,
 				A0C0DE000000000000000008 /* ByteRangeSet.swift in Sources */,
+				A0C0DE000000000000000111 /* Transports.swift in Sources */,
 				00B676012EC10000007FF8F2 /* IncrementalListPagination.swift in Sources */,
 				00B672012EBD0000007FF8F2 /* LegalView.swift in Sources */,
 				00B674012EBF0000007FF8F2 /* IdentityFaceMotionCatalog.swift in Sources */,

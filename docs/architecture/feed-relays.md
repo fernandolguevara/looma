@@ -39,9 +39,17 @@
   and the author's NIP-65 write relays, while enabled protection presents the
   same authenticated external-relay action used by quoted notes. Resolving the
   original replaces the row in place and never creates a second feed item.
+- Every relay socket is opened by `RelayTransport`: the long-lived feed
+  connection, one-shot queries, publishing and messages. It is the only code
+  that creates WebSocket tasks, all on one `URLSession`. Each caller still
+  gets its own socket, and the session allows
+  `RelayTransport.maximumSocketsPerRelay` sockets per relay so callers are not
+  queued behind each other. A socket reports its events on the caller's queue,
+  one at a time, and asks for the next frame only after the caller handled the
+  previous one. After `close()` it reports nothing more, so a retired socket
+  cannot change the state of the connection that replaced it.
 - Every relay socket is opened with `URLRequest.nostrRelayWebSocket`, which
-  turns off permessage-deflate: the long-lived feed connection, one-shot
-  queries, publishing and messages. URLSession's compression fails on the
+  turns off permessage-deflate. URLSession's compression fails on the
   second compressed frame from common relays (strfry), so a socket that kept it
   delivered one live event and then failed and reconnected in a loop: the
   new-posts counter showed one post and the feed stopped receiving any.

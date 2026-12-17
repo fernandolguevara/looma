@@ -1516,7 +1516,7 @@ final class HomeFeedBackpressureTests: XCTestCase {
   }
 
   @MainActor
-  func testStaleWebSocketCallbacksCannotReplaceCurrentConnectionState() throws {
+  func testStaleSocketEventsCannotReplaceCurrentConnectionState() throws {
     let schema = Schema([RTextNote.self, RRepost.self, RUserProfile.self])
     let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
     let container = try ModelContainer(for: schema, configurations: [configuration])
@@ -1530,36 +1530,35 @@ final class HomeFeedBackpressureTests: XCTestCase {
         admission.admit(eventID: eventID, createdAt: createdAt, item: item)
       }
     )
-    let session = URLSession(configuration: .ephemeral)
-    let currentTask = session.webSocketTask(
-      with: try XCTUnwrap(URL(string: "wss://current.example.com"))
-    )
-    let staleTask = session.webSocketTask(
-      with: try XCTUnwrap(URL(string: "wss://stale.example.com"))
-    )
+    let current = RecordingRelayConnection(url: try XCTUnwrap(URL(string: "wss://current.example.com")))
+    let stale = RecordingRelayConnection(url: try XCTUnwrap(URL(string: "wss://stale.example.com")))
 
-    relay.webSocketTask = currentTask
+    relay.connection = current
     relay.connected = false
     relay.isConnecting = true
     relay.shouldReconnect = true
 
-    relay.urlSession(session, webSocketTask: staleTask, didOpenWithProtocol: nil)
+    relay.handleSocketEvent(.opened, from: stale)
     XCTAssertFalse(relay.connected)
     XCTAssertTrue(relay.isConnecting)
-    XCTAssertTrue(relay.webSocketTask === currentTask)
+    XCTAssertTrue(relay.connection === current)
+    XCTAssertTrue(current.sentMessages.isEmpty)
 
-    relay.urlSession(
-      session,
-      webSocketTask: staleTask,
-      didCloseWith: .abnormalClosure,
-      reason: nil
-    )
+    relay.handleSocketEvent(.closed(code: .abnormalClosure, reason: nil), from: stale)
     XCTAssertFalse(relay.connected)
     XCTAssertTrue(relay.isConnecting)
-    XCTAssertTrue(relay.webSocketTask === currentTask)
+    XCTAssertTrue(relay.connection === current)
+
+    relay.handleSocketEvent(.receiveFailed(URLError(.networkConnectionLost)), from: stale)
+    XCTAssertFalse(relay.connected)
+    XCTAssertTrue(relay.isConnecting)
+    XCTAssertTrue(relay.connection === current)
+    XCTAssertFalse(current.isClosed)
+    XCTAssertFalse(relay.isAwaitingReconnect)
 
     relay.disconnect()
-    session.invalidateAndCancel()
+    XCTAssertTrue(current.isClosed)
+    XCTAssertNil(relay.connection)
   }
 
   func testCapacitySaturatesOnceAndDropsHomeOnlyOverflow() {

@@ -1,6 +1,6 @@
 # Intents, jobs, protocol modules and transports
 
-Status: proposal. Nothing here is implemented yet; the current contracts
+Status: proposal, stage 1 in progress. The current contracts
 (`ARCHITECTURE.md` and `docs/architecture/`) still describe how the app works.
 
 ## Goals
@@ -155,8 +155,21 @@ adapters behind one interface in the app's own types:
 - `close(subscription)`.
 
 v1: NIP-01 over WebSocket (internet relays) and the HTTP identity store. Later:
-LAN WebSocket and Bluetooth / Wi-Fi Direct. One shared pool replaces the five
-places that open their own WebSockets today.
+LAN WebSocket and Bluetooth / Wi-Fi Direct.
+
+Stage 1 puts the adapters underneath, in `Transports.swift`:
+
+- `RelayTransport` opens every relay WebSocket on one `URLSession`. A
+  `RelaySocket` reports typed events (`opened`, `frame`, `receiveFailed`,
+  `closed`, `failed`) on the caller's queue and pulls one frame at a time.
+  Callers depend on the `RelayConnection` protocol, so tests drive them with a
+  fake socket.
+- `IdentityEventHTTPTransport` moves events to and from the identity store;
+  `OwnedIdentityEventStore` keeps the queue, retries and validation.
+
+Each caller still has its own socket. Sharing one socket per relay between
+callers, and the `subscribe` / `publish` interface above, come with the source
+router: they need per-relay subscription limits and AUTH per connection.
 
 ## Across devices
 
@@ -254,7 +267,7 @@ The fastest option that meets the budgets with the least risk wins.
 Each stage ships on its own and keeps the app working.
 
 1. **Transport interface and one pool.** Wrap the five WebSocket call sites and
-   the HTTP identity store. No behaviour change.
+   the HTTP identity store. No behaviour change. *(On `feat/transport-layer`.)*
 2. **Job runner.** Move Circle of Trust (`CrewGraphStore`) onto it as the first
    job, with real progress in Settings. Quote and reply-parent lookups become
    jobs that tell "not found" from "could not load".
