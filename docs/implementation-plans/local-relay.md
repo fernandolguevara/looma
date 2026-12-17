@@ -1,6 +1,6 @@
 # Intents, jobs, protocol modules and transports
 
-Status: proposal; stages 1 and 2 in progress. The current contracts
+Status: proposal; stages 1 to 3 in progress. The current contracts
 (`ARCHITECTURE.md` and `docs/architecture/`) still describe how the app works.
 
 ## Goals
@@ -215,7 +215,18 @@ Two different needs, solved differently.
   `distributed actor` requires.
 - The transport interface can address a peer, not only a relay.
 
-## Event store engine (open decision)
+## Event store engine (decided: SQLite through GRDB)
+
+The benchmark below ran on 2026-12-16 (`aTests/EventStoreBenchmarkTests.swift`,
+opt-in): 100,000 generated events from 2,000 authors with 312,000 indexed
+tags, Debug build on the simulator, both engines returning identical answers.
+SQLite through GRDB answered tag queries (`#e`, `#p`, `#t`) about 15 times
+faster than SwiftData, newest replaceable events 6 to 16 times faster, the
+feed page 2.4 times faster, and used less disk (135 MB against 161 MB). Load
+times were dominated by Debug-build Swift code in both engines. Numbers on an
+iPhone will be slower; the ratios are what decided.
+
+The original comparison, before measuring:
 
 | | SwiftData | SQLite (GRDB) | nostrdb |
 |---|---|---|---|
@@ -275,6 +286,8 @@ Each stage ships on its own and keeps the app working.
    `CrewGraphRefreshJob` with its progress in Feed Settings.)*
 3. **Event store engine.** Benchmark, choose, and store notes, reposts and
    lookup-only events; feeds, threads and quotes read through intents.
+   *(Chosen: SQLite through GRDB. `NostrEventStore` exists and serves quote,
+   reply-parent and repost lookups; feeds and threads are next.)*
 4. **Profiles and lists.** Kind 0, kind 3, relay lists; follow changes merge
    three ways.
 5. **Direct messages.**

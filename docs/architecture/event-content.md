@@ -132,9 +132,15 @@ is a typed model with a parser, a renderer fallback, fixtures and tests.
   relays. A relay limit bounds how many run at once, never which are asked.
   Replaceable articles are selected (newest wins) after every relay has
   answered or timed out; an id names one event, so the first valid answer wins.
-  Results are kept in bounded session caches, never in SwiftData: one
-  `NSCache` each for articles, other addressable events and lookup-only
-  events, at most 200 entries each (`EmbeddedEventLookup.bounded`).
+  Every event a lookup finds is verified and written to the device's event
+  store (`NostrEventStore`, SQLite through GRDB), never to SwiftData. A lookup
+  by id reads the store before any relay, so a quoted poll, voice message,
+  picture post or external note shows without a request once it has been seen;
+  addressable events can change, so they are always asked for and the store
+  keeps the newest. Parsed results are also kept in bounded session caches for
+  synchronous reads during layout: one `NSCache` each for articles, other
+  addressable events and lookup-only events, at most 200 entries each
+  (`EmbeddedEventLookup.bounded`).
 - **Quotes**: a `nevent` that names a lookup-only kind goes straight to
   `EmbeddedEventLookup`. A `note` or a `nevent` without a kind is a note until
   no note answers, then it is tried as lookup-only. `EventReferenceLookupJob`

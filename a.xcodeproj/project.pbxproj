@@ -12,6 +12,8 @@
 		A0C0DE000000000000000113 /* TransportTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE000000000000000112 /* TransportTests.swift */; };
 		A0C0DE000000000000000117 /* JobTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE000000000000000116 /* JobTests.swift */; };
 		A0C0DE00000000000000011B /* EventStoreBenchmarkTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE00000000000000011C /* EventStoreBenchmarkTests.swift */; };
+		A0C0DE00000000000000011E /* NostrEventStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE00000000000000011D /* NostrEventStore.swift */; };
+		A0C0DE000000000000000121 /* NostrEventStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE000000000000000120 /* NostrEventStoreTests.swift */; };
 		A0C0DE00000000000000011A /* GRDB in Frameworks */ = {isa = PBXBuildFile; productRef = A0C0DE000000000000000119 /* GRDB */; };
 		00B66D112EB80000007FF8F2 /* ProfileSearchTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00B66D102EB80000007FF8F2 /* ProfileSearchTests.swift */; };
 		C7A1B2C3D4E5F60718293A41 /* CrewGraphTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C7A1B2C3D4E5F60718293A42 /* CrewGraphTests.swift */; };
@@ -336,6 +338,8 @@
 		A0C0DE000000000000000112 /* TransportTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TransportTests.swift; sourceTree = "<group>"; };
 		A0C0DE000000000000000116 /* JobTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JobTests.swift; sourceTree = "<group>"; };
 		A0C0DE00000000000000011C /* EventStoreBenchmarkTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EventStoreBenchmarkTests.swift; sourceTree = "<group>"; };
+		A0C0DE00000000000000011D /* NostrEventStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NostrEventStore.swift; sourceTree = "<group>"; };
+		A0C0DE000000000000000120 /* NostrEventStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NostrEventStoreTests.swift; sourceTree = "<group>"; };
 		00B66D102EB80000007FF8F2 /* ProfileSearchTests.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = ProfileSearchTests.swift; sourceTree = "<group>"; };
 		C7A1B2C3D4E5F60718293A42 /* CrewGraphTests.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = CrewGraphTests.swift; sourceTree = "<group>"; };
 		00B66E102EB90000007FF8F2 /* HomeFeedBackpressureTests.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = HomeFeedBackpressureTests.swift; sourceTree = "<group>"; };
@@ -631,7 +635,6 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				A0C0DE00000000000000011A /* GRDB in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -639,6 +642,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				A0C0DE00000000000000011A /* GRDB in Frameworks */,
 				14CDB1002A03F42F003D6787 /* NostrKit in Frameworks */,
 				14CDB11E2A04624C003D6787 /* SDWebImageSVGCoder in Frameworks */,
 				14CDB1212A046274003D6787 /* SDWebImageSwiftUI in Frameworks */,
@@ -676,9 +680,18 @@
 			isa = PBXGroup;
 			children = (
 				00B669DF2EAE67CB007FF8F2 /* Read */,
+				A0C0DE00000000000000011F /* Store */,
 				00B669E02EAE67D1007FF8F2 /* Write */,
 			);
 			path = Models;
+			sourceTree = "<group>";
+		};
+		A0C0DE00000000000000011F /* Store */ = {
+			isa = PBXGroup;
+			children = (
+				A0C0DE00000000000000011D /* NostrEventStore.swift */,
+			);
+			path = Store;
 			sourceTree = "<group>";
 		};
 		00B669DF2EAE67CB007FF8F2 /* Read */ = {
@@ -1011,6 +1024,7 @@
 				A0C0DE000000000000000112 /* TransportTests.swift */,
 				A0C0DE000000000000000116 /* JobTests.swift */,
 				A0C0DE00000000000000011C /* EventStoreBenchmarkTests.swift */,
+				A0C0DE000000000000000120 /* NostrEventStoreTests.swift */,
 				C7A1B2C3D4E5F60718293A42 /* CrewGraphTests.swift */,
 				00B66E102EB90000007FF8F2 /* HomeFeedBackpressureTests.swift */,
 				00B66F102EBA0000007FF8F2 /* LinkPreviewTests.swift */,
@@ -1431,9 +1445,6 @@
 				00B66C0C2EB70000007FF8F2 /* PBXTargetDependency */,
 			);
 			name = aTests;
-			packageProductDependencies = (
-				A0C0DE000000000000000119 /* GRDB */,
-			);
 			productName = aTests;
 			productReference = 00B66C022EB70000007FF8F2 /* aTests.xctest */;
 			productType = "com.apple.product-type.bundle.unit-test";
@@ -1458,6 +1469,7 @@
 				14CDB0FF2A03F42F003D6787 /* NostrKit */,
 				14CDB11D2A04624C003D6787 /* SDWebImageSVGCoder */,
 				14CDB1202A046274003D6787 /* SDWebImageSwiftUI */,
+				A0C0DE000000000000000119 /* GRDB */,
 			);
 			productName = a;
 			productReference = 14CDB0E62A03F3A6003D6787 /* a.app */;
@@ -1712,6 +1724,7 @@
 				A0C0DE000000000000000113 /* TransportTests.swift in Sources */,
 				A0C0DE000000000000000117 /* JobTests.swift in Sources */,
 				A0C0DE00000000000000011B /* EventStoreBenchmarkTests.swift in Sources */,
+				A0C0DE000000000000000121 /* NostrEventStoreTests.swift in Sources */,
 				C7A1B2C3D4E5F60718293A41 /* CrewGraphTests.swift in Sources */,
 				00B66E112EB90000007FF8F2 /* HomeFeedBackpressureTests.swift in Sources */,
 				00B66F112EBA0000007FF8F2 /* LinkPreviewTests.swift in Sources */,
@@ -1732,6 +1745,7 @@
 				A0C0DE000000000000000008 /* ByteRangeSet.swift in Sources */,
 				A0C0DE000000000000000111 /* Transports.swift in Sources */,
 				A0C0DE000000000000000115 /* Jobs.swift in Sources */,
+				A0C0DE00000000000000011E /* NostrEventStore.swift in Sources */,
 				00B676012EC10000007FF8F2 /* IncrementalListPagination.swift in Sources */,
 				00B672012EBD0000007FF8F2 /* LegalView.swift in Sources */,
 				00B674012EBF0000007FF8F2 /* IdentityFaceMotionCatalog.swift in Sources */,

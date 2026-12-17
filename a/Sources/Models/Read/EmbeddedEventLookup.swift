@@ -11,7 +11,9 @@ import SwiftData
 /// Each lookup is a one-shot query per relay, from the reference's hints, the
 /// author's published write relays and this device's relays, in that order. A
 /// relay limit bounds how many run at once, never which relays are asked.
-/// Results are remembered for the session in bounded caches, never persisted.
+/// Every event a lookup finds is written to the device's event store, and a
+/// lookup by id reads the store before the network. Bounded session caches
+/// keep the parsed results for synchronous reads during layout.
 @MainActor
 enum EmbeddedEventLookup {
   /// A watchdog per relay: a relay that has not answered by then has failed.
@@ -116,7 +118,13 @@ enum EmbeddedEventLookup {
     let events = await query(filterJSON: filterJSON, relays: relays, stopsAtFirstEvent: false).events
 
     let versions = events.filter(reference.matches)
-    return versions.max(by: { $0.createdAt.timestamp < $1.createdAt.timestamp })
+    let newest = versions.max(by: { $0.createdAt.timestamp < $1.createdAt.timestamp })
+    if let newest {
+      // Addressable events can change, so they are always asked for; the
+      // store keeps the newest version for the readers that come next.
+      _ = try? await NostrEventStore.shared.insert([newest])
+    }
+    return newest
   }
 
   // MARK: Lookup-only events
@@ -138,6 +146,15 @@ enum EmbeddedEventLookup {
     if let kind = reference.kind, !LookupOnlyEventKind.contains(kind) { return .notFound }
     guard let filterJSON = LookupOnlyEventKind.filterJSON(id: reference.id) else { return .notFound }
 
+    // An id names one event that never changes: one on the device is the answer.
+    if let stored = try? await NostrEventStore.shared.event(id: reference.id),
+      Self.matches(stored, reference),
+      let event = LookupOnlyEvent(event: stored)
+    {
+      remember(event)
+      return .found(event)
+    }
+
     let plan = await relayReadPlan(
       hints: reference.relayHints,
       authorPublicKey: reference.publicKey,
@@ -147,19 +164,22 @@ enum EmbeddedEventLookup {
     let relays = allowsExternalRelayReads ? plan.allRelayURLs : plan.trustedRelayURLs
     let result = await query(filterJSON: filterJSON, relays: relays, stopsAtFirstEvent: true)
 
-    let matching = result.events.first(where: {
-      $0.id == reference.id
-        && (reference.publicKey == nil
-          || $0.publicKey.lowercased() == reference.publicKey?.lowercased())
-    })
+    let matching = result.events.first { Self.matches($0, reference) }
     if let matching {
       // The event exists. One that does not parse is unsupported, not missing
       // from a relay that did not answer.
       guard let event = LookupOnlyEvent(event: matching) else { return .notFound }
+      _ = try? await NostrEventStore.shared.insert([matching])
       remember(event)
       return .found(event)
     }
     return LookupResult(nil, sourceOutcomes: result.sourceOutcomes)
+  }
+
+  private static func matches(_ event: Event, _ reference: NostrEventReference) -> Bool {
+    event.id == reference.id
+      && (reference.publicKey == nil
+        || event.publicKey.lowercased() == reference.publicKey?.lowercased())
   }
 
   /// Keyed by the event's id, which is the id every reference to it names.

@@ -1,0 +1,290 @@
+// a
+
+import Foundation
+import GRDB
+import NostrKit
+
+/// Which events a store query returns, in NIP-01 terms. Tag conditions use
+/// single-letter tag names, the ones relays index.
+struct StoreFilter: Equatable, Sendable {
+  var ids: [String]? = nil
+  var authors: [String]? = nil
+  var kinds: [Int]? = nil
+  /// Tag name (one letter) to accepted values: `["e": [noteID]]`.
+  var tags: [String: [String]] = [:]
+  var since: Int? = nil
+  var until: Int? = nil
+  var limit: Int? = nil
+}
+
+/// The device's copy of signed Nostr events, in SQLite through GRDB.
+///
+/// The rules relays follow are applied here once, so every reader gets the
+/// same answer (NIP-01, NIP-09):
+/// - an event is kept once, by id, and only if its id and signature verify;
+/// - a replaceable event (kinds 0, 3, 10000–19999) keeps only the newest per
+///   author and kind, an addressable one (30000–39999) the newest per author,
+///   kind and `d` tag; on equal times the lowest id wins;
+/// - a deletion (kind 5) removes the author's events it names and keeps them
+///   from coming back;
+/// - ephemeral events (20000–29999) are never stored.
+///
+/// Every single-letter tag is indexed with its event's kind, author and time,
+/// so replies, mentions, hashtags and reactions are index lookups.
+/// GRDB's database writers are safe to use from any thread.
+final class NostrEventStore: @unchecked Sendable {
+  static let shared = NostrEventStore.openDefault()
+
+  private let writer: any DatabaseWriter
+
+  init(writer: any DatabaseWriter) throws {
+    self.writer = writer
+    try Self.migrator.migrate(writer)
+  }
+
+  /// The app's store in Application Support. If it cannot be opened (a full
+  /// disk, a damaged file), the app keeps working with a store in memory.
+  private static func openDefault() -> NostrEventStore {
+    do {
+      let directory = try FileManager.default.url(
+        for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true
+      ).appendingPathComponent("EventStore", isDirectory: true)
+      try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+      var configuration = Configuration()
+      configuration.prepareDatabase { db in
+        try db.execute(sql: "PRAGMA synchronous = NORMAL")
+      }
+      let pool = try DatabasePool(
+        path: directory.appendingPathComponent("events.sqlite").path,
+        configuration: configuration
+      )
+      return try NostrEventStore(writer: pool)
+    } catch {
+      print("[EventStore] Using an in-memory store: \(error)")
+      // An in-memory queue with the same schema cannot fail to open.
+      return try! NostrEventStore(writer: DatabaseQueue())
+    }
+  }
+
+  private static var migrator: DatabaseMigrator {
+    var migrator = DatabaseMigrator()
+    migrator.registerMigration("v1") { db in
+      try db.execute(sql: """
+        CREATE TABLE events(
+          rowid INTEGER PRIMARY KEY,
+          id TEXT NOT NULL UNIQUE,
+          pubkey TEXT NOT NULL,
+          kind INTEGER NOT NULL,
+          created_at INTEGER NOT NULL,
+          d_tag TEXT,
+          json TEXT NOT NULL
+        );
+        CREATE INDEX events_author ON events(pubkey, kind, created_at DESC);
+        CREATE INDEX events_kind ON events(kind, created_at DESC);
+        CREATE INDEX events_coordinate ON events(pubkey, kind, d_tag) WHERE d_tag IS NOT NULL;
+        CREATE TABLE tags(
+          event INTEGER NOT NULL REFERENCES events(rowid) ON DELETE CASCADE,
+          name TEXT NOT NULL,
+          value TEXT NOT NULL,
+          kind INTEGER NOT NULL,
+          pubkey TEXT NOT NULL,
+          created_at INTEGER NOT NULL
+        );
+        CREATE INDEX tags_value ON tags(name, value, kind, created_at DESC);
+        CREATE INDEX tags_event ON tags(event);
+        CREATE TABLE deletions(
+          event_id TEXT NOT NULL,
+          pubkey TEXT NOT NULL,
+          PRIMARY KEY(event_id, pubkey)
+        ) WITHOUT ROWID;
+        """)
+    }
+    return migrator
+  }
+
+  // MARK: Writing
+
+  /// Verifies and stores `events`, applying the replaceable, addressable and
+  /// deletion rules. Returns the ids that were stored; an event that is
+  /// invalid, already stored, older than the stored version or deleted is
+  /// not. Verification runs before the write, off the caller's actor.
+  @discardableResult
+  func insert(_ events: [Event]) async throws -> [String] {
+    let verified = events.filter {
+      !Self.isEphemeral($0.kind.integerValue)
+        && (try? NostrEventFactory.validateEventSignature($0)) != nil
+    }
+    guard !verified.isEmpty else { return [] }
+    return try await writer.write { db in
+      try verified.compactMap { try Self.insert($0, in: db) ? $0.id : nil }
+    }
+  }
+
+  private static func isEphemeral(_ kind: Int) -> Bool { (20_000..<30_000).contains(kind) }
+  private static func isReplaceable(_ kind: Int) -> Bool {
+    kind == 0 || kind == 3 || (10_000..<20_000).contains(kind)
+  }
+  private static func isAddressable(_ kind: Int) -> Bool { (30_000..<40_000).contains(kind) }
+
+  private static func dTag(of event: Event) -> String? {
+    guard isAddressable(event.kind.integerValue) else { return nil }
+    return event.tags.first(where: { $0.id == "d" })?.otherInformation.first ?? ""
+  }
+
+  /// NIP-01: the newer event wins; on equal times, the lowest id.
+  private static func supersedes(
+    _ event: Event, createdAt: Int, id: String
+  ) -> Bool {
+    let time = event.createdAt.timestamp
+    return time > createdAt || (time == createdAt && event.id < id)
+  }
+
+  private static func insert(_ event: Event, in db: Database) throws -> Bool {
+    let kind = event.kind.integerValue
+    let pubkey = event.publicKey.lowercased()
+
+    if try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM events WHERE id = ?)", arguments: [event.id]) == true {
+      return false
+    }
+    if try Bool.fetchOne(
+      db,
+      sql: "SELECT EXISTS(SELECT 1 FROM deletions WHERE event_id = ? AND pubkey = ?)",
+      arguments: [event.id, pubkey]
+    ) == true {
+      return false
+    }
+
+    let dTag = dTag(of: event)
+    if isReplaceable(kind) || dTag != nil {
+      let current = try Row.fetchAll(
+        db,
+        sql: dTag == nil
+          ? "SELECT rowid, id, created_at FROM events WHERE pubkey = ? AND kind = ?"
+          : "SELECT rowid, id, created_at FROM events WHERE pubkey = ? AND kind = ? AND d_tag = ?",
+        arguments: dTag == nil ? [pubkey, kind] : [pubkey, kind, dTag]
+      )
+      for row in current {
+        let rowID: Int64 = row["rowid"]
+        guard supersedes(event, createdAt: row["created_at"], id: row["id"]) else { return false }
+        try db.execute(sql: "DELETE FROM events WHERE rowid = ?", arguments: [rowID])
+      }
+    }
+
+    let json = String(data: try JSONEncoder().encode(event), encoding: .utf8) ?? ""
+    try db.execute(
+      sql: "INSERT INTO events(id, pubkey, kind, created_at, d_tag, json) VALUES (?, ?, ?, ?, ?, ?)",
+      arguments: [event.id, pubkey, kind, event.createdAt.timestamp, dTag, json]
+    )
+    let rowID = db.lastInsertedRowID
+    let insertTag = try db.cachedStatement(sql: """
+      INSERT INTO tags(event, name, value, kind, pubkey, created_at) VALUES (?, ?, ?, ?, ?, ?)
+      """)
+    for tag in event.tags where tag.id.count == 1 {
+      guard let value = tag.otherInformation.first else { continue }
+      try insertTag.execute(arguments: [rowID, tag.id, value, kind, pubkey, event.createdAt.timestamp])
+    }
+
+    if kind == 5 {
+      // NIP-09: only the author's own events are deleted.
+      for tag in event.tags where tag.id == "e" {
+        guard let deletedID = tag.otherInformation.first else { continue }
+        try db.execute(
+          sql: "INSERT OR IGNORE INTO deletions(event_id, pubkey) VALUES (?, ?)",
+          arguments: [deletedID, pubkey]
+        )
+        try db.execute(
+          sql: "DELETE FROM events WHERE id = ? AND pubkey = ?",
+          arguments: [deletedID, pubkey]
+        )
+      }
+    }
+    return true
+  }
+
+  // MARK: Reading
+
+  func event(id: String) async throws -> Event? {
+    try await writer.read { db in
+      try Self.events(db, sql: "SELECT json FROM events WHERE id = ?", arguments: [id]).first
+    }
+  }
+
+  /// Events that match `filter`, newest first (equal times by id).
+  func events(matching filter: StoreFilter) async throws -> [Event] {
+    try await writer.read { db in try Self.fetch(filter, in: db) }
+  }
+
+  /// How many events match `filter`, without reading them.
+  func count(matching filter: StoreFilter) async throws -> Int {
+    try await writer.read { db in
+      let (whereSQL, arguments) = Self.whereClause(filter)
+      return try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM events \(whereSQL)", arguments: arguments) ?? 0
+    }
+  }
+
+  /// The events that match `filter` now and after every change to the
+  /// store: a subscription to the device's own relay.
+  func observe(_ filter: StoreFilter) -> AsyncValueObservation<[Event]> {
+    ValueObservation
+      .tracking { db in try Self.fetch(filter, in: db) }
+      .values(in: writer)
+  }
+
+  private static func fetch(_ filter: StoreFilter, in db: Database) throws -> [Event] {
+    let (whereSQL, arguments) = whereClause(filter)
+    var sql = "SELECT json FROM events \(whereSQL) ORDER BY created_at DESC, id ASC"
+    var allArguments = arguments
+    if let limit = filter.limit {
+      sql += " LIMIT ?"
+      allArguments += [limit]
+    }
+    return try events(db, sql: sql, arguments: allArguments)
+  }
+
+  private static func whereClause(_ filter: StoreFilter) -> (String, StatementArguments) {
+    var conditions: [String] = []
+    var arguments = StatementArguments()
+
+    func list(_ values: [String]) -> String {
+      Array(repeating: "?", count: values.count).joined(separator: ",")
+    }
+
+    if let ids = filter.ids {
+      conditions.append("id IN (\(list(ids)))")
+      arguments += StatementArguments(ids)
+    }
+    if let authors = filter.authors {
+      let lowercased = authors.map { $0.lowercased() }
+      conditions.append("pubkey IN (\(list(lowercased)))")
+      arguments += StatementArguments(lowercased)
+    }
+    if let kinds = filter.kinds {
+      conditions.append("kind IN (\(Array(repeating: "?", count: kinds.count).joined(separator: ",")))")
+      arguments += StatementArguments(kinds)
+    }
+    for (name, values) in filter.tags.sorted(by: { $0.key < $1.key }) {
+      conditions.append("""
+        rowid IN (SELECT event FROM tags WHERE name = ? AND value IN (\(list(values))))
+        """)
+      arguments += [name]
+      arguments += StatementArguments(values)
+    }
+    if let since = filter.since {
+      conditions.append("created_at >= ?")
+      arguments += [since]
+    }
+    if let until = filter.until {
+      conditions.append("created_at <= ?")
+      arguments += [until]
+    }
+    let whereSQL = conditions.isEmpty ? "" : "WHERE " + conditions.joined(separator: " AND ")
+    return (whereSQL, arguments)
+  }
+
+  private static func events(_ db: Database, sql: String, arguments: StatementArguments) throws -> [Event] {
+    let decoder = JSONDecoder()
+    return try String.fetchAll(db, sql: sql, arguments: arguments).compactMap {
+      try? decoder.decode(Event.self, from: Data($0.utf8))
+    }
+  }
+}

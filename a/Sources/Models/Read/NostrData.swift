@@ -947,8 +947,10 @@ class NostrData: ObservableObject {
     return EmbeddedEventLookup.cachedLookupOnlyEvent(for: reference).map(CachedQuote.lookupOnly)
   }
 
-  /// A note by id: the cache, then this device's relays, then, like the
-  /// thread screen, the reference's relay hints and its author's write relays.
+  /// A note by id: the caches, the device's event store, then this device's
+  /// relays, then, like the thread screen, the reference's relay hints and its
+  /// author's write relays. A note found on those external relays is written
+  /// to the event store.
   ///
   /// The note is not found only when every relay that was asked finished its
   /// answer without it. Relays that are not connected are not asked; when none
@@ -960,6 +962,13 @@ class NostrData: ObservableObject {
   ) async -> LookupResult<FeedItem> {
     if let item = rememberedTextNote(eventID: reference.id) { return .found(item) }
     if let item = cachedTextNoteEvent(eventID: reference.id) {
+      rememberTextNote(item)
+      return .found(item)
+    }
+    if let stored = try? await NostrEventStore.shared.event(id: reference.id),
+      stored.kind == .textNote,
+      let item = NostrRelay.lookedUpItems([stored], eventID: reference.id).first
+    {
       rememberTextNote(item)
       return .found(item)
     }
@@ -997,6 +1006,7 @@ class NostrData: ObservableObject {
     else {
       return .notFound
     }
+    _ = try? await NostrEventStore.shared.insert([event])
     rememberTextNote(item)
     return .found(item)
   }

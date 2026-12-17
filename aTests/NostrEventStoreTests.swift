@@ -1,0 +1,157 @@
+import Foundation
+import GRDB
+import NostrKit
+import XCTest
+
+@testable import a
+
+final class NostrEventStoreTests: XCTestCase {
+  private let alice = String(repeating: "1", count: 64)
+  private let bob = String(repeating: "2", count: 64)
+
+  private func store() throws -> NostrEventStore {
+    try NostrEventStore(writer: DatabaseQueue())
+  }
+
+  private func event(
+    _ privateKey: String,
+    kind: Int,
+    tags: [EventTag] = [],
+    content: String = "",
+    at timestamp: Int
+  ) throws -> Event {
+    try NostrEventFactory.signedEvent(
+      privateKeyHex: privateKey,
+      kind: .custom(kind),
+      tags: tags,
+      content: content,
+      createdAt: Timestamp(timestamp: timestamp)
+    )
+  }
+
+  func testStoresEachValidEventOnce() async throws {
+    let store = try store()
+    let note = try event(alice, kind: 1, content: "hello", at: 1_700_000_000)
+    // Same id and signature, different content: the id no longer verifies.
+    var json = try XCTUnwrap(
+      JSONSerialization.jsonObject(with: JSONEncoder().encode(note)) as? [String: Any]
+    )
+    json["content"] = "tampered"
+    let forged = try JSONDecoder().decode(Event.self, from: JSONSerialization.data(withJSONObject: json))
+
+    let first = try await store.insert([note, note])
+    let again = try await store.insert([note])
+    let rejected = try await store.insert([forged])
+
+    XCTAssertEqual(first, [note.id])
+    XCTAssertEqual(again, [])
+    XCTAssertEqual(rejected, [])
+    let stored = try await store.event(id: note.id)
+    XCTAssertEqual(stored?.content, "hello")
+  }
+
+  func testReplaceableKeepsOnlyTheNewestVersion() async throws {
+    let store = try store()
+    let older = try event(alice, kind: 0, content: "{\"name\":\"old\"}", at: 100)
+    let newer = try event(alice, kind: 0, content: "{\"name\":\"new\"}", at: 200)
+
+    try await store.insert([newer])
+    let late = try await store.insert([older])
+    XCTAssertEqual(late, [], "An older version that arrives later is ignored")
+
+    let profiles = try await store.events(matching: StoreFilter(authors: [newer.publicKey], kinds: [0]))
+    XCTAssertEqual(profiles.map(\.id), [newer.id])
+
+    let newest = try event(alice, kind: 0, content: "{\"name\":\"newest\"}", at: 300)
+    try await store.insert([newest])
+    let replaced = try await store.events(matching: StoreFilter(authors: [newer.publicKey], kinds: [0]))
+    XCTAssertEqual(replaced.map(\.id), [newest.id])
+  }
+
+  func testAddressableKeepsTheNewestPerIdentifier() async throws {
+    let store = try store()
+    let first = try event(alice, kind: 30023, tags: [EventTag(id: "d", otherInformation: "one")], at: 100)
+    let second = try event(alice, kind: 30023, tags: [EventTag(id: "d", otherInformation: "two")], at: 100)
+    let firstEdited = try event(alice, kind: 30023, tags: [EventTag(id: "d", otherInformation: "one")], at: 200)
+
+    try await store.insert([first, second, firstEdited])
+
+    let articles = try await store.events(matching: StoreFilter(kinds: [30023]))
+    XCTAssertEqual(Set(articles.map(\.id)), [second.id, firstEdited.id])
+  }
+
+  func testDeletionRemovesOnlyTheAuthorsEventsAndKeepsThemAway() async throws {
+    let store = try store()
+    let note = try event(alice, kind: 1, content: "oops", at: 100)
+    let other = try event(bob, kind: 1, content: "not yours", at: 100)
+    let deletion = try event(alice, kind: 5, tags: [
+      EventTag(id: "e", otherInformation: note.id),
+      EventTag(id: "e", otherInformation: other.id),
+    ], at: 200)
+
+    try await store.insert([note, other, deletion])
+    let removed = try await store.event(id: note.id)
+    let kept = try await store.event(id: other.id)
+    XCTAssertNil(removed)
+    XCTAssertNotNil(kept, "A deletion by someone else is ignored")
+
+    let returned = try await store.insert([note])
+    XCTAssertEqual(returned, [], "A deleted event does not come back")
+  }
+
+  func testEphemeralEventsAreNotStored() async throws {
+    let store = try store()
+    let ephemeral = try event(alice, kind: 20_001, at: 100)
+
+    let stored = try await store.insert([ephemeral])
+
+    XCTAssertEqual(stored, [])
+  }
+
+  func testFiltersByTagsAuthorsKindsAndTimeNewestFirst() async throws {
+    let store = try store()
+    let root = try event(alice, kind: 1, content: "root #nostr", at: 100)
+    let reply = try event(bob, kind: 1, tags: [
+      EventTag(id: "e", otherInformation: root.id),
+      EventTag(id: "p", otherInformation: root.publicKey),
+    ], content: "reply", at: 200)
+    let reaction = try event(bob, kind: 7, tags: [
+      EventTag(id: "e", otherInformation: root.id),
+    ], content: "+", at: 300)
+    let tagged = try event(alice, kind: 1, tags: [
+      EventTag(id: "t", otherInformation: "nostr"),
+    ], content: "#nostr", at: 400)
+    try await store.insert([root, reply, reaction, tagged])
+
+    let replies = try await store.events(matching: StoreFilter(kinds: [1], tags: ["e": [root.id]]))
+    XCTAssertEqual(replies.map(\.id), [reply.id])
+
+    let references = try await store.events(matching: StoreFilter(tags: ["e": [root.id]]))
+    XCTAssertEqual(references.map(\.id), [reaction.id, reply.id], "Newest first")
+
+    let reactionCount = try await store.count(matching: StoreFilter(kinds: [7], tags: ["e": [root.id]]))
+    XCTAssertEqual(reactionCount, 1)
+
+    let hashtag = try await store.events(matching: StoreFilter(tags: ["t": ["nostr"]]))
+    XCTAssertEqual(hashtag.map(\.id), [tagged.id])
+
+    let window = try await store.events(matching: StoreFilter(
+      authors: [root.publicKey.uppercased()], kinds: [1], since: 150, until: 450, limit: 1
+    ))
+    XCTAssertEqual(window.map(\.id), [tagged.id])
+  }
+
+  func testObservationDeliversNewMatchingEvents() async throws {
+    let store = try store()
+    let filter = StoreFilter(kinds: [1])
+    let note = try event(alice, kind: 1, content: "live", at: 100)
+    var iterator = store.observe(filter).makeAsyncIterator()
+
+    let initial = try await iterator.next()
+    XCTAssertEqual(initial?.count, 0)
+
+    try await store.insert([note])
+    let updated = try await iterator.next()
+    XCTAssertEqual(updated?.map(\.id), [note.id])
+  }
+}
