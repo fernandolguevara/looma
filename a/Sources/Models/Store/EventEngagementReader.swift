@@ -4,10 +4,11 @@ import Combine
 import Foundation
 import NostrKit
 
-/// Reposts and replies the event store holds, keyed by the note they repost
-/// or answer.
+/// Reposts, replies and likes the event store holds, keyed by the note they
+/// point at.
 ///
-/// A repost counts for the note its first `e` tag names. A reply counts for
+/// A repost counts for the note its first `e` tag names, and so does a like
+/// (a NIP-25 reaction of `+` or a heart). A reply counts for
 /// the note it answers directly: a note by NIP-10 (markers, positional `e`
 /// tags otherwise), a NIP-22 comment by its parent `e` tag. The store keeps
 /// other people's events for 30 days.
@@ -17,9 +18,15 @@ enum EventEngagementReader {
     var reposters: [String: Set<String>] = [:]
     /// Note id to its direct replies: reply id to author key, lowercased.
     var replies: [String: [String: String]] = [:]
+    /// Note id to the keys that liked it, lowercased.
+    var likers: [String: Set<String>] = [:]
 
     func reposterPublicKeys(of eventID: String) -> Set<String> {
       reposters[eventID] ?? []
+    }
+
+    func likerPublicKeys(of eventID: String) -> Set<String> {
+      likers[eventID] ?? []
     }
 
     func replyIDs(to eventID: String) -> Set<String> {
@@ -31,8 +38,9 @@ enum EventEngagementReader {
     }
   }
 
-  /// The most reposts and replies one read returns, newest first, so a very
-  /// busy note cannot hold up the screen that asked.
+  /// The most reposts and replies, and separately the most reactions, one
+  /// read returns, newest first, so a very busy note cannot hold up the screen
+  /// that asked.
   static let maximumEvents = 2_000
 
   /// Read asynchronously, so the screen asking never waits on the store's
@@ -42,15 +50,21 @@ enum EventEngagementReader {
     store: NostrEventStore = .shared
   ) async -> Engagement {
     guard !eventIDs.isEmpty else { return Engagement() }
-    let events = (try? await store.events(matching: StoreFilter(
+    let ids = Array(eventIDs)
+    let repostsAndReplies = (try? await store.events(matching: StoreFilter(
       kinds: [1, 6, 1111],
-      tags: ["e": Array(eventIDs)],
+      tags: ["e": ids],
       limit: maximumEvents
     ))) ?? []
-    return engagement(in: events, for: eventIDs)
+    let reactions = (try? await store.events(matching: StoreFilter(
+      kinds: [7],
+      tags: ["e": ids],
+      limit: maximumEvents
+    ))) ?? []
+    return engagement(in: repostsAndReplies + reactions, for: eventIDs)
   }
 
-  /// The reposts and replies among `events` that point at `eventIDs`.
+  /// The reposts, replies and likes among `events` that point at `eventIDs`.
   static func engagement(in events: [Event], for eventIDs: Set<String>) -> Engagement {
     var result = Engagement()
     for event in events {
@@ -64,6 +78,13 @@ enum EventEngagementReader {
         if eventIDs.contains(parent) {
           result.replies[parent, default: [:]][event.id] = event.publicKey.lowercased()
         }
+      case 7:
+        if let reaction = NostrReaction(event: event), reaction.isLike,
+          eventIDs.contains(reaction.reactedEventId)
+        {
+          result.likers[reaction.reactedEventId, default: []]
+            .insert(reaction.reactorPublicKey.lowercased())
+        }
       case 1111:
         if let parent = ThreadItem(event: event)?.parent?.eventID, eventIDs.contains(parent) {
           result.replies[parent, default: [:]][event.id] = event.publicKey.lowercased()
@@ -75,12 +96,12 @@ enum EventEngagementReader {
     return result
   }
 
-  /// Whether any of `events` reposts or answers one of `eventIDs`: what a
-  /// screen showing those notes listens for before reading again.
+  /// Whether any of `events` reposts, answers or reacts to one of `eventIDs`:
+  /// what a screen showing those notes listens for before reading again.
   static func touches(_ events: [Event], eventIDs: Set<String>) -> Bool {
     guard !eventIDs.isEmpty else { return false }
     return events.contains { event in
-      guard [1, 6, 1111].contains(event.kind.integerValue) else { return false }
+      guard [1, 6, 7, 1111].contains(event.kind.integerValue) else { return false }
       return event.tags.contains {
         $0.id == "e" && $0.otherInformation.first.map(eventIDs.contains) == true
       }
@@ -88,8 +109,8 @@ enum EventEngagementReader {
   }
 }
 
-/// Reposts and replies the event store holds for one note, read again only
-/// when the store adds an event that reposts or answers it. Reads are
+/// Reposts, replies and likes the event store holds for one note, read again
+/// only when the store adds an event that reposts, answers or reacts to it. Reads are
 /// asynchronous: the card shows what it had until the answer arrives.
 @MainActor
 final class StoredEngagementModel: ObservableObject {

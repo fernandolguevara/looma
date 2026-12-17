@@ -1808,7 +1808,6 @@ struct FeedEventView: View, Equatable {
         isPublishingReaction = true
       }
       UIImpactFeedbackGenerator(style: .light).impactOccurred()
-      cacheReactionEvent(reactionEvent.event)
       publishReaction(reactionEvent, to: relayUrls)
     } catch {
       EfimerousManager.shared.showMessage("Could not create reaction")
@@ -1923,9 +1922,6 @@ struct FeedEventView: View, Equatable {
     }
 
     guard failedCount < relayCount else {
-      if let pendingReactionEventID {
-        removeCachedReaction(eventID: pendingReactionEventID)
-      }
       withAnimation(.easeOut(duration: 0.15)) {
         pendingReactionEventID = nil
       }
@@ -1933,15 +1929,9 @@ struct FeedEventView: View, Equatable {
       return
     }
 
+    // The like stays shown as pending until the event store has it and the
+    // card reads it back (`isLiked`).
     nostrData.storeAcceptedEvent(published)
-  }
-
-  private func cacheReactionEvent(_ event: Event) {
-    _ = nostrData.persistPublishedReaction(event)
-  }
-
-  private func removeCachedReaction(eventID: String) {
-    nostrData.removePublishedReaction(eventID: eventID)
   }
 
   private func publishReport(type: NIP56.ReportType, note: String = "") {
@@ -3207,9 +3197,8 @@ struct EventActionBar: View {
   private let onComment: (() -> Void)?
   private let onInteractionRequiresKey: (() -> Void)?
 
-  @Query private var reactions: [RReaction]
   @Query private var zapReceipts: [RZapReceipt]
-  /// Reposts and replies from the event store.
+  /// Reposts, replies and likes from the event store.
   @StateObject private var storedEngagement = StoredEngagementModel()
 
   @State private var isPublishingReaction = false
@@ -3230,14 +3219,6 @@ struct EventActionBar: View {
     self.authorAvatarURL = authorAvatarURL
     self.onComment = onComment
     self.onInteractionRequiresKey = onInteractionRequiresKey
-
-    let reactedEventID = event.id
-    var descriptor = FetchDescriptor<RReaction>(
-      predicate: #Predicate { $0.reactedEventId == reactedEventID },
-      sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
-    )
-    descriptor.fetchLimit = 100
-    _reactions = Query(descriptor)
 
     let zappedEventID = event.id
     var zapDescriptor = FetchDescriptor<RZapReceipt>(
@@ -3270,11 +3251,8 @@ struct EventActionBar: View {
 
   private var isLiked: Bool {
     guard let selectedPublicKeyHex else { return false }
-    return reactions.contains {
-      $0.reactedEventId == event.id
-        && $0.reactorPublicKey == selectedPublicKeyHex
-        && $0.isLike
-    }
+    return storedEngagement.engagement.likerPublicKeys(of: event.id)
+      .contains(selectedPublicKeyHex.lowercased())
   }
 
   private var isVisuallyLiked: Bool {
@@ -3305,16 +3283,10 @@ struct EventActionBar: View {
   }
 
   private var likeCount: Int {
-    var likerPublicKeys = Set<String>()
-
-    for reaction in reactions where reaction.isLike {
-      likerPublicKeys.insert(reaction.reactorPublicKey)
-    }
-
+    var likerPublicKeys = storedEngagement.engagement.likerPublicKeys(of: event.id)
     if let selectedPublicKeyHex, pendingReactionEventID != nil {
-      likerPublicKeys.insert(selectedPublicKeyHex)
+      likerPublicKeys.insert(selectedPublicKeyHex.lowercased())
     }
-
     return likerPublicKeys.count
   }
 
@@ -3562,7 +3534,6 @@ struct EventActionBar: View {
         isPublishingReaction = true
       }
       UIImpactFeedbackGenerator(style: .light).impactOccurred()
-      cacheReactionEvent(reactionEvent.event)
       publishReaction(reactionEvent, to: relayUrls)
     } catch {
       EfimerousManager.shared.showMessage("Could not create reaction")
@@ -3677,9 +3648,6 @@ struct EventActionBar: View {
     }
 
     guard failedCount < relayCount else {
-      if let pendingReactionEventID {
-        removeCachedReaction(eventID: pendingReactionEventID)
-      }
       withAnimation(.easeOut(duration: 0.15)) {
         pendingReactionEventID = nil
       }
@@ -3687,15 +3655,9 @@ struct EventActionBar: View {
       return
     }
 
+    // The like stays shown as pending until the event store has it and the
+    // card reads it back (`isLiked`).
     nostrData.storeAcceptedEvent(published)
-  }
-
-  private func cacheReactionEvent(_ event: Event) {
-    _ = nostrData.persistPublishedReaction(event)
-  }
-
-  private func removeCachedReaction(eventID: String) {
-    nostrData.removePublishedReaction(eventID: eventID)
   }
 
   private func selectedRelayURLs() -> [URL] {

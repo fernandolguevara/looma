@@ -2533,8 +2533,8 @@ final class FeedEventSupplementStore: ObservableObject {
     loadStoredEngagement(for: eventIDs)
   }
 
-  /// Reads the store's reposts and replies for these notes off the main
-  /// thread; supplements are rebuilt only when the answer changed.
+  /// Reads the store's reposts, replies and likes for these notes off the
+  /// main thread; supplements are rebuilt only when the answer changed.
   private func loadStoredEngagement(for eventIDs: Set<String>) {
     storedEngagementTask?.cancel()
     loadingStoredEngagementIDs = eventIDs
@@ -2634,13 +2634,9 @@ final class FeedEventSupplementStore: ObservableObject {
       for: allProfileKeys,
       in: context
     )
-    let reactionsByEventID = fetchReactions(
-      for: targetEventIDs,
-      in: context
-    )
-    // Reposts and replies from the event store. A newly presented note is
-    // read in the background and shown with its store counts once they
-    // arrive.
+    // Reposts, replies and likes from the event store. A newly presented
+    // note is read in the background and shown with its store counts once
+    // they arrive.
     let storedEngagement = storedEngagement
     if targetEventIDs != storedEngagementIDs, targetEventIDs != loadingStoredEngagementIDs {
       loadStoredEngagement(for: targetEventIDs)
@@ -2655,11 +2651,7 @@ final class FeedEventSupplementStore: ObservableObject {
         profilesByPublicKey[repost.publicKey].map(FeedProfileSnapshot.init)
       }
 
-      let likerPublicKeys = Set(
-        (reactionsByEventID[item.eventId] ?? [])
-          .filter(\.isLike)
-          .map(\.reactorPublicKey)
-      )
+      let likerPublicKeys = storedEngagement.likerPublicKeys(of: item.eventId)
       let reposterPublicKeySet = storedEngagement.reposterPublicKeys(of: item.eventId)
       let commentIDs = storedEngagement.replyIDs(to: item.eventId)
       let selectedKey = selectedPublicKeyHex?.lowercased()
@@ -2690,7 +2682,7 @@ final class FeedEventSupplementStore: ObservableObject {
           totals: ZapSenderAggregation.grouped(receipts: zapReceipts),
           profiles: profilesByPublicKey
         ),
-        isLikedBySelectedKey: selectedPublicKeyHex.map(likerPublicKeys.contains) ?? false,
+        isLikedBySelectedKey: selectedKey.map(likerPublicKeys.contains) ?? false,
         isCommentedBySelectedKey: isCommentedBySelectedKey,
         isRepostedBySelectedKey: selectedKey.map(reposterPublicKeySet.contains) ?? false,
         isZappedBySelectedKey: selectedPublicKeyHex.map { publicKey in
@@ -2799,19 +2791,6 @@ final class FeedEventSupplementStore: ObservableObject {
       profiles.map { ($0.publicKey, $0) },
       uniquingKeysWith: { first, _ in first }
     )
-  }
-
-  private func fetchReactions(
-    for eventIDs: Set<String>,
-    in context: ModelContext
-  ) -> [String: [RReaction]] {
-    guard !eventIDs.isEmpty else { return [:] }
-
-    let descriptor = FetchDescriptor<RReaction>(
-      predicate: #Predicate { eventIDs.contains($0.reactedEventId) }
-    )
-    let reactions = (try? context.fetch(descriptor)) ?? []
-    return Dictionary(grouping: reactions, by: \.reactedEventId)
   }
 
   private func fetchZapReceipts(

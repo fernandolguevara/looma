@@ -93,13 +93,48 @@ final class EventEngagementReaderTests: XCTestCase {
     XCTAssertTrue(EventEngagementReader.touches([nested], eventIDs: [comment.id]))
   }
 
-  func testOnlyRepostsAndRepliesOfShownNotesTouchThem() throws {
+  func testLikesCountForTheNoteTheirLastETagNames() async throws {
+    let store = try NostrEventStore(writer: DatabaseQueue())
+    let note = try event(alice, kind: 1, content: "note", at: 100)
+    let other = try event(alice, kind: 1, content: "other", at: 101)
+    let like = try event(bob, kind: 7, tags: [
+      eTag(other.id), eTag(note.id), EventTag(id: "p", otherInformation: note.publicKey),
+    ], content: "+", at: 110)
+    let heart = try event(carol, kind: 7, tags: [eTag(note.id)], content: "\u{2764}\u{FE0F}", at: 120)
+    let emoji = try event(carol, kind: 7, tags: [eTag(other.id)], content: "🤙", at: 130)
+    try await store.insert([note, other, like, heart, emoji])
+
+    let engagement = await EventEngagementReader.engagement(for: [note.id, other.id], store: store)
+
+    XCTAssertEqual(
+      engagement.likerPublicKeys(of: note.id),
+      [like.publicKey.lowercased(), heart.publicKey.lowercased()]
+    )
+    XCTAssertTrue(engagement.likerPublicKeys(of: other.id).isEmpty, "Only `+` and hearts are likes")
+    XCTAssertEqual(NostrReaction(event: like)?.reactedEventId, note.id)
+    XCTAssertEqual(NostrReaction(event: like)?.targetPublicKey, note.publicKey)
+    XCTAssertTrue(EventEngagementReader.touches([heart], eventIDs: [note.id]))
+  }
+
+  func testOwnReactionsAreFetchedByAuthor() throws {
+    let json = try XCTUnwrap(NostrData.ownReactionsFilterJSON(publicKey: alice))
+    let filter = try XCTUnwrap(
+      JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any]
+    )
+    XCTAssertEqual(filter["kinds"] as? [Int], [7])
+    XCTAssertEqual(filter["authors"] as? [String], [alice])
+    XCTAssertEqual(filter["limit"] as? Int, NostrData.ownReactionsFetchLimit)
+  }
+
+  func testOnlyRepostsRepliesAndReactionsOfShownNotesTouchThem() throws {
     let note = try event(alice, kind: 1, content: "note", at: 100)
     let reply = try event(bob, kind: 1, tags: [eTag(note.id)], content: "reply", at: 110)
     let reaction = try event(bob, kind: 7, tags: [eTag(note.id)], content: "+", at: 120)
+    let report = try event(bob, kind: 1984, tags: [eTag(note.id)], content: "", at: 130)
 
     XCTAssertTrue(EventEngagementReader.touches([reply], eventIDs: [note.id]))
-    XCTAssertFalse(EventEngagementReader.touches([reaction], eventIDs: [note.id]))
+    XCTAssertTrue(EventEngagementReader.touches([reaction], eventIDs: [note.id]))
+    XCTAssertFalse(EventEngagementReader.touches([report], eventIDs: [note.id]))
     XCTAssertFalse(EventEngagementReader.touches([reply], eventIDs: ["other"]))
   }
 

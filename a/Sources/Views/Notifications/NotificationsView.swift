@@ -378,17 +378,23 @@ private final class ActivityController: ObservableObject {
     var items: [ActivityItem] = []
 
     if scope.includesReactions {
-      var descriptor = FetchDescriptor<RReaction>(
-        predicate: #Predicate { $0.createdAt <= cutoff },
-        sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
-      )
-      descriptor.fetchLimit = fetchLimit
-      let reactions = (try? context.fetch(descriptor)) ?? []
-
+      // Reactions to the key or to its notes, from the event store.
+      let store = NostrEventStore.shared
+      let until = Int(cutoff.timeIntervalSince1970)
+      var reactionEvents = store.eventsNow(matching: StoreFilter(
+        kinds: [7], tags: ["p": [scope.publicKey]], until: until, limit: fetchLimit
+      ))
+      if !ownEventIDs.isEmpty {
+        reactionEvents += store.eventsNow(matching: StoreFilter(
+          kinds: [7], tags: ["e": Array(ownEventIDs)], until: until, limit: fetchLimit
+        ))
+      }
+      var seenIDs = Set<String>()
       items.append(
-        contentsOf: reactions.map {
-          ActivityItem(reaction: $0)
-        }
+        contentsOf: reactionEvents
+          .filter { seenIDs.insert($0.id).inserted }
+          .compactMap(NostrReaction.init(event:))
+          .map { ActivityItem(reaction: $0) }
       )
     }
 

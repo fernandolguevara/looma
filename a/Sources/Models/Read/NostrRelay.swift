@@ -121,7 +121,6 @@ struct RelayPersistenceResult: Sendable {
 actor RelayPersistenceActor {
   private static let maxStoredActivityItems = 1_000
   private static let pruneBatchSize = 150
-  private var reactionInsertionsSincePrune = 0
   private var zapReceiptInsertionsSincePrune = 0
   private var followInsertionsSincePrune = 0
 
@@ -138,7 +137,6 @@ actor RelayPersistenceActor {
     var profileCache: [String: RUserProfile] = [:]
     var activityItems: [ActivityItem] = []
     var didPersistProfiles = false
-    var insertedReactionCount = 0
     var insertedZapReceiptCount = 0
     var insertedFollowCount = 0
 
@@ -148,9 +146,11 @@ actor RelayPersistenceActor {
         || didPersistProfiles
     }
 
+    // Reactions are kept by the event store like every relay event; here
+    // they only become activity for the open screens.
     for data in batch.reactionEvents {
       guard let event = try? decoder.decode(Event.self, from: data),
-        let reaction = insertReactionEvent(event),
+        let reaction = NostrReaction(event: event),
         let activityItem = ActivityItem(
           event: event,
           targetPublicKey: reaction.targetPublicKey,
@@ -163,7 +163,6 @@ actor RelayPersistenceActor {
         continue
       }
       activityItems.append(activityItem)
-      insertedReactionCount += 1
     }
 
     for receipt in batch.zapReceipts {
@@ -223,11 +222,6 @@ actor RelayPersistenceActor {
 
     do {
       try modelContext.save()
-      reactionInsertionsSincePrune += insertedReactionCount
-      if reactionInsertionsSincePrune >= Self.pruneBatchSize {
-        pruneStoredReactions()
-        reactionInsertionsSincePrune = 0
-      }
       zapReceiptInsertionsSincePrune += insertedZapReceiptCount
       if zapReceiptInsertionsSincePrune >= Self.pruneBatchSize {
         pruneStoredZapReceipts()
@@ -304,16 +298,6 @@ actor RelayPersistenceActor {
     }
     profile.createdAt = eventDate
     return metadataChanged
-  }
-
-  private func insertReactionEvent(_ event: Event) -> RReaction? {
-    guard !exists(RReaction.self, eventID: event.id),
-      let reaction = RReaction.create(with: event)
-    else {
-      return nil
-    }
-    modelContext.insert(reaction)
-    return reaction
   }
 
   private func insertZapReceipt(_ receipt: ValidatedZapReceipt) -> RZapReceipt? {
@@ -405,14 +389,6 @@ actor RelayPersistenceActor {
   }
 
   private func exists<Model: PersistentModel>(_ type: Model.Type, eventID: String) -> Bool {
-    if type == RReaction.self {
-      let targetEventID = eventID
-      var descriptor = FetchDescriptor<RReaction>(
-        predicate: #Predicate { $0.eventId == targetEventID }
-      )
-      descriptor.fetchLimit = 1
-      return ((try? modelContext.fetch(descriptor)) ?? []).isEmpty == false
-    }
     if type == RZapReceipt.self {
       let targetEventID = eventID
       var descriptor = FetchDescriptor<RZapReceipt>(
@@ -468,22 +444,6 @@ actor RelayPersistenceActor {
     modelContext.insert(profile)
     profileCache[publicKey] = profile
     return profile
-  }
-
-  private func pruneStoredReactions() {
-    var descriptor = FetchDescriptor<RReaction>(
-      sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
-    )
-    descriptor.fetchLimit = Self.maxStoredActivityItems + Self.pruneBatchSize
-    guard let reactions = try? modelContext.fetch(descriptor),
-      reactions.count > Self.maxStoredActivityItems
-    else {
-      return
-    }
-    for reaction in reactions.dropFirst(Self.maxStoredActivityItems) {
-      modelContext.delete(reaction)
-    }
-    try? modelContext.save()
   }
 
   private func pruneStoredFollowNotifications() {

@@ -301,8 +301,9 @@ Each stage ships on its own and keeps the app working.
    next.)*
 7. **Retire the old cache paths** once nothing reads them. SwiftData keeps
    app state (direct messages and their cursors, watchers, relay settings,
-   the publish queue, the console, the Circle of Trust snapshot) and
-   `RUserProfile`, which only the store fills. Steps, one commit each:
+   the publish queue, the console), derived data (the Circle of Trust
+   snapshot, validated zap receipts) and `RUserProfile`, which only the store
+   fills. Steps, one commit each:
    1. *(Done.)* The notes and reposts cached before the store
       (`RTextNote`, `RRepost`) and the unused `SwiftDataEvent`. They carried
       no signatures, so they are dropped, not converted; relays serve those
@@ -313,8 +314,15 @@ Each stage ships on its own and keeps the app working.
       the store; it is dropped, not copied. Threads, reply summaries, card
       counts and the replies and mentions in notifications read the store,
       which also counts NIP-22 comments.
-   3. Reactions and zap receipts (`RReaction`, `RZapReceipt`), read from the
-      store; the key's own reactions are fetched once so its likes stay shown.
+   3. *(Done.)* Reactions (`RReaction`) are read from the store: like counts
+      and the viewer's like on cards, videos, notifications and profile
+      search. Each stored key's own reactions are fetched once
+      (`NostrData.backfillOwnReactionsIfNeeded`), so its hearts stay shown on
+      notes liked before the store kept its own events. Zap receipts
+      (`RZapReceipt`) stay in SwiftData: each is the result of checking the
+      receipt against the recipient's Lightning provider over the network,
+      derived data like the Circle of Trust snapshot, not a copy of an
+      event.
    4. Follow lists and follow notifications (`RContactList`,
       `RFollowNotification`), built from kind 3 lists in the store.
    5. Published relay lists (`RPublishedRelayObservation`), read from kinds

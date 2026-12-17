@@ -287,7 +287,7 @@ final class ProfileSearchController {
 
   static func signals(activePublicKey: String?, in modelContext: ModelContext) -> Signals {
     let watcherTerms = fetchWatcherTerms(activePublicKey: activePublicKey, in: modelContext)
-    let postSignals = fetchPostSignals(watcherTerms: watcherTerms, in: modelContext)
+    let postSignals = fetchPostSignals(watcherTerms: watcherTerms)
     return Signals(
       interactionScores: fetchInteractionScores(activePublicKey: activePublicKey, in: modelContext),
       likeScores: postSignals.likeScores,
@@ -502,17 +502,21 @@ final class ProfileSearchController {
       scores[peerPublicKey, default: 0] += 6
     }
 
-    var reactionDescriptor = FetchDescriptor<RReaction>(
-      sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
-    )
-    reactionDescriptor.fetchLimit = 240
-
-    for reaction in (try? modelContext.fetch(reactionDescriptor)) ?? [] {
-      if reaction.reactorPublicKey == activePublicKey {
-        scores[reaction.targetPublicKey, default: 0] += 4
-      } else if reaction.targetPublicKey == activePublicKey {
-        scores[reaction.reactorPublicKey, default: 0] += 5
-      }
+    // Reactions the key gave, and reactions to the key, from the event store.
+    let store = NostrEventStore.shared
+    let given = store.eventsNow(matching: StoreFilter(
+      authors: [activePublicKey], kinds: [7], limit: 240
+    ))
+    for reaction in given.compactMap(NostrReaction.init(event:))
+    where !reaction.targetPublicKey.isEmpty && reaction.targetPublicKey != activePublicKey {
+      scores[reaction.targetPublicKey, default: 0] += 4
+    }
+    let received = store.eventsNow(matching: StoreFilter(
+      kinds: [7], tags: ["p": [activePublicKey]], limit: 240
+    ))
+    for reaction in received.compactMap(NostrReaction.init(event:))
+    where reaction.targetPublicKey == activePublicKey && reaction.reactorPublicKey != activePublicKey {
+      scores[reaction.reactorPublicKey, default: 0] += 5
     }
 
     var followDescriptor = FetchDescriptor<RFollowNotification>(
@@ -542,22 +546,18 @@ final class ProfileSearchController {
     var profileText: [String: String] = [:]
   }
 
-  private static func fetchPostSignals(
-    watcherTerms: [String],
-    in modelContext: ModelContext
-  ) -> PostSignals {
+  private static func fetchPostSignals(watcherTerms: [String]) -> PostSignals {
     // The event store's newest notes.
     let notes = NostrEventStore.shared
       .eventsNow(matching: StoreFilter(kinds: [1], limit: 220))
       .map { RecentNote(eventID: $0.id, publicKey: $0.publicKey, content: $0.content, createdAt: Int64($0.createdAt.timestamp)) }
 
+    // Likes among the event store's newest reactions.
     var likeScoresByEventID: [String: Int] = [:]
-    var reactionDescriptor = FetchDescriptor<RReaction>(
-      sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
-    )
-    reactionDescriptor.fetchLimit = 600
-
-    for reaction in (try? modelContext.fetch(reactionDescriptor)) ?? [] where reaction.isLike {
+    let reactions = NostrEventStore.shared
+      .eventsNow(matching: StoreFilter(kinds: [7], limit: 600))
+      .compactMap(NostrReaction.init(event:))
+    for reaction in reactions where reaction.isLike {
       likeScoresByEventID[reaction.reactedEventId, default: 0] += 1
     }
 

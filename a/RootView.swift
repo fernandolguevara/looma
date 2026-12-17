@@ -281,6 +281,10 @@ struct RootView: View {
       await NostrEventStore.shared.pruneIfDue(
         keepingAuthors: Set(keyManager.storedPublicKeyHexes)
       )
+      // Once per key: its likes from before the store kept its own events.
+      await nostrData.backfillOwnReactionsIfNeeded(
+        publicKeys: keyManager.storedPublicKeyHexes
+      )
     }
     .onChange(of: storedRelays.activeRelayAddresses) { _, _ in
       activateMessagingInbox(forceRefresh: true)

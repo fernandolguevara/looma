@@ -95,11 +95,14 @@
   feed reloads its cached page when a row it shows is stored. A repost row
   shown as a reference is completed in place when its card finds the note
   (`NostrData.observeResolvedReposts`), whichever source the row came from.
-- Repost and reply counts, and whether the selected key reposted or answered,
-  come from the event store (`EventEngagementReader`) on Home cards and
-  thread cards. A repost counts for the note its first `e` tag names, a
-  reply for the note it answers directly: a note by NIP-10, a NIP-22 comment
-  by its parent `e` tag. A card reads again only when the store adds a repost or reply
+- Like, repost and reply counts, and whether the selected key liked, reposted
+  or answered, come from the event store (`EventEngagementReader`) on Home
+  cards and thread cards; video tiles and notifications read reactions there
+  too. A repost counts for the note its first `e` tag names, a like (a NIP-25
+  reaction of `+` or a heart) for the note its last `e` tag names, a reply
+  for the note it answers directly: a note by NIP-10, a NIP-22 comment by its
+  parent `e` tag. Each stored key's own reactions are fetched from its relays
+  once, so notes it liked before the store kept its events stay liked. A card reads again only when the store adds a repost or reply
   that points at it, and reads asynchronously.
 - The main thread reads the event store through its own read-only
   connection; every other thread reads through the pool. A synchronous read

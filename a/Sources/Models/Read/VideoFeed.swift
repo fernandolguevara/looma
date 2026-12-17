@@ -260,9 +260,8 @@ struct VideoLikeTally: Equatable {
 }
 
 /// Like counts of the notes a screen shows, asked for in batches: one query per
-/// relay for up to `chunkSize` notes, never one per tile. Kept for the session
-/// in memory: stored reactions drive Activity and are pruned, so these are not
-/// persisted.
+/// relay for up to `chunkSize` notes, never one per tile. The relays' answers
+/// reach the event store; the tally itself is kept for the session in memory.
 @MainActor
 final class VideoLikeCounter: ObservableObject {
   static let chunkSize = 40
@@ -282,7 +281,7 @@ final class VideoLikeCounter: ObservableObject {
     guard !newIDs.isEmpty else { return }
     requestedIDs.formUnion(newIDs)
 
-    recordStoredLikes(for: Set(newIDs), modelContainer: nostrData.modelContainer)
+    recordStoredLikes(for: Set(newIDs))
 
     guard nostrData.isNetworkEnabled else { return }
     let relayURLs = nostrData.storedRelays.activeRelayAddresses.compactMap(URL.init(string:))
@@ -308,17 +307,22 @@ final class VideoLikeCounter: ObservableObject {
     }
   }
 
-  private func recordStoredLikes(for eventIDs: Set<String>, modelContainer: ModelContainer) {
-    let context = ModelContext(modelContainer)
-    let descriptor = FetchDescriptor<RReaction>(
-      predicate: #Predicate { eventIDs.contains($0.reactedEventId) }
-    )
-    let reactions = (try? context.fetch(descriptor)) ?? []
-    var tally = self.tally
-    for reaction in reactions where reaction.isLike {
-      tally.recordLike(eventID: reaction.reactedEventId, reactorPublicKey: reaction.reactorPublicKey)
+  /// The likes the event store already holds for these notes, read off the
+  /// main thread.
+  private func recordStoredLikes(for eventIDs: Set<String>) {
+    Task { [weak self] in
+      let events = (try? await NostrEventStore.shared.events(matching: StoreFilter(
+        kinds: [7],
+        tags: ["e": Array(eventIDs)],
+        limit: EventEngagementReader.maximumEvents
+      ))) ?? []
+      guard let self else { return }
+      var tally = self.tally
+      for event in events {
+        tally.record(event, among: eventIDs)
+      }
+      self.tally = tally
     }
-    self.tally = tally
   }
 
   /// Pure, so it is usable from any context (tests included).

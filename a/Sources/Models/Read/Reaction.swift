@@ -173,7 +173,7 @@ struct ActivityItem: Identifiable, Hashable, Sendable {
     self.route = route
   }
 
-  init(reaction: RReaction, actorProfile: RUserProfile? = nil, targetPublicKey: String? = nil) {
+  init(reaction: NostrReaction, actorProfile: RUserProfile? = nil, targetPublicKey: String? = nil) {
     self.init(
       id: "reaction:\(reaction.eventId)",
       kind: .reaction,
@@ -310,7 +310,7 @@ struct ActivityItem: Identifiable, Hashable, Sendable {
   init?(event: Event, targetPublicKey: String, actorProfile: RUserProfile? = nil) {
     switch event.kind {
     case .custom(let kind) where kind == 7:
-      guard let reaction = RReaction.create(with: event) else { return nil }
+      guard let reaction = NostrReaction(event: event) else { return nil }
       self.init(
         reaction: reaction,
         actorProfile: actorProfile,
@@ -382,58 +382,32 @@ struct ActivityItem: Identifiable, Hashable, Sendable {
   }
 }
 
-@Model
-class RReaction {
-  @Attribute(.unique) var eventId: String
-  var reactedEventId: String
-  var reactorPublicKey: String
-  var targetPublicKey: String
-  var content: String
-  var createdAt: Date
+/// A reaction (NIP-25) read from its event in the event store: the note it
+/// reacts to (its last `e` tag), that note's author (its last `p` tag), who
+/// reacted and with what.
+struct NostrReaction: Hashable, Sendable {
+  let eventId: String
+  let reactedEventId: String
+  let reactorPublicKey: String
+  let targetPublicKey: String
+  let content: String
+  let createdAt: Date
 
-  init(
-    eventId: String,
-    reactedEventId: String,
-    reactorPublicKey: String,
-    targetPublicKey: String,
-    content: String,
-    createdAt: Date
-  ) {
-    self.eventId = eventId
+  init?(event: Event) {
+    guard event.kind.integerValue == 7,
+      let reactedEventId = event.tags.last(where: { $0.id == "e" })?.otherInformation.first
+    else {
+      return nil
+    }
+    self.eventId = event.id
     self.reactedEventId = reactedEventId
-    self.reactorPublicKey = reactorPublicKey
-    self.targetPublicKey = targetPublicKey
-    self.content = content
-    self.createdAt = createdAt
+    self.reactorPublicKey = event.publicKey
+    self.targetPublicKey = event.tags.last(where: { $0.id == "p" })?.otherInformation.first ?? ""
+    self.content = event.content
+    self.createdAt = Date(timeIntervalSince1970: Double(event.createdAt.timestamp))
   }
 
   var isLike: Bool {
     content == "+" || content == "\u{2764}" || content == "\u{2764}\u{FE0F}"
-  }
-}
-
-extension RReaction {
-  static func create(with event: Event) -> RReaction? {
-    guard let reactedEventId = event.tags
-      .first(where: { $0.id == "e" })?
-      .otherInformation
-      .first
-    else {
-      return nil
-    }
-
-    let targetPublicKey = event.tags
-      .first(where: { $0.id == "p" })?
-      .otherInformation
-      .first ?? ""
-
-    return RReaction(
-      eventId: event.id,
-      reactedEventId: reactedEventId,
-      reactorPublicKey: event.publicKey,
-      targetPublicKey: targetPublicKey,
-      content: event.content,
-      createdAt: Date(timeIntervalSince1970: Double(event.createdAt.timestamp))
-    )
   }
 }

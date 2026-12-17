@@ -424,7 +424,6 @@ class NostrData: ObservableObject {
       for: RUserProfile.self,
       RContactList.self,
       RCrewSnapshot.self,
-      RReaction.self,
       RZapReceipt.self,
       RFollowNotification.self,
       RDirectMessage.self,
@@ -1130,55 +1129,51 @@ class NostrData: ObservableObject {
     }
   }
 
+  /// Likes a stored key gave before the event store kept the key's own
+  /// events are only on the relays. Each key's are fetched once
+  /// (`NostrOneShotQuery` hands every verified event it receives to the
+  /// store), so its hearts show on older notes; later likes are stored when a
+  /// relay accepts them. A key counts as done once a relay finished its
+  /// answer; otherwise it is asked again next time.
   @MainActor
-  @discardableResult
-  func persistPublishedReaction(_ event: Event) -> Bool {
-    let context = ModelContext(modelContainer)
-    let eventID = event.id
-    var descriptor = FetchDescriptor<RReaction>(
-      predicate: #Predicate { $0.eventId == eventID }
-    )
-    descriptor.fetchLimit = 1
+  func backfillOwnReactionsIfNeeded(publicKeys: [String]) async {
+    guard isNetworkEnabled else { return }
+    let relays = storedRelays.activeRelayAddresses.compactMap(URL.init(string:))
+    guard !relays.isEmpty else { return }
 
-    do {
-      let reaction: RReaction
-      if let existingReaction = try context.fetch(descriptor).first {
-        reaction = existingReaction
-      } else {
-        guard let createdReaction = RReaction.create(with: event) else {
-          return false
-        }
-        reaction = createdReaction
-        context.insert(reaction)
-        try context.save()
+    for publicKey in Set(publicKeys.map { $0.lowercased() }) {
+      let defaultsKey = Self.ownReactionsFetchedDefaultsKeyPrefix + publicKey
+      guard !UserDefaults.standard.bool(forKey: defaultsKey),
+        let filterJSON = Self.ownReactionsFilterJSON(publicKey: publicKey)
+      else {
+        continue
       }
-
-      notifyPersistedActivityItems([ActivityItem(reaction: reaction)])
-      return true
-    } catch {
-      print("Error saving published reaction: \(error)")
-      return false
+      let result = await EmbeddedEventLookup.query(
+        filterJSON: filterJSON,
+        relays: relays,
+        stopsAtFirstEvent: false
+      )
+      guard !Task.isCancelled else { return }
+      if result.sourceOutcomes.contains(.answered) {
+        UserDefaults.standard.set(true, forKey: defaultsKey)
+      }
     }
   }
 
-  @MainActor
-  func removePublishedReaction(eventID: String) {
-    let context = ModelContext(modelContainer)
-    let targetEventID = eventID
-    var descriptor = FetchDescriptor<RReaction>(
-      predicate: #Predicate { $0.eventId == targetEventID }
-    )
-    descriptor.fetchLimit = 1
+  private static let ownReactionsFetchedDefaultsKeyPrefix = "eventStore.ownReactionsFetched."
+  static let ownReactionsFetchLimit = 500
 
-    do {
-      guard let reaction = try context.fetch(descriptor).first else { return }
-      let invalidationItem = ActivityItem(reaction: reaction)
-      context.delete(reaction)
-      try context.save()
-      notifyPersistedActivityItems([invalidationItem])
-    } catch {
-      print("Error removing published reaction: \(error)")
+  /// The key's own reactions, newest first: the filter of the one-time fetch.
+  static func ownReactionsFilterJSON(publicKey: String) -> String? {
+    let object: [String: Any] = [
+      "kinds": [7],
+      "authors": [publicKey],
+      "limit": ownReactionsFetchLimit,
+    ]
+    guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) else {
+      return nil
     }
+    return String(data: data, encoding: .utf8)
   }
 
   private func profile(for publicKey: String, in context: ModelContext) -> RUserProfile? {
@@ -1799,13 +1794,18 @@ class NostrData: ObservableObject {
     do {
       try deleteAll(RContactList.self, in: context)
       try deleteAll(RCrewSnapshot.self, in: context)
-      try deleteAll(RReaction.self, in: context)
       try deleteAll(RZapReceipt.self, in: context)
       try deleteAll(RFollowNotification.self, in: context)
       try deleteAll(RUserProfile.self, in: context)
       try deleteAll(AppConsole.self, in: context)
       try deleteAll(PendingPost.self, in: context)
       try context.save()
+      // The store is emptied below, so the keys' own reactions are fetched
+      // again.
+      for key in UserDefaults.standard.dictionaryRepresentation().keys
+      where key.hasPrefix(Self.ownReactionsFetchedDefaultsKeyPrefix) {
+        UserDefaults.standard.removeObject(forKey: key)
+      }
 
       updateLastSeenDate()
       storedRelays.loadData()
