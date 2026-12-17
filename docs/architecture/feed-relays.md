@@ -149,7 +149,9 @@
   counts as no retry and shows no progress.
 - Progress counts lists, not batches: a fresh list counts as checked at once,
   and a requested list counts when every relay planned for it has answered or
-  failed. Requests stay batched. **Recalculate Now** bypasses both deadlines and requests every
+  failed. Requests stay batched. A pass is a `CrewGraphRefreshJob`; Settings
+  shows its `JobState` (step, lists read, relays not answering) and nothing
+  that its events did not report. **Recalculate Now** bypasses both deadlines and requests every
   direct follow's list even if fresh, then ranks once after the pass.
   Advance **Last calculated** only when saving a new calculation.
 - Preserve usable lists on incomplete reads. Retry outstanding work with

@@ -59,7 +59,7 @@ final class JobTests: XCTestCase {
   func testCancellingTheLastCallerCancelsTheRun() async {
     let runner = JobRunner()
     let key = JobKey("until-cancelled")
-    let caller = Task { await runner.run(UntilCancelledJob(key: key)) }
+    let caller = Task { await runner.run(StoppableJob(key: key, waitsUntilCancelled: true)) }
     while runner.state(for: key) == nil { await Task.yield() }
     let state = runner.state(for: key)
 
@@ -72,6 +72,22 @@ final class JobTests: XCTestCase {
   }
 
   @MainActor
+  func testACallerAfterTheLastCancellationStartsANewRun() async {
+    let runner = JobRunner()
+    let key = JobKey("restart")
+    let first = Task { await runner.run(StoppableJob(key: key, waitsUntilCancelled: true)) }
+    while runner.state(for: key) == nil { await Task.yield() }
+
+    first.cancel()
+    while runner.state(for: key) != nil { await Task.yield() }
+    let secondWasCancelled = await runner.run(StoppableJob(key: key, waitsUntilCancelled: false))
+    let firstWasCancelled = await first.value
+
+    XCTAssertTrue(firstWasCancelled)
+    XCTAssertFalse(secondWasCancelled)
+  }
+
+  @MainActor
   func testStateIsBuiltOnlyFromReportedEvents() {
     let state = JobState(key: JobKey("state"))
 
@@ -79,6 +95,7 @@ final class JobTests: XCTestCase {
     state.apply(.progress(done: 318, total: 412))
     state.apply(.source("wss://a.example", .answered))
     state.apply(.source("wss://b.example", .timedOut))
+    state.apply(.source("wss://c.example", .cancelled))
     XCTAssertEqual(state.step, "Reading follow lists")
     XCTAssertEqual(state.done, 318)
     XCTAssertEqual(state.total, 412)
@@ -162,11 +179,13 @@ private struct GatedJob: Job {
   }
 }
 
-private struct UntilCancelledJob: Job {
+/// Returns whether it was cancelled; it waits for that only when asked to.
+private struct StoppableJob: Job {
   let key: JobKey
+  let waitsUntilCancelled: Bool
 
   func run(_ context: JobContext) async -> Bool {
-    while !Task.isCancelled {
+    while waitsUntilCancelled, !Task.isCancelled {
       try? await Task.sleep(nanoseconds: 10_000_000)
     }
     return Task.isCancelled

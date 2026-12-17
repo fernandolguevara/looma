@@ -1829,10 +1829,8 @@ struct CrewSettingsContent: View {
         Text("Follow people to build your circle.")
       } else if !request.online {
         Text("Connect to relays to recalculate.")
-      } else if let checked = graph.progress {
-        ProgressView(value: Double(checked), total: Double(total)) {
-          Text("Checking \(checked) of ^[\(total) follow list](inflect: true)")
-        }
+      } else if let activity = graph.activity {
+        CrewGraphActivityView(activity: activity, total: total)
       } else if graph.failed {
         Label("Couldn’t update the circle. Try again.", systemImage: "exclamationmark.triangle")
       } else if let pending = graph.snapshot?.pending.count, pending > 0 {
@@ -1840,6 +1838,39 @@ struct CrewSettingsContent: View {
       }
     } else {
       Text("Waiting for your follow list.")
+    }
+  }
+}
+
+/// What the running Circle of Trust pass is doing, in words built only from
+/// the events it reports. The current step shimmers while it runs, the way
+/// agent interfaces show live work.
+private struct CrewGraphActivityView: View {
+  let activity: JobState
+  let total: Int
+
+  private var isRanking: Bool {
+    activity.step == CrewGraphRefreshJob.Step.ranking.rawValue
+  }
+
+  var body: some View {
+    let checked = isRanking ? total : min(activity.done, total)
+    let unanswered = activity.unansweredSourceCount
+    VStack(alignment: .leading, spacing: 4) {
+      ProgressView(value: Double(checked), total: Double(max(total, 1))) {
+        Group {
+          if isRanking {
+            Text("Ranking shared follows")
+          } else {
+            Text("Reading \(checked) of ^[\(total) follow list](inflect: true)")
+          }
+        }
+        .skeletonShimmer(isActive: activity.isRunning)
+      }
+      if !isRanking, unanswered > 0 {
+        Text("^[\(unanswered) relay](inflect: true) not answering")
+          .foregroundStyle(.secondary)
+      }
     }
   }
 }

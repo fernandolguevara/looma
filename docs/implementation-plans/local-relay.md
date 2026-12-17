@@ -1,6 +1,6 @@
 # Intents, jobs, protocol modules and transports
 
-Status: proposal; stage 1 and the first part of stage 2 in progress. The current contracts
+Status: proposal; stages 1 and 2 in progress. The current contracts
 (`ARCHITECTURE.md` and `docs/architecture/`) still describe how the app works.
 
 ## Goals
@@ -270,9 +270,9 @@ Each stage ships on its own and keeps the app working.
    the HTTP identity store. No behaviour change. *(On `feat/transport-layer`.)*
 2. **Job runner.** Move Circle of Trust (`CrewGraphStore`) onto it as the first
    job, with real progress in Settings. Quote and reply-parent lookups become
-   jobs that tell "not found" from "could not load". *(Runner and lookups on
-   `feat/transport-layer`: `Jobs.swift`, `EventReferenceLookupJob`. Circle of
-   Trust next.)*
+   jobs that tell "not found" from "could not load". *(On
+   `feat/transport-layer`: `Jobs.swift`, `EventReferenceLookupJob`,
+   `CrewGraphRefreshJob` with its progress in Feed Settings.)*
 3. **Event store engine.** Benchmark, choose, and store notes, reposts and
    lookup-only events; feeds, threads and quotes read through intents.
 4. **Profiles and lists.** Kind 0, kind 3, relay lists; follow changes merge

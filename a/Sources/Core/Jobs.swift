@@ -104,9 +104,10 @@ final class JobState {
 
   var isRunning: Bool { outcome == nil }
 
-  /// Sources of the current step that ended without answering.
+  /// Sources of the current step that ended without answering: they timed
+  /// out, failed or refused. A source that was cancelled is not counted.
   var unansweredSourceCount: Int {
-    sourceOutcomes.values.filter { $0 != .answered }.count
+    sourceOutcomes.values.filter { $0 != .answered && $0 != .cancelled }.count
   }
 
   func apply(_ event: JobEvent) {
@@ -166,13 +167,17 @@ protocol Job {
 final class JobRunner {
   static let shared = JobRunner()
 
-  /// One run and the callers waiting for it. Only the main actor touches it.
-  private final class Run<Output>: @unchecked Sendable {
+  /// One run and the callers waiting for it.
+  @MainActor
+  private final class Run<Output> {
     let state: JobState
     var task: Task<Void, Never>?
     var output: Output?
     var continuations: [CheckedContinuation<Output, Never>] = []
     var waiters = 0
+    /// Removes the run from the runner once nobody waits for it, so the next
+    /// caller starts a new run instead of joining a cancelled one.
+    var detach: (@MainActor () -> Void)?
 
     init(state: JobState) {
       self.state = state
@@ -188,6 +193,7 @@ final class JobRunner {
 
     func finish(with output: Output) {
       self.output = output
+      detach = nil
       let waiting = continuations
       continuations.removeAll()
       waiting.forEach { $0.resume(returning: output) }
@@ -196,6 +202,8 @@ final class JobRunner {
     func releaseWaiter() {
       waiters -= 1
       if waiters <= 0, output == nil {
+        detach?()
+        detach = nil
         task?.cancel()
       }
     }
@@ -210,7 +218,14 @@ final class JobRunner {
   }
 
   func run<J: Job>(_ job: J) async -> J.Output {
+    await run(job, observing: { _ in })
+  }
+
+  /// Runs `job` and hands its state to `observing` before waiting, so a
+  /// screen can show the run's progress while it runs.
+  func run<J: Job>(_ job: J, observing: (JobState) -> Void) async -> J.Output {
     let run = sharedRun(for: job)
+    observing(run.state)
     run.waiters += 1
     return await withTaskCancellationHandler {
       await withCheckedContinuation { continuation in
@@ -234,6 +249,11 @@ final class JobRunner {
     let context = JobContext(state: state)
     runs[key] = run
     states[key] = state
+    run.detach = { [weak self, weak run] in
+      guard let self, let run, self.runs[key] === run else { return }
+      self.runs[key] = nil
+      self.states[key] = nil
+    }
     run.task = Task { @MainActor [weak self] in
       let output = await job.run(context)
       if state.outcome == nil {

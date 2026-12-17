@@ -25,7 +25,7 @@ identity, kind, tags and ordering guarantees established by lower layers.
 | --- | --- | --- |
 | Relay subscriptions, EOSE and cursors | `NostrData` and relay query helpers | Feed/profile/thread loaders |
 | Relay WebSockets: creation, callbacks and lifetime | `RelayTransport` (one `URLSession`; one `RelaySocket` per caller) | `NostrRelay`, one-shot queries, publishing, messaging |
-| Shared runs of app work (lookups now; graph refreshes next): one run per key, cancellation when the last caller leaves, progress state built from reported events | `JobRunner`, `JobState` | Quote, reply-parent and repost cards |
+| Shared runs of app work: one run per key, cancellation when the last caller leaves, progress state built from reported events | `JobRunner`, `JobState`; `EventReferenceLookupJob`, `CrewGraphRefreshJob` | Quote, reply-parent and repost cards; Circle of Trust status in Feed Settings |
 | Published relay lists and contact lists | Published-list policies | Feed scope, follow UI, outbox planning |
 | Event kind, tags and thread references | Read/write domain models | Persistence and rendering |
 | Feed loading and refresh state | `HomeFeedController` | `HomeView` and feed collection view |

@@ -487,9 +487,11 @@ enum NIP02FollowListBatchFetcher {
 
   /// `onSettled` receives the running number of authors whose every planned
   /// query has returned, completed or not, as each relay query finishes.
+  /// `onRelay` receives how each relay query ended.
   static func fetch(
     queries: [NIP02FollowListRelayQuery],
-    onSettled: (@Sendable (Int) async -> Void)? = nil
+    onSettled: (@Sendable (Int) async -> Void)? = nil,
+    onRelay: (@Sendable (URL, SourceOutcome) async -> Void)? = nil
   ) async -> NIP02FollowListBatchFetchResult {
     guard !queries.isEmpty else {
       return NIP02FollowListBatchFetchResult(
@@ -505,9 +507,7 @@ enum NIP02FollowListBatchFetcher {
       }
     }
 
-    let collected = await withTaskGroup(
-      of: (authors: [String], didComplete: Bool, snapshots: [NIP02FollowListSnapshot]).self
-    ) { group in
+    let collected = await withTaskGroup(of: RelayQueryResult.self) { group in
       var pendingQueries = queries.makeIterator()
       for _ in 0..<min(maximumConcurrentQueries, queries.count) {
         guard let query = pendingQueries.next() else { break }
@@ -521,9 +521,12 @@ enum NIP02FollowListBatchFetcher {
       var settled = 0
       var snapshots: [NIP02FollowListSnapshot] = []
       while let result = await group.next() {
+        if let onRelay {
+          await onRelay(result.relayURL, result.outcome)
+        }
         var newlySettled = 0
         for author in result.authors {
-          if result.didComplete { completedQueryCounts[author, default: 0] += 1 }
+          if result.outcome == .answered { completedQueryCounts[author, default: 0] += 1 }
           returnedQueryCounts[author, default: 0] += 1
           if returnedQueryCounts[author] == expectedQueryCounts[author] { newlySettled += 1 }
         }
@@ -557,9 +560,14 @@ enum NIP02FollowListBatchFetcher {
     )
   }
 
-  private static func run(
-    _ query: NIP02FollowListRelayQuery
-  ) async -> (authors: [String], didComplete: Bool, snapshots: [NIP02FollowListSnapshot]) {
+  private struct RelayQueryResult {
+    let relayURL: URL
+    let authors: [String]
+    let outcome: SourceOutcome
+    let snapshots: [NIP02FollowListSnapshot]
+  }
+
+  private static func run(_ query: NIP02FollowListRelayQuery) async -> RelayQueryResult {
     let authors = query.authors.map { $0.lowercased() }
     let expectedAuthors = Set(authors)
     let result = await NostrOneShotQuery.events(
@@ -571,10 +579,11 @@ enum NIP02FollowListBatchFetcher {
       from: query.relayURL,
       timeout: requestTimeout
     )
-    return (
-      authors,
-      result.didComplete,
-      result.events
+    return RelayQueryResult(
+      relayURL: query.relayURL,
+      authors: authors,
+      outcome: result.outcome,
+      snapshots: result.events
         .compactMap(NIP02FollowListSnapshot.init(event:))
         .filter { expectedAuthors.contains($0.publicKey) }
     )
