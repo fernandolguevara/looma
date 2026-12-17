@@ -787,6 +787,12 @@ actor RelayPersistenceActor {
   }
 }
 
+/// One relay's answer to a lookup by id, and how the relay ended it.
+struct RelayEventLookupPage {
+  let items: [FeedItem]
+  let outcome: SourceOutcome
+}
+
 /// How many times, and how soon, a relay that dropped is asked to reconnect.
 ///
 /// Opening the socket proves nothing: some relays accept the upgrade and then
@@ -1644,7 +1650,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     let subscription: Subscription
     let eventID: String
     var receivedEvents: [Event]
-    let completion: ([FeedItem]) -> Void
+    let completion: (RelayEventLookupPage) -> Void
   }
 
   private struct ThreadPageSub {
@@ -1947,9 +1953,11 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     var receivedEvents: [Event]
   }
 
+  /// Asks this relay for one note by id. The page says how the relay ended:
+  /// EOSE, the watchdog, or a dropped connection.
   func subscribeTextNoteEvent(
     eventID: String,
-    completion: @escaping ([FeedItem]) -> Void
+    completion: @escaping (RelayEventLookupPage) -> Void
   ) {
     let subscription = Subscription(
       filters: [
@@ -1976,11 +1984,11 @@ final class NostrRelay: NSObject, @unchecked Sendable {
   private func scheduleEventLookupTimeout(subscriptionID: String) {
     DispatchQueue.main.asyncAfter(deadline: .now() + Self.eventLookupSubscriptionTimeout) {
       [weak self] in
-      self?.completeEventLookup(withId: subscriptionID)
+      self?.completeEventLookup(withId: subscriptionID, outcome: .timedOut)
     }
   }
 
-  private func completeEventLookup(withId subscriptionID: String) {
+  private func completeEventLookup(withId subscriptionID: String, outcome: SourceOutcome) {
     guard let index = eventLookupSubs.firstIndex(where: { $0.subscription.id == subscriptionID })
     else {
       return
@@ -1990,7 +1998,12 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     unsubscribe(subscriptionID: sub.subscription.id)
     flushPendingEvents()
 
-    sub.completion(Self.lookedUpItems(sub.receivedEvents, eventID: sub.eventID))
+    sub.completion(
+      RelayEventLookupPage(
+        items: Self.lookedUpItems(sub.receivedEvents, eventID: sub.eventID),
+        outcome: outcome
+      )
+    )
   }
 
   /// The note asked for by id. A lookup names one event, so it is returned
@@ -2008,7 +2021,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
 
     for sub in subs {
       unsubscribe(subscriptionID: sub.subscription.id)
-      sub.completion([])
+      sub.completion(RelayEventLookupPage(items: [], outcome: .cancelled))
     }
   }
 
@@ -2661,7 +2674,9 @@ final class NostrRelay: NSObject, @unchecked Sendable {
       $0.feedItemCompletion?(FeedPage(items: [], cursor: nil, exhausted: true))
     }
     pendingActivityPages.forEach { $0.completion([]) }
-    pendingEventLookups.forEach { $0.completion([]) }
+    pendingEventLookups.forEach {
+      $0.completion(RelayEventLookupPage(items: [], outcome: .failed))
+    }
     pendingThreadPages.forEach { $0.completion([]) }
     pendingThreadLookups.forEach { $0.completion([]) }
     pendingProfileSearches.forEach { $0.completion([]) }
@@ -3553,7 +3568,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
 
           // MARK: - Handle event lookup EOSE
           if self.eventLookupSubs.contains(where: { $0.subscription.id == subscriptionId }) {
-            self.completeEventLookup(withId: subscriptionId)
+            self.completeEventLookup(withId: subscriptionId, outcome: .answered)
           }
 
           // MARK: - Handle thread pages and focused-event lookups

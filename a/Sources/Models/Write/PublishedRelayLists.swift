@@ -1095,26 +1095,39 @@ enum PublishedRelayListHarvester {
   }
 }
 
-/// One REQ against one relay, closed at EOSE, CLOSED or timeout. Only events
-/// whose id and signature verify are returned.
+/// What one relay returned for a one-shot query, and how it ended.
+struct NostrOneShotResult {
+  let outcome: SourceOutcome
+  let events: [Event]
+
+  /// The relay finished its answer (EOSE).
+  var didComplete: Bool { outcome == .answered }
+}
+
+/// One REQ against one relay, closed at EOSE, CLOSED, timeout or cancellation.
+/// Only events whose id and signature verify are returned. A cancelled task
+/// stops waiting at once, so a caller that already has its answer does not
+/// wait for the slowest relay.
 enum NostrOneShotQuery {
   static func events(
     matching filter: EventFilter,
     from relayURL: URL,
     timeout: TimeInterval
-  ) async -> (didComplete: Bool, events: [Event]) {
+  ) async -> NostrOneShotResult {
     let subscription = Subscription(filters: [filter])
     guard let requestMessage = try? ClientMessage.subscribe(subscription).string(),
       let closeMessage = try? ClientMessage.unsubscribe(subscription.id).string()
     else {
-      return (false, [])
+      return NostrOneShotResult(outcome: .failed, events: [])
     }
     return await run(
-      requestMessage: requestMessage,
-      closeMessage: closeMessage,
-      subscriptionID: subscription.id,
-      relayURL: relayURL,
-      timeout: timeout
+      NostrOneShotRequest(
+        requestMessage: requestMessage,
+        closeMessage: closeMessage,
+        subscriptionID: subscription.id,
+        relayURL: relayURL,
+        timeout: timeout
+      )
     )
   }
 
@@ -1124,87 +1137,131 @@ enum NostrOneShotQuery {
     matchingFilterJSON filterJSON: String,
     from relayURL: URL,
     timeout: TimeInterval
-  ) async -> (didComplete: Bool, events: [Event]) {
+  ) async -> NostrOneShotResult {
     let subscriptionID = UUID().uuidString
     return await run(
-      requestMessage: "[\"REQ\",\"\(subscriptionID)\",\(filterJSON)]",
-      closeMessage: "[\"CLOSE\",\"\(subscriptionID)\"]",
-      subscriptionID: subscriptionID,
-      relayURL: relayURL,
-      timeout: timeout
+      NostrOneShotRequest(
+        requestMessage: "[\"REQ\",\"\(subscriptionID)\",\(filterJSON)]",
+        closeMessage: "[\"CLOSE\",\"\(subscriptionID)\"]",
+        subscriptionID: subscriptionID,
+        relayURL: relayURL,
+        timeout: timeout
+      )
     )
   }
 
-  private static func run(
+  private static func run(_ request: NostrOneShotRequest) async -> NostrOneShotResult {
+    await withTaskCancellationHandler {
+      await withCheckedContinuation { continuation in
+        request.start(continuation)
+      }
+    } onCancel: {
+      request.cancel()
+    }
+  }
+}
+
+/// The state of one one-shot query. Everything happens on its own queue.
+private final class NostrOneShotRequest: @unchecked Sendable {
+  private let requestMessage: String
+  private let closeMessage: String
+  private let subscriptionID: String
+  private let relayURL: URL
+  private let timeout: TimeInterval
+  private let queue = DispatchQueue(label: "nostr.one-shot.\(UUID().uuidString)")
+
+  private var continuation: CheckedContinuation<NostrOneShotResult, Never>?
+  private var socket: RelaySocket?
+  private var eventsByID: [String: Event] = [:]
+  private var finishedOutcome: SourceOutcome?
+
+  init(
     requestMessage: String,
     closeMessage: String,
     subscriptionID: String,
     relayURL: URL,
     timeout: TimeInterval
-  ) async -> (didComplete: Bool, events: [Event]) {
-    await withCheckedContinuation { continuation in
-      let stateQueue = DispatchQueue(label: "nostr.one-shot.\(UUID().uuidString)")
-      stateQueue.async {
-        var didFinish = false
-        var eventsByID: [String: Event] = [:]
-        var socket: RelaySocket?
+  ) {
+    self.requestMessage = requestMessage
+    self.closeMessage = closeMessage
+    self.subscriptionID = subscriptionID
+    self.relayURL = relayURL
+    self.timeout = timeout
+  }
 
-        func finish(didComplete: Bool) {
-          guard !didFinish else { return }
-          didFinish = true
-          socket?.send(closeMessage)
-          socket?.close()
-          socket = nil
-          continuation.resume(returning: (didComplete, Array(eventsByID.values)))
-        }
+  func start(_ continuation: CheckedContinuation<NostrOneShotResult, Never>) {
+    queue.async { [self] in
+      // Cancelled before it started: answer without opening a socket.
+      if let finishedOutcome {
+        continuation.resume(returning: NostrOneShotResult(outcome: finishedOutcome, events: []))
+        return
+      }
+      self.continuation = continuation
 
-        func handle(_ socketEvent: RelaySocketEvent) {
-          guard !didFinish else { return }
-          switch socketEvent {
-          case .receiveFailed:
-            finish(didComplete: false)
-          case .frame(.text(let text)):
-            guard let relayMessage = try? RelayMessage(text: text) else { return }
-            switch relayMessage {
-            case .event(let eventSubscriptionID, let event):
-              if eventSubscriptionID == subscriptionID,
-                (try? NostrEventFactory.validateEventSignature(event)) != nil
-              {
-                eventsByID[event.id] = event
-              }
-            case .other(let values):
-              if values.count >= 2, values[1] == subscriptionID, values[0] == "EOSE" {
-                finish(didComplete: true)
-              } else if values.count >= 2, values[1] == subscriptionID, values[0] == "CLOSED" {
-                finish(didComplete: false)
-              }
-            case .notice:
-              break
-            }
-          case .opened, .frame(.binary), .closed, .failed:
-            // Only received frames decide the outcome, as they always have:
-            // a socket that ends reports it as a failed receive.
-            break
-          }
-        }
-
-        // The deadline covers connecting too: a relay that never completes the
-        // handshake would otherwise hold the query until URLSession gives up.
-        stateQueue.asyncAfter(deadline: .now() + timeout) {
-          finish(didComplete: false)
-        }
-        let openedSocket = RelayTransport.shared.open(relayURL, on: stateQueue) { _, socketEvent in
-          handle(socketEvent)
-        }
-        socket = openedSocket
-        openedSocket.send(requestMessage) { error in
-          guard error != nil else { return }
-          stateQueue.async {
-            finish(didComplete: false)
-          }
+      // The deadline covers connecting too: a relay that never completes the
+      // handshake would otherwise hold the query until URLSession gives up.
+      queue.asyncAfter(deadline: .now() + timeout) { [weak self] in
+        self?.finish(.timedOut)
+      }
+      let socket = RelayTransport.shared.open(relayURL, on: queue) { [weak self] _, socketEvent in
+        self?.handle(socketEvent)
+      }
+      self.socket = socket
+      socket.send(requestMessage) { [weak self] error in
+        guard error != nil, let self else { return }
+        self.queue.async {
+          self.finish(.failed)
         }
       }
     }
+  }
+
+  func cancel() {
+    queue.async { [self] in
+      finish(.cancelled)
+    }
+  }
+
+  private func handle(_ socketEvent: RelaySocketEvent) {
+    guard finishedOutcome == nil else { return }
+    switch socketEvent {
+    case .receiveFailed:
+      finish(.failed)
+    case .frame(.text(let text)):
+      guard let relayMessage = try? RelayMessage(text: text) else { return }
+      switch relayMessage {
+      case .event(let eventSubscriptionID, let event):
+        if eventSubscriptionID == subscriptionID,
+          (try? NostrEventFactory.validateEventSignature(event)) != nil
+        {
+          eventsByID[event.id] = event
+        }
+      case .other(let values):
+        if values.count >= 2, values[1] == subscriptionID, values[0] == "EOSE" {
+          finish(.answered)
+        } else if values.count >= 2, values[1] == subscriptionID, values[0] == "CLOSED" {
+          finish(.refused)
+        }
+      case .notice:
+        break
+      }
+    case .opened, .frame(.binary), .closed, .failed:
+      // Only received frames decide the outcome: a socket that ends also
+      // fails its pending receive, which is handled above.
+      break
+    }
+  }
+
+  private func finish(_ outcome: SourceOutcome) {
+    guard finishedOutcome == nil else { return }
+    finishedOutcome = outcome
+    socket?.send(closeMessage)
+    socket?.close()
+    socket = nil
+    continuation?.resume(
+      returning: NostrOneShotResult(outcome: outcome, events: Array(eventsByID.values))
+    )
+    continuation = nil
   }
 }
 
@@ -1290,6 +1347,27 @@ enum AuthorOutboxLookup {
     excludingRelayURLs: [URL],
     modelContainer: ModelContainer
   ) async -> Event? {
+    await lookUpEvent(
+      id: eventID,
+      authorPublicKey: authorPublicKey,
+      hintRelayURLs: hintRelayURLs,
+      discoveryRelayURLs: discoveryRelayURLs,
+      excludingRelayURLs: excludingRelayURLs,
+      modelContainer: modelContainer
+    ).event
+  }
+
+  /// The event with `eventID` from the author's write relays and the relay
+  /// hints, and how each asked relay ended. The first valid answer wins: an id
+  /// names one event, so the other relays are cancelled.
+  static func lookUpEvent(
+    id eventID: String,
+    authorPublicKey: String?,
+    hintRelayURLs: [URL] = [],
+    discoveryRelayURLs: [URL],
+    excludingRelayURLs: [URL],
+    modelContainer: ModelContainer
+  ) async -> (event: Event?, sourceOutcomes: [SourceOutcome]) {
     let excluded = Set(excludingRelayURLs.map { $0.absoluteString.lowercased() })
     let plan = await relayReadPlan(
       authorPublicKey: authorPublicKey,
@@ -1300,27 +1378,31 @@ enum AuthorOutboxLookup {
     )
     let relays = plan.externalRelayURLs
       .filter { !excluded.contains($0.absoluteString.lowercased()) }
-    guard !relays.isEmpty else { return nil }
+    guard !relays.isEmpty else { return (nil, []) }
 
-    return await withTaskGroup(of: Event?.self) { group in
+    return await withTaskGroup(of: (Event?, SourceOutcome).self) { group in
       for relayURL in relays {
         group.addTask {
-          await NostrOneShotQuery.events(
+          let result = await NostrOneShotQuery.events(
             matching: EventFilter(ids: [eventID], limit: 1),
             from: relayURL,
             timeout: requestTimeout
           )
-          .events
-          .first { $0.id == eventID && (authorPublicKey == nil || $0.publicKey == authorPublicKey) }
+          let event = result.events.first {
+            $0.id == eventID && (authorPublicKey == nil || $0.publicKey == authorPublicKey)
+          }
+          return (event, result.outcome)
         }
       }
-      for await event in group {
+      var outcomes: [SourceOutcome] = []
+      for await (event, outcome) in group {
+        outcomes.append(outcome)
         if let event {
           group.cancelAll()
-          return event
+          return (event, outcomes)
         }
       }
-      return nil
+      return (nil, outcomes)
     }
   }
 }

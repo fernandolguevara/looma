@@ -137,7 +137,17 @@ is a typed model with a parser, a renderer fallback, fixtures and tests.
   events, at most 200 entries each (`EmbeddedEventLookup.bounded`).
 - **Quotes**: a `nevent` that names a lookup-only kind goes straight to
   `EmbeddedEventLookup`. A `note` or a `nevent` without a kind is a note until
-  no note answers, then it is tried as lookup-only. When a quoted note or
+  no note answers, then it is tried as lookup-only. `EventReferenceLookupJob`
+  runs these steps for quotes, reply parents and repost originals; cards that
+  show the same reference at once share one run (`JobRunner`), and the last
+  card to go away cancels it, which also stops its relay queries.
+- **Not found and could not load** are different answers. A reference is
+  "not found" only when every relay that was asked finished its answer (EOSE)
+  without it. A relay that timed out, failed, refused (CLOSED) or could not be
+  asked makes it "could not load", shown with Try Again; a timeout never reads
+  as "not found". Relays that are not connected are not asked, and when none
+  can be asked the reference could not be loaded. An event with the right id
+  that is not a supported kind is "not found". When a quoted note or
   lookup-only event is in a bounded session cache, a recreated feed cell
   measures the actual quote on its first layout pass. `NostrData.cachedQuote`
   reads those caches with the same routing as the lookup and returns a typed

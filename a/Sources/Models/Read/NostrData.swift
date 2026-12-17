@@ -949,31 +949,37 @@ class NostrData: ObservableObject {
 
   /// A note by id: the cache, then this device's relays, then, like the
   /// thread screen, the reference's relay hints and its author's write relays.
+  ///
+  /// The note is not found only when every relay that was asked finished its
+  /// answer without it. Relays that are not connected are not asked; when none
+  /// can be asked, or one did not answer in time, it could not be loaded.
   @MainActor
-  func fetchTextNoteEvent(
+  func lookUpTextNote(
     reference: NostrEventReference,
     allowsExternalRelayReads: Bool
-  ) async -> FeedItem? {
-    if let item = rememberedTextNote(eventID: reference.id) { return item }
+  ) async -> LookupResult<FeedItem> {
+    if let item = rememberedTextNote(eventID: reference.id) { return .found(item) }
     if let item = cachedTextNoteEvent(eventID: reference.id) {
       rememberTextNote(item)
-      return item
+      return .found(item)
     }
 
-    guard isNetworkEnabled else { return nil }
+    guard isNetworkEnabled else { return .couldNotLoad }
 
-    if let item = await fetchTextNoteEventFromConnectedRelays(eventID: reference.id) {
+    let connected = await lookUpTextNoteOnConnectedRelays(eventID: reference.id)
+    if let item = connected.items.first {
       rememberTextNote(item)
-      return item
+      return .found(item)
     }
-    guard !Task.isCancelled else { return nil }
-    guard allowsExternalRelayReads else { return nil }
+    guard !Task.isCancelled else { return .couldNotLoad }
 
     let hintRelayURLs = reference.relayHints.compactMap(PublishedRelayListPolicy.normalizedRelayURL)
-    guard reference.publicKey != nil || !hintRelayURLs.isEmpty else { return nil }
+    guard allowsExternalRelayReads, reference.publicKey != nil || !hintRelayURLs.isEmpty else {
+      return LookupResult(nil, sourceOutcomes: connected.sourceOutcomes)
+    }
 
     let activeRelayURLs = storedRelays.activeRelayAddresses.compactMap(URL.init(string:))
-    let event = await AuthorOutboxLookup.fetchEvent(
+    let external = await AuthorOutboxLookup.lookUpEvent(
       id: reference.id,
       authorPublicKey: reference.publicKey?.lowercased(),
       hintRelayURLs: hintRelayURLs,
@@ -981,46 +987,55 @@ class NostrData: ObservableObject {
       excludingRelayURLs: activeRelayURLs,
       modelContainer: modelContainer
     )
-    guard let event, event.kind == .textNote,
+    let sourceOutcomes = connected.sourceOutcomes + external.sourceOutcomes
+    // An event with this id that is not a note means the note does not exist.
+    guard let event = external.event else {
+      return LookupResult(nil, sourceOutcomes: sourceOutcomes)
+    }
+    guard event.kind == .textNote,
       let item = NostrRelay.lookedUpItems([event], eventID: reference.id).first
     else {
-      return nil
+      return .notFound
     }
     rememberTextNote(item)
-    return item
+    return .found(item)
   }
 
-  private func fetchTextNoteEventFromConnectedRelays(eventID: String) async -> FeedItem? {
+  /// Asks every connected relay for the note and collects how each one ended.
+  private func lookUpTextNoteOnConnectedRelays(
+    eventID: String
+  ) async -> (items: [FeedItem], sourceOutcomes: [SourceOutcome]) {
     bootstrapConfiguredRelays()
 
     let relays = nostrRelays.filter { $0.connected || $0.isConnecting }
-    guard !relays.isEmpty else { return nil }
+    guard !relays.isEmpty else { return ([], []) }
 
     return await withCheckedContinuation { continuation in
       let lock = NSLock()
-      var completedCount = 0
+      var sourceOutcomes: [SourceOutcome] = []
       var itemByID: [String: FeedItem] = [:]
 
-      func relayDidComplete(with items: [FeedItem]) {
+      func relayDidComplete(with page: RelayEventLookupPage) {
         lock.lock()
-        for item in items where item.id == eventID {
+        for item in page.items where item.id == eventID {
           itemByID[item.id] = item
         }
-        completedCount += 1
-        let shouldComplete = completedCount == relays.count
-        let item = itemByID[eventID]
+        sourceOutcomes.append(page.outcome)
+        let shouldComplete = sourceOutcomes.count == relays.count
+        let items = Array(itemByID.values)
+        let outcomes = sourceOutcomes
         lock.unlock()
 
         guard shouldComplete else { return }
 
         DispatchQueue.main.async {
-          continuation.resume(returning: item)
+          continuation.resume(returning: (items, outcomes))
         }
       }
 
       for relay in relays {
-        relay.subscribeTextNoteEvent(eventID: eventID) { items in
-          relayDidComplete(with: items)
+        relay.subscribeTextNoteEvent(eventID: eventID) { page in
+          relayDidComplete(with: page)
         }
       }
     }

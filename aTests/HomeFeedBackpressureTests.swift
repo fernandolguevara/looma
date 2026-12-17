@@ -1504,9 +1504,11 @@ final class HomeFeedBackpressureTests: XCTestCase {
     )
     var completionCount = 0
 
-    relay.subscribeTextNoteEvent(eventID: String(repeating: "a", count: 64)) { items in
+    relay.subscribeTextNoteEvent(eventID: String(repeating: "a", count: 64)) { page in
       completionCount += 1
-      XCTAssertTrue(items.isEmpty)
+      XCTAssertTrue(page.items.isEmpty)
+      // A dropped connection never claims the note does not exist.
+      XCTAssertEqual(page.outcome, .failed)
     }
 
     relay.disconnect()

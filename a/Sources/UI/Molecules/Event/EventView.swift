@@ -863,6 +863,7 @@ struct FeedEventView: View, Equatable {
           reference: parent,
           sourceEventID: event.id,
           missingTitle: "Replied note not found.",
+          unloadableTitle: "Couldn’t load the replied note.",
           unavailableTitle: "Replied note unavailable.",
           loadingTitle: "Loading replied note",
           accessibilityNoun: "replied note",
@@ -1117,6 +1118,7 @@ struct FeedEventView: View, Equatable {
         reference: reference,
         sourceEventID: repostEventID,
         missingTitle: "Reposted note not found.",
+        unloadableTitle: "Couldn’t load the reposted note.",
         unavailableTitle: "Reposted note unavailable.",
         loadingTitle: "Loading reposted note",
         accessibilityNoun: "reposted note",
@@ -5140,6 +5142,7 @@ struct EventReferencePreview: View {
   let reference: NostrEventReference
   let sourceEventID: String
   var missingTitle = "Mentioned note not found."
+  var unloadableTitle = "Couldn’t load the mentioned note."
   var unavailableTitle = "Mentioned note unavailable."
   var loadingTitle = "Loading mentioned note"
   var accessibilityNoun = "mentioned note"
@@ -5179,12 +5182,15 @@ private struct EventReferenceCard: View {
     case resolved(EventReferencePreviewModel)
     case resolvedLookupOnly(LookupOnlyPreviewModel)
     case externalRelayAuthorization([URL])
+    /// Every relay that was asked answered without it.
     case notFound
+    /// A relay did not answer, so it may exist: offered again with a retry.
+    case couldNotLoad
 
     var isResolved: Bool {
       switch self {
       case .resolved, .resolvedLookupOnly: true
-      case .loading, .externalRelayAuthorization, .notFound: false
+      case .loading, .externalRelayAuthorization, .notFound, .couldNotLoad: false
       }
     }
   }
@@ -5200,6 +5206,8 @@ private struct EventReferenceCard: View {
   @EnvironmentObject private var coordinator: Coordinator
 
   @State private var phase: Phase = .loading
+  /// Bumped by Try Again, which restarts the lookup.
+  @State private var attempt = 0
   @State private var profileRequest: ProfileSearchRequest?
   @State private var profileRequestID: UUID?
   @State private var externalRelayApprovalPublicKey: String?
@@ -5223,7 +5231,7 @@ private struct EventReferenceCard: View {
         replyParentContent
       }
     }
-    .task {
+    .task(id: attempt) {
       await resolveReference()
     }
     .onDisappear {
@@ -5286,6 +5294,18 @@ private struct EventReferenceCard: View {
         MentionedNoteSkeleton(accessibilityLabel: configuration.loadingTitle)
       case .notFound:
         statusLabel(configuration.missingTitle, systemImage: "doc")
+      case .couldNotLoad:
+        HStack(spacing: 12) {
+          statusLabel(
+            configuration.unloadableTitle,
+            systemImage: "exclamationmark.arrow.triangle.2.circlepath"
+          )
+          Button("Try Again") {
+            attempt += 1
+          }
+          .buttonStyle(.bordered)
+          .controlSize(.small)
+        }
       case .externalRelayAuthorization(let relayURLs):
         Button(action: authorizeExternalRelayRead) {
           ExternalRelayApprovalCard(
@@ -5446,84 +5466,42 @@ private struct EventReferenceCard: View {
       return
     }
 
-    // A reference that names a lookup-only kind goes straight to its own
-    // lookup. One that names no kind is a note until no note answers.
-    if let kind = reference.kind, LookupOnlyEventKind.contains(kind) {
-      await resolveLookupOnlyEvent()
-      return
-    }
-
-    let allowsExternalRelayReads = externalRelayReadsAreAllowed
-    guard let item = await nostrData.fetchTextNoteEvent(
-      reference: reference,
-      allowsExternalRelayReads: allowsExternalRelayReads
-    ),
-      !Task.isCancelled
-    else {
-      guard !Task.isCancelled else { return }
-      if !allowsExternalRelayReads, await requireExternalRelayAuthorizationIfNeeded() {
-        return
-      }
-      if reference.kind == nil {
-        await resolveLookupOnlyEvent()
-      } else {
-        phase = .notFound
-      }
-      return
-    }
-
-    phase = .resolved(
-      EventReferencePreviewModel(
-        item: item,
-        profile: profileSnapshot(for: item.pubkey)
+    let resolution = await JobRunner.shared.run(
+      EventReferenceLookupJob(
+        reference: reference,
+        allowsExternalRelayReads: externalRelayReadsAreAllowed,
+        nostrData: nostrData
       )
     )
-    configuration.onResolvedTextNote?(item)
-    requestQuotedAuthorProfileIfNeeded(for: item.pubkey)
-  }
-
-  @MainActor
-  private func resolveLookupOnlyEvent() async {
-    let allowsExternalRelayReads = externalRelayReadsAreAllowed
-    let event = await EmbeddedEventLookup.lookupOnlyEvent(
-      for: reference,
-      activeRelayURLs: nostrData.storedRelays.activeRelayAddresses.compactMap(URL.init(string:)),
-      modelContainer: nostrData.modelContainer,
-      allowsExternalRelayReads: allowsExternalRelayReads
-    )
     guard !Task.isCancelled else { return }
-    guard let event else {
-      if !allowsExternalRelayReads, await requireExternalRelayAuthorizationIfNeeded() {
-        return
-      }
-      phase = .notFound
-      return
-    }
 
-    phase = .resolvedLookupOnly(
-      LookupOnlyPreviewModel(event: event, profile: profileSnapshot(for: event.publicKey))
-    )
-    requestQuotedAuthorProfileIfNeeded(for: event.publicKey)
+    switch resolution {
+    case .note(let item):
+      phase = .resolved(
+        EventReferencePreviewModel(
+          item: item,
+          profile: profileSnapshot(for: item.pubkey)
+        )
+      )
+      configuration.onResolvedTextNote?(item)
+      requestQuotedAuthorProfileIfNeeded(for: item.pubkey)
+    case .lookupOnly(let event):
+      phase = .resolvedLookupOnly(
+        LookupOnlyPreviewModel(event: event, profile: profileSnapshot(for: event.publicKey))
+      )
+      requestQuotedAuthorProfileIfNeeded(for: event.publicKey)
+    case .needsExternalRelayApproval(let relayURLs):
+      phase = .externalRelayAuthorization(relayURLs)
+    case .notFound:
+      phase = .notFound
+    case .couldNotLoad:
+      phase = .couldNotLoad
+    }
   }
 
   private var externalRelayReadsAreAllowed: Bool {
     !keyManager.requiresAuthenticationForExternalRelayReads
       || externalRelayApprovalPublicKey == keyManager.selectedPublicKeyHex
-  }
-
-  @MainActor
-  private func requireExternalRelayAuthorizationIfNeeded() async -> Bool {
-    guard keyManager.requiresAuthenticationForExternalRelayReads else { return false }
-    let activeRelayURLs = nostrData.storedRelays.activeRelayAddresses.compactMap(URL.init(string:))
-    let plan = await EmbeddedEventLookup.relayReadPlan(
-      hints: reference.relayHints,
-      authorPublicKey: reference.publicKey,
-      activeRelayURLs: activeRelayURLs,
-      modelContainer: nostrData.modelContainer
-    )
-    guard !plan.externalRelayURLs.isEmpty else { return false }
-    phase = .externalRelayAuthorization(plan.externalRelayURLs)
-    return true
   }
 
   private func authorizeExternalRelayRead() {

@@ -296,7 +296,7 @@ final class VideoLikeCounter: ObservableObject {
           filterJSON: filterJSON,
           relays: relayURLs,
           stopsAtFirstEvent: false
-        )
+        ).events
         guard let self else { return }
         let ids = Set(chunk)
         var tally = self.tally

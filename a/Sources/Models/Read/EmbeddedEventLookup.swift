@@ -113,7 +113,7 @@ enum EmbeddedEventLookup {
       modelContainer: modelContainer
     )
     let relays = allowsExternalRelayReads ? plan.allRelayURLs : plan.trustedRelayURLs
-    let events = await query(filterJSON: filterJSON, relays: relays, stopsAtFirstEvent: false)
+    let events = await query(filterJSON: filterJSON, relays: relays, stopsAtFirstEvent: false).events
 
     let versions = events.filter(reference.matches)
     return versions.max(by: { $0.createdAt.timestamp < $1.createdAt.timestamp })
@@ -125,17 +125,18 @@ enum EmbeddedEventLookup {
     lookupOnlyEvents.object(forKey: reference.id as NSString)?.value
   }
 
-  /// The event with `reference.id`, if it is a poll or voice message that
-  /// parses. An id names exactly one event, so the first valid answer wins.
+  /// The event with `reference.id`, if it is a lookup-only kind that parses.
+  /// An id names exactly one event, so the first valid answer wins. It is not
+  /// found only when every asked relay finished its answer without it.
   static func lookupOnlyEvent(
     for reference: NostrEventReference,
     activeRelayURLs: [URL],
     modelContainer: ModelContainer,
     allowsExternalRelayReads: Bool
-  ) async -> LookupOnlyEvent? {
-    if let cached = cachedLookupOnlyEvent(for: reference) { return cached }
-    if let kind = reference.kind, !LookupOnlyEventKind.contains(kind) { return nil }
-    guard let filterJSON = LookupOnlyEventKind.filterJSON(id: reference.id) else { return nil }
+  ) async -> LookupResult<LookupOnlyEvent> {
+    if let cached = cachedLookupOnlyEvent(for: reference) { return .found(cached) }
+    if let kind = reference.kind, !LookupOnlyEventKind.contains(kind) { return .notFound }
+    guard let filterJSON = LookupOnlyEventKind.filterJSON(id: reference.id) else { return .notFound }
 
     let plan = await relayReadPlan(
       hints: reference.relayHints,
@@ -144,22 +145,21 @@ enum EmbeddedEventLookup {
       modelContainer: modelContainer
     )
     let relays = allowsExternalRelayReads ? plan.allRelayURLs : plan.trustedRelayURLs
-    let events = await query(filterJSON: filterJSON, relays: relays, stopsAtFirstEvent: true)
+    let result = await query(filterJSON: filterJSON, relays: relays, stopsAtFirstEvent: true)
 
-    guard
-      let event =
-        events
-        .first(where: {
-          $0.id == reference.id
-            && (reference.publicKey == nil
-              || $0.publicKey.lowercased() == reference.publicKey?.lowercased())
-        })
-        .flatMap(LookupOnlyEvent.init(event:))
-    else {
-      return nil
+    let matching = result.events.first(where: {
+      $0.id == reference.id
+        && (reference.publicKey == nil
+          || $0.publicKey.lowercased() == reference.publicKey?.lowercased())
+    })
+    if let matching {
+      // The event exists. One that does not parse is unsupported, not missing
+      // from a relay that did not answer.
+      guard let event = LookupOnlyEvent(event: matching) else { return .notFound }
+      remember(event)
+      return .found(event)
     }
-    remember(event)
-    return event
+    return LookupResult(nil, sourceOutcomes: result.sourceOutcomes)
   }
 
   /// Keyed by the event's id, which is the id every reference to it names.
@@ -182,7 +182,7 @@ enum EmbeddedEventLookup {
     let relays = PublishedRelayListPolicy.uniqueURLs(
       (allowsExternalRelayReads ? hinted : []) + activeRelayURLs
     )
-    return await query(filterJSON: filterJSON, relays: relays, stopsAtFirstEvent: false)
+    return await query(filterJSON: filterJSON, relays: relays, stopsAtFirstEvent: false).events
   }
 
   // MARK: Relays and queries
@@ -202,22 +202,29 @@ enum EmbeddedEventLookup {
     )
   }
 
+  /// What a set of relays returned for one filter, merged by id, and how each
+  /// asked relay ended.
+  struct QueryResult {
+    let events: [Event]
+    let sourceOutcomes: [SourceOutcome]
+  }
+
   /// Runs `filterJSON` against every relay, at most `maximumConcurrentRelays`
   /// at a time, and returns the events merged by id. With `stopsAtFirstEvent`
-  /// it returns as soon as any relay answers with one. The limit bounds how
-  /// many run at once, never which relays are asked.
+  /// it returns as soon as any relay answers with one and cancels the others.
+  /// The limit bounds how many run at once, never which relays are asked.
   static func query(
     filterJSON: String,
     relays: [URL],
     stopsAtFirstEvent: Bool
-  ) async -> [Event] {
-    guard !relays.isEmpty else { return [] }
+  ) async -> QueryResult {
+    guard !relays.isEmpty else { return QueryResult(events: [], sourceOutcomes: []) }
 
     // Read before the group: child tasks run off the main actor.
     let timeout = requestTimeout
     let concurrency = min(maximumConcurrentRelays, relays.count)
 
-    return await withTaskGroup(of: [Event].self) { group in
+    return await withTaskGroup(of: NostrOneShotResult.self) { group in
       var pending = relays[...]
       func startNext() {
         guard let relayURL = pending.popFirst() else { return }
@@ -226,22 +233,136 @@ enum EmbeddedEventLookup {
             matchingFilterJSON: filterJSON,
             from: relayURL,
             timeout: timeout
-          ).events
+          )
         }
       }
 
       for _ in 0..<concurrency { startNext() }
 
       var eventsByID: [String: Event] = [:]
-      while let relayEvents = await group.next() {
-        for event in relayEvents { eventsByID[event.id] = event }
+      var sourceOutcomes: [SourceOutcome] = []
+      while let result = await group.next() {
+        sourceOutcomes.append(result.outcome)
+        for event in result.events { eventsByID[event.id] = event }
         if stopsAtFirstEvent, !eventsByID.isEmpty {
           group.cancelAll()
           break
         }
         startNext()
       }
-      return Array(eventsByID.values)
+      return QueryResult(events: Array(eventsByID.values), sourceOutcomes: sourceOutcomes)
     }
+  }
+}
+
+// MARK: - Event references
+
+/// What a reference to an event resolves to: a quote, the note a reply
+/// answers, or a repost's original.
+enum EventReferenceResolution {
+  case note(FeedItem)
+  case lookupOnly(LookupOnlyEvent)
+  /// Not on this device's relays, and External Relay Reads protection asks
+  /// before these relays are contacted.
+  case needsExternalRelayApproval([URL])
+  /// Every relay that was asked answered without it.
+  case notFound
+  /// A relay did not answer, or none could be asked, so it may exist.
+  case couldNotLoad
+}
+
+/// Resolves one event reference. Every card that shows the same reference at
+/// the same time shares one run, and leaving the last of them cancels it.
+///
+/// A reference that names a lookup-only kind goes straight to that lookup. One
+/// that names no kind is a note until no note answers, then a lookup-only
+/// event. It is not found only when every lookup it took found nothing on
+/// relays that all answered.
+struct EventReferenceLookupJob: Job {
+  let reference: NostrEventReference
+  let allowsExternalRelayReads: Bool
+  let nostrData: NostrData
+
+  var key: JobKey {
+    JobKey(
+      "event-reference:\(reference.id):\(allowsExternalRelayReads ? "external" : "configured")"
+    )
+  }
+
+  func run(_ context: JobContext) async -> EventReferenceResolution {
+    let resolution = await resolve(context)
+    switch resolution {
+    case .note, .lookupOnly, .notFound:
+      context.report(.finished(.complete))
+    case .needsExternalRelayApproval, .couldNotLoad:
+      context.report(.finished(.incomplete))
+    }
+    return resolution
+  }
+
+  private func resolve(_ context: JobContext) async -> EventReferenceResolution {
+    if let kind = reference.kind, LookupOnlyEventKind.contains(kind) {
+      context.report(.stepStarted("lookup-only event"))
+      switch await lookUpLookupOnlyEvent() {
+      case .found(let event):
+        return .lookupOnly(event)
+      case .notFound:
+        return await externalRelayApproval() ?? .notFound
+      case .couldNotLoad:
+        return await externalRelayApproval() ?? .couldNotLoad
+      }
+    }
+
+    context.report(.stepStarted("note"))
+    let note = await nostrData.lookUpTextNote(
+      reference: reference,
+      allowsExternalRelayReads: allowsExternalRelayReads
+    )
+    if case .found(let item) = note { return .note(item) }
+    guard !Task.isCancelled else { return .couldNotLoad }
+    if let approval = await externalRelayApproval() { return approval }
+
+    guard reference.kind == nil else {
+      if case .notFound = note { return .notFound }
+      return .couldNotLoad
+    }
+
+    context.report(.stepStarted("lookup-only event"))
+    switch await lookUpLookupOnlyEvent() {
+    case .found(let event):
+      return .lookupOnly(event)
+    case .notFound:
+      if case .notFound = note { return .notFound }
+      return .couldNotLoad
+    case .couldNotLoad:
+      return .couldNotLoad
+    }
+  }
+
+  private func lookUpLookupOnlyEvent() async -> LookupResult<LookupOnlyEvent> {
+    await EmbeddedEventLookup.lookupOnlyEvent(
+      for: reference,
+      activeRelayURLs: activeRelayURLs,
+      modelContainer: nostrData.modelContainer,
+      allowsExternalRelayReads: allowsExternalRelayReads
+    )
+  }
+
+  /// With External Relay Reads protected and not yet approved, external
+  /// relays that could still hold the event are offered for approval.
+  private func externalRelayApproval() async -> EventReferenceResolution? {
+    guard !allowsExternalRelayReads, !Task.isCancelled else { return nil }
+    let plan = await EmbeddedEventLookup.relayReadPlan(
+      hints: reference.relayHints,
+      authorPublicKey: reference.publicKey,
+      activeRelayURLs: activeRelayURLs,
+      modelContainer: nostrData.modelContainer
+    )
+    guard !plan.externalRelayURLs.isEmpty else { return nil }
+    return .needsExternalRelayApproval(plan.externalRelayURLs)
+  }
+
+  private var activeRelayURLs: [URL] {
+    nostrData.storedRelays.activeRelayAddresses.compactMap(URL.init(string:))
   }
 }
