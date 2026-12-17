@@ -40,6 +40,9 @@ struct FeedCollectionView<
   /// How far the list is pulled past its top, and whether a finger is on it.
   let onPull: (_ distance: CGFloat, _ isTracking: Bool) -> Void
   let onDragEnded: () -> Void
+  /// Rows the collection view expects to show soon, so their content can be
+  /// prepared off the main thread before their cells are configured.
+  let onPrefetchRows: ([Row]) -> Void
 
   init(
     header: Header?,
@@ -55,7 +58,8 @@ struct FeedCollectionView<
     onNearEnd: @escaping () -> Void,
     onScrollOffsetChange: @escaping (CGFloat) -> Void = { _ in },
     onPull: @escaping (_ distance: CGFloat, _ isTracking: Bool) -> Void = { _, _ in },
-    onDragEnded: @escaping () -> Void = {}
+    onDragEnded: @escaping () -> Void = {},
+    onPrefetchRows: @escaping ([Row]) -> Void = { _ in }
   ) {
     self.header = header
     self.rows = rows
@@ -71,6 +75,7 @@ struct FeedCollectionView<
     self.onScrollOffsetChange = onScrollOffsetChange
     self.onPull = onPull
     self.onDragEnded = onDragEnded
+    self.onPrefetchRows = onPrefetchRows
   }
 
   func makeCoordinator() -> Coordinator {
@@ -90,6 +95,7 @@ struct FeedCollectionView<
     collectionView.keyboardDismissMode = .interactive
     collectionView.contentInsetAdjustmentBehavior = .always
     collectionView.delegate = coordinator
+    collectionView.prefetchDataSource = coordinator
     coordinator.attach(to: collectionView)
     return collectionView
   }
@@ -106,7 +112,7 @@ struct FeedCollectionView<
   }
 
   @MainActor
-  final class Coordinator: NSObject, UICollectionViewDelegate {
+  final class Coordinator: NSObject, UICollectionViewDelegate, UICollectionViewDataSourcePrefetching {
     enum Item: Hashable {
       case header
       case row(String)
@@ -135,6 +141,15 @@ struct FeedCollectionView<
 
     init(parent: FeedCollectionView) {
       self.parent = parent
+    }
+
+    func collectionView(_ collectionView: UICollectionView, prefetchItemsAt indexPaths: [IndexPath]) {
+      let rows = indexPaths.compactMap { indexPath -> Row? in
+        guard case .row(let id) = dataSource?.itemIdentifier(for: indexPath) else { return nil }
+        return rowsByID[id]
+      }
+      guard !rows.isEmpty else { return }
+      parent.onPrefetchRows(rows)
     }
 
     func attach(to collectionView: UICollectionView) {
@@ -425,7 +440,8 @@ extension FeedCollectionView where Header == Never, HeaderContent == EmptyView {
     onNearEnd: @escaping () -> Void,
     onScrollOffsetChange: @escaping (CGFloat) -> Void = { _ in },
     onPull: @escaping (_ distance: CGFloat, _ isTracking: Bool) -> Void = { _, _ in },
-    onDragEnded: @escaping () -> Void = {}
+    onDragEnded: @escaping () -> Void = {},
+    onPrefetchRows: @escaping ([Row]) -> Void = { _ in }
   ) {
     self.header = nil
     self.rows = rows
@@ -441,6 +457,7 @@ extension FeedCollectionView where Header == Never, HeaderContent == EmptyView {
     self.onScrollOffsetChange = onScrollOffsetChange
     self.onPull = onPull
     self.onDragEnded = onDragEnded
+    self.onPrefetchRows = onPrefetchRows
   }
 }
 

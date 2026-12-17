@@ -5943,11 +5943,15 @@ private final class EventPresentationBox {
   }
 }
 
-final class EventRenderCache {
+/// Parsed text and media of events, keyed by event id. `NSCache` is safe from
+/// any thread and rendering reads only its arguments, so presentations can be
+/// prepared off the main thread before a cell asks for them.
+final class EventRenderCache: @unchecked Sendable {
   static let shared = EventRenderCache()
 
   private static let maximumCost = 12 * 1_024 * 1_024
   private let cache = NSCache<NSString, EventPresentationBox>()
+  private let prerenderQueue = DispatchQueue(label: "event.render.prerender", qos: .utility)
 
   private init() {
     cache.countLimit = 64
@@ -5956,6 +5960,19 @@ final class EventRenderCache {
 
   func removeAll() {
     cache.removeAllObjects()
+  }
+
+  /// Parses, off the main thread, the events a list is about to show, so their
+  /// cells read the cache instead of parsing during layout. Bounded by the
+  /// list's prefetch window, which stays well under the cache's count limit.
+  func prerender(_ events: [EventViewModel]) {
+    let inputs = events.map { (id: $0.id, content: $0.content, tags: $0.tags) }
+    guard !inputs.isEmpty else { return }
+    prerenderQueue.async {
+      for input in inputs {
+        _ = self.rendered(id: input.id, content: input.content, tags: input.tags)
+      }
+    }
   }
 
   func rendered(for textNote: RTextNote) -> EventPresentationModel {

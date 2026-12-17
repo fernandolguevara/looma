@@ -1183,7 +1183,10 @@ struct HomeView: View {
       },
       onScrollOffsetChange: updateFeedScroll,
       onPull: pullRefresh.updatePull,
-      onDragEnded: finishPullGesture
+      onDragEnded: finishPullGesture,
+      onPrefetchRows: { rows in
+        EventRenderCache.shared.prerender(rows.map { EventViewModel(feedItem: $0.item) })
+      }
     )
     .ignoresSafeArea(.container, edges: .vertical)
   }

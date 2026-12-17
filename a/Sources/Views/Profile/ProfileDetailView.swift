@@ -435,6 +435,9 @@ struct ProfileDetailView: View {
         if pullRefresh.dragEnded() {
           refreshProfile()
         }
+      },
+      onPrefetchRows: { rows in
+        EventRenderCache.shared.prerender(rows.map { EventViewModel(feedItem: $0.item) })
       }
     )
     .ignoresSafeArea(.container, edges: .vertical)

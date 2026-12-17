@@ -364,6 +364,8 @@ func removeAll()
 
 Configure both `countLimit` and `totalCostLimit`. Cost should approximate content bytes plus parsed attributed-content overhead. `NSCache` remains opportunistic; the explicit purge is for lifecycle and memory-warning handling.
 
+Rows the feed's collection view prefetches (`UICollectionViewDataSourcePrefetching`, Home and profiles) are parsed into this cache off the main thread (`EventRenderCache.prerender`), so their cells read the cache during layout instead of parsing markdown, mentions and inline images on the main thread. Prefetching covers only the next few rows, well under the 64-entry limit, and adds no relay, media or persistence work.
+
 ## 6. Feed Session Freshness
 
 Recommended product rule:
