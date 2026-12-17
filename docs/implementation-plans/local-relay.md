@@ -210,10 +210,28 @@ Two different needs, solved differently.
 
 - Anything that must cross devices is a signed event, never state kept only in
   SwiftData.
-- `JobRunner` and the store are actors whose inputs and outputs are `Codable`
-  and `Sendable`, with stable identities (`JobKey`, event ids): what a
-  `distributed actor` requires.
-- The transport interface can address a peer, not only a relay.
+- `AppData.swift` holds the pieces for private app data (stage 6), tested but
+  not wired to any screen or relay yet:
+  - `AppDataStamp` and `AppDataClock`: hybrid logical clock stamps that order
+    changes across devices even when their clocks disagree, with the device
+    as the final tie-break;
+  - `LWWRegister` and `LWWMap`: last-writer-wins value and map, where a
+    removal is a tombstone an older write cannot undo; merging is
+    commutative, associative and idempotent;
+  - `AppDataDocument`: a document built from those, named by a stable
+    namespace;
+  - `AppDataEnvelope`: seals a document as a NIP-78 event (kind 30078, `d` tag
+    `logicomnipresence.a/<namespace>`) encrypted to its author with NIP-44,
+    and opens it only for that author;
+  - `AppDataSync.reconcile`: merge what the device has with the newest
+    version on the relays and publish only when the relays lack the result.
+- The event store keeps kind 30078 as an addressable event (newest per `d`
+  tag), so a document's latest version is one indexed read.
+- Not decided yet: which data becomes a document first, when to sync (at
+  launch, on returning to the app, after a local change), and which relays
+  hold it (the author's write relays are the natural choice).
+- `JobRunner` keys (`JobKey`) and event ids are stable identities, and job
+  outputs can be `Codable`, which a `distributed actor` would need later.
 
 ## Event store engine
 
@@ -266,6 +284,8 @@ Each stage ships on its own and keeps the app working.
    three ways.
 5. **Direct messages.**
 6. **Private app data across devices.** NIP-78 with NIP-44, CRDT payloads.
+   *(Foundations ready: `AppData.swift`. The first document and its sync are
+   next.)*
 7. **Retire the old cache paths** once nothing reads them.
 8. **Later:** LAN and Bluetooth / Wi-Fi Direct adapters; distributed actors for
    live calls between a person's devices.
