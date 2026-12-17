@@ -2347,8 +2347,6 @@ struct EventView: View {
   @EnvironmentObject var coordinator: Coordinator
   @EnvironmentObject var contentSafety: ContentSafetyStore
   @EnvironmentObject private var mediaPresenter: EventMediaPresenter
-  @EnvironmentObject private var eventPresenter: FeedEventPresenter
-  @Environment(\.modelContext) private var modelContext
 
   // LAUNCH OBJECTS TO OBSERVE
   let event: EventViewModel
@@ -2358,25 +2356,12 @@ struct EventView: View {
   private let onComment: (() -> Void)?
   private let layout: EventViewLayout
   private let presentation: EventPresentationModel
-  @Query private var reactions: [RReaction]
-  @Query private var zapReceipts: [RZapReceipt]
-  @Query private var reposts: [RRepost]
-  @Query private var comments: [RTextNote]
-  @Query private var cachedThreadReplies: [RThreadEvent]
-  /// Reposts and replies from the event store; the queries above only add
-  /// older rows SwiftData still holds.
-  @StateObject private var storedEngagement = StoredEngagementModel()
   @Query private var userProfiles: [RUserProfile]
   @Query private var reposterProfiles: [RUserProfile]
   @Query private var mentionedProfiles: [RUserProfile]
 
   // EVENT ACTIONS DIALOG
   @State private var isPublishingReport = false
-  @State private var isPublishingReaction = false
-  @State private var isPublishingRepost = false
-  @State private var pendingReactionEventID: String?
-  @State private var pendingRepostEventID: String?
-  @State private var likePopID = UUID()
 
   // IMAGE BLUR AND FULLSCREEN MODE TOGGLES
 
@@ -2425,48 +2410,6 @@ struct EventView: View {
     self.layout = layout
     self.presentation = EventRenderCache.shared.rendered(for: event)
 
-    let reactedEventID = event.id
-    var descriptor = FetchDescriptor<RReaction>(
-      predicate: #Predicate { $0.reactedEventId == reactedEventID },
-      sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
-    )
-    descriptor.fetchLimit = 100
-    _reactions = Query(descriptor)
-
-    let zappedEventID = event.id
-    var zapDescriptor = FetchDescriptor<RZapReceipt>(
-      predicate: #Predicate { $0.targetEventId == zappedEventID },
-      sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
-    )
-    zapDescriptor.fetchLimit = 200
-    _zapReceipts = Query(zapDescriptor)
-
-    let repostedEventID = event.id
-    var repostDescriptor = FetchDescriptor<RRepost>(
-      predicate: #Predicate { $0.targetEventId == repostedEventID },
-      sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
-    )
-    repostDescriptor.fetchLimit = 100
-    _reposts = Query(repostDescriptor)
-
-    let commentedEventID = event.id
-    var commentsDescriptor = FetchDescriptor<RTextNote>(
-      predicate: #Predicate { note in
-        note.eventId != commentedEventID
-          && note.replyEventId == commentedEventID
-      },
-      sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
-    )
-    commentsDescriptor.fetchLimit = 120
-    _comments = Query(commentsDescriptor)
-
-    let parentKey = event.threadTarget.focused.canonicalKey
-    var threadRepliesDescriptor = FetchDescriptor<RThreadEvent>(
-      predicate: #Predicate { $0.parentKey == parentKey },
-      sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
-    )
-    threadRepliesDescriptor.fetchLimit = 120
-    _cachedThreadReplies = Query(threadRepliesDescriptor)
 
     let profilePublicKey = event.pubkey
     var profileDescriptor = FetchDescriptor<RUserProfile>(
@@ -2514,10 +2457,6 @@ struct EventView: View {
     .onAppear {
       resetBlurState()
     }
-    .task(id: event.id) {
-      storedEngagement.track(event.id)
-      nostrData.requestZapReceipts(forEventID: event.id)
-    }
     .task(id: authorNIP05VerificationTaskID) {
       await verifyAuthorNIP05IfNeeded()
     }
@@ -2536,14 +2475,6 @@ struct EventView: View {
     }
     .onChange(of: coordinator.blurredImages) { _, _ in
       resetBlurState()
-    }
-    .onChange(of: isLiked) { _, newValue in
-      guard newValue else { return }
-      pendingReactionEventID = nil
-    }
-    .onChange(of: isReposted) { _, newValue in
-      guard newValue else { return }
-      pendingRepostEventID = nil
     }
     .onChange(of: event.id) { _, _ in
       hasRevealedContentWarning = false
@@ -2577,7 +2508,13 @@ struct EventView: View {
       }
 
       mediaContent
-      eventFooter
+      EventActionBar(
+        event: event,
+        authorDisplayName: displayName,
+        authorAvatarURL: profileAvatarURL,
+        onComment: onComment,
+        onInteractionRequiresKey: onInteractionRequiresKey
+      )
     case .sensitiveUnavailable:
       sensitiveContentUnavailableView
     }
@@ -2730,6 +2667,632 @@ struct EventView: View {
       forPublicKey: publicKey,
       identifier: identifier
     )
+  }
+
+  private var selectedPublicKeyHex: String? {
+    keyManager.selectedPublicKeyHex
+  }
+
+  @ViewBuilder
+  private var eventActionsMenu: some View {
+    Menu {
+      if !navigation.isShowingProfile(event.pubkey) {
+        Button {
+          navigateToProfile()
+        } label: {
+          Label("Open Profile", systemImage: "person.crop.circle")
+        }
+      }
+
+      Button {
+        copyEventContent()
+      } label: {
+        Label("Copy Content", systemImage: "doc.on.doc")
+      }
+
+      CopyEventIdentifierMenu(event: event)
+
+      Button {
+        copyUserPublicKey()
+      } label: {
+        Label("Copy npub", systemImage: "key.horizontal")
+      }
+
+      Button {
+        copyProfileURL()
+      } label: {
+        Label("Copy Profile Link", systemImage: "link")
+      }
+
+      Button {
+        navigation.push(.qr(publicKey: event.pubkey))
+      } label: {
+        Label("QR Code", systemImage: "qrcode")
+      }
+
+      Divider()
+
+      Button {
+        contentSafety.hideEvent(event.id)
+        EfimerousManager.shared.showMessage("Post hidden")
+      } label: {
+        Label("Hide Post", systemImage: "eye.slash")
+      }
+
+      if event.pubkey != selectedPublicKeyHex {
+        Button(role: .destructive) {
+          blockEventAuthor()
+        } label: {
+          Label("Block Account", systemImage: "hand.raised")
+        }
+      }
+
+      reportMenu
+    } label: {
+      Group {
+        if isPublishingReport {
+          ProgressView()
+            .controlSize(.small)
+        } else {
+          Image(systemName: "ellipsis")
+            .font(.system(size: 17, weight: .semibold))
+        }
+      }
+      .foregroundColor(.primary)
+      .frame(width: 32, height: 32)
+      .contentShape(Circle())
+    }
+    .buttonStyle(.plain)
+    .disabled(isPublishingReport)
+    .accessibilityLabel("More")
+  }
+
+  @ViewBuilder
+  private var mediaContent: some View {
+    if let youTube = presentation.youTube {
+      YouTubeEventPlayer(embed: youTube)
+    }
+
+    if let linkPreview = presentation.linkPreview {
+      LinkPreviewCard(descriptor: linkPreview)
+    }
+
+    if let inlineImage = presentation.inlineImage {
+      EventDecodedImageAttachment(image: inlineImage, isBlurred: $isBlurred)
+    }
+
+    if let videoUrl = presentation.videoUrl {
+      if shouldLoadAttachment(videoUrl) {
+        let mediaItem = EventFullscreenMediaItem.video(url: videoUrl)
+
+        mediaContainer(aspectRatio: mediaAspectRatio(for: videoUrl)) {
+          EventVideoAttachment(url: videoUrl) { posterSize in
+            recordMediaAspectRatio(posterSize, for: videoUrl)
+          } onOpenFullscreen: {
+            openFullscreenMedia(mediaItem)
+          }
+        }
+      } else {
+        attachmentPlaceholder(for: [videoUrl], includesVideo: true)
+      }
+    } else {
+      let imageUrls = presentation.imageUrls
+
+      if imageUrls.count > 1 {
+        if imageUrls.allSatisfy(shouldLoadAttachment) {
+          // One frame for every page, shaped by the first picture; each page
+          // covers it, as in the other big feeds. Full screen shows each whole.
+          TabView {
+            ForEach(Array(imageUrls.enumerated()), id: \.offset) { _, imageUrl in
+              imageView(for: imageUrl, fillsPage: true)
+            }
+          }
+          .tabViewStyle(.page(indexDisplayMode: .automatic))
+          .indexViewStyle(.page(backgroundDisplayMode: .always))
+          .aspectRatio(mediaAspectRatio(for: imageUrls[0]), contentMode: .fit)
+        } else {
+          attachmentPlaceholder(for: imageUrls)
+        }
+      } else if let imageUrl = imageUrls.first {
+        if shouldLoadAttachment(imageUrl) {
+          imageView(for: imageUrl)
+        } else {
+          attachmentPlaceholder(for: [imageUrl])
+        }
+      }
+    }
+  }
+
+  private var userPublicKeyBech32: String {
+    bech32_pubkey(event.pubkey) ?? event.pubkey
+  }
+
+  @ViewBuilder
+  private func contentView(for content: AttributedString) -> some View {
+    let resolvedContent = NostrInlineText.resolvingProfileMentions(
+      in: content,
+      displayNamesByPublicKey: mentionProfileNames
+    )
+
+    ExpandableEventText(content: resolvedContent, isExpanded: $isContentExpanded)
+    .padding(.top, 2)
+    .environment(\.openURL, OpenURLAction { url in
+      if let publicKey = NostrInlineText.profilePublicKey(from: url) {
+        navigation.push(.profile(publicKey: publicKey))
+        return .handled
+      }
+
+      if let reference = NostrEventReference(url: url) {
+        navigation.push(.event(reference: reference))
+        return .handled
+      }
+
+      return .systemAction
+    })
+  }
+
+  private var profileURL: String {
+    "https://nostr.com/\(userPublicKeyBech32)"
+  }
+
+  private var sensitiveReportTitle: String {
+    event.isSensitiveContent ? "Sensitive Content Warning" : "Missing Content Warning"
+  }
+
+  private var sensitiveReportNote: String {
+    if event.isSensitiveContent {
+      return "Reported sensitive content warning: \(event.sensitiveContentLabel)"
+    }
+
+    return "Reported as sensitive content or missing content warning."
+  }
+
+  private func copyEventContent() {
+    let content = event.content.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !content.isEmpty else {
+      EfimerousManager.shared.showMessage("No content to copy")
+      return
+    }
+
+    UIPasteboard.general.string = content
+    EfimerousManager.shared.showMessage("Copied")
+  }
+
+  private func copyUserPublicKey() {
+    UIPasteboard.general.string = userPublicKeyBech32
+    EfimerousManager.shared.showMessage("Copied")
+  }
+
+  private func copyProfileURL() {
+    UIPasteboard.general.string = profileURL
+    EfimerousManager.shared.showMessage("Copied")
+  }
+
+  private var reportMenu: some View {
+    Menu {
+      if ModerationConfiguration.current.isConfigured {
+        NavigationLink("Report to a", value: AppNavigation.Route.safetyReport(
+          target: .event(id: event.id, authorPublicKey: event.pubkey), threadTarget: event.threadTarget
+        ))
+      }
+      if let reportURL = AppSafetyContact.reportURL(
+        target: .event(id: event.id, authorPublicKey: event.pubkey)
+      ) {
+        Link(destination: reportURL) {
+          Label("Email Safety Support", systemImage: "envelope")
+        }
+      }
+
+      Section(
+        ModerationConfiguration.current.isConfigured
+          ? "Public Nostr Report. The post is hidden immediately. Your signed report is sent to your active relays and to a's safety team."
+          : "Public Nostr Report. The post is hidden immediately. When signing is available, the report is published to your active relays."
+      ) {
+        Button(NIP56.ReportType.nudity.title, role: .destructive) {
+          publishReport(type: .nudity)
+        }
+        Button(sensitiveReportTitle, role: .destructive) {
+          publishReport(
+            type: event.isSensitiveContent ? .nudity : .other,
+            note: sensitiveReportNote
+          )
+        }
+        Button(NIP56.ReportType.spam.title, role: .destructive) {
+          publishReport(type: .spam)
+        }
+        Button(NIP56.ReportType.illegal.title, role: .destructive) {
+          publishReport(type: .illegal)
+        }
+        Button(NIP56.ReportType.malware.title, role: .destructive) {
+          publishReport(type: .malware)
+        }
+        Button(NIP56.ReportType.impersonation.title, role: .destructive) {
+          publishReport(type: .impersonation)
+        }
+        Button(NIP56.ReportType.profanity.title, role: .destructive) {
+          publishReport(type: .profanity)
+        }
+        Button(NIP56.ReportType.other.title, role: .destructive) {
+          publishReport(type: .other)
+        }
+      }
+    } label: {
+      Label("Report", systemImage: "exclamationmark.bubble")
+    }
+  }
+
+  private func publishReport(type: NIP56.ReportType, note: String = "") {
+    guard !isPublishingReport else { return }
+    guard keyManager.selectedPrivateKeyHex != nil else {
+      performReport(type: type, note: note, privateKeyHex: nil)
+      return
+    }
+
+    Task { @MainActor in
+      guard let privateKeyHex = await keyManager.authorizedPrivateKey(for: .publicReport) else {
+        return
+      }
+      performReport(type: type, note: note, privateKeyHex: privateKeyHex)
+    }
+  }
+
+  private func performReport(
+    type: NIP56.ReportType,
+    note: String,
+    privateKeyHex: String?
+  ) {
+    contentSafety.hideEvent(event.id)
+    isPublishingReport = true
+
+    NostrModerationService().publishReport(
+      target: .event(id: event.id, authorPublicKey: event.pubkey),
+      type: type,
+      note: note.trimmingCharacters(in: .whitespacesAndNewlines),
+      privateKeyHex: privateKeyHex,
+      relayURLs: selectedRelayURLs()
+    ) { result in
+      finishReportPublishing(result)
+    }
+  }
+
+  private func blockEventAuthor() {
+    guard event.pubkey != selectedPublicKeyHex else {
+      return
+    }
+    guard keyManager.selectedPrivateKeyHex != nil else {
+      performBlockEventAuthor(privateKeyHex: nil)
+      return
+    }
+
+    Task { @MainActor in
+      guard let privateKeyHex = await keyManager.authorizedPrivateKey(for: .blockList) else {
+        return
+      }
+      performBlockEventAuthor(privateKeyHex: privateKeyHex)
+    }
+  }
+
+  private func performBlockEventAuthor(privateKeyHex: String?) {
+    guard contentSafety.block(event.pubkey) else { return }
+
+    NostrModerationService().reconcileAndPublishMuteList(
+      mutation: .block(event.pubkey),
+      localBlockedPublicKeys: contentSafety.blockedPublicKeys,
+      privateKeyHex: privateKeyHex,
+      nostrData: nostrData,
+      relayURLs: selectedRelayURLs()
+    ) { result in
+      switch result {
+      case .completed(let acceptedRelayCount, _):
+        EfimerousManager.shared.showMessage(
+          acceptedRelayCount > 0 ? "Account blocked" : "Blocked on this device"
+        )
+      case .notAttempted, .couldNotCreateEvent, .remoteMuteListUnavailable:
+        EfimerousManager.shared.showMessage("Blocked on this device")
+      }
+    }
+  }
+
+  private func selectedRelayURLs() -> [URL] {
+    return nostrData.storedRelays.activeRelayAddresses.compactMap { URL(string: $0) }
+  }
+
+  private func finishReportPublishing(_ result: SafetyReportPublicationResult) {
+    isPublishingReport = false
+    EfimerousManager.shared.showMessage(result.message(localAction: "Post hidden"))
+  }
+
+  // MARK: - Image renderer honoring your existing handling
+  @ViewBuilder
+  private func imageView(for imageUrl: URL, fillsPage: Bool = false) -> some View {
+    let mediaItem = EventFullscreenMediaItem.image(url: imageUrl)
+
+    mediaContainer(aspectRatio: fillsPage ? nil : mediaAspectRatio(for: imageUrl)) {
+      switch imageUrl.pathExtension.lowercased() {
+      case "gif", "webp", "svg":
+        AnimatedImage(
+          url: imageUrl,
+          context: [
+            .imageThumbnailPixelSize: CGSize(width: 1_024, height: 768)
+          ]
+        )
+          .onSuccess { image, _, _ in
+            recordMediaAspectRatio(image.size, for: imageUrl)
+          }
+          .resizable()
+          .coveringMediaFrame(
+            aspectRatio: naturalMediaAspectRatio(for: imageUrl) ?? mediaAspectRatio(for: imageUrl))
+          .blur(radius: isBlurred ? 40 : 0)
+
+      default:
+        EventStillImage(
+          url: imageUrl, isBlurred: isBlurred,
+          naturalAspectRatio: naturalMediaAspectRatio(for: imageUrl)
+        ) { size in
+          recordMediaAspectRatio(size, for: imageUrl)
+        }
+        .id(imageUrl)
+      }
+    }
+    .gesture(mediaTapGesture(for: mediaItem))
+    .accessibilityAction {
+      openFullscreenMedia(mediaItem)
+    }
+  }
+
+  /// With no ratio the container takes the size it is offered, which is how a
+  /// page of a carousel fills the frame the carousel decided on.
+  private func mediaContainer<Content: View>(
+    aspectRatio: CGFloat?,
+    @ViewBuilder content: @escaping () -> Content
+  ) -> some View {
+    GeometryReader { proxy in
+      ZStack {
+        EventMediaSkeleton()
+
+        content()
+          .frame(width: proxy.size.width, height: proxy.size.height)
+          .clipped()
+      }
+    }
+    .fittingAspectRatio(aspectRatio)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(Color.secondary.opacity(0.08))
+    .clipShape(RoundedRectangle(cornerRadius: Self.mediaCornerRadius, style: .continuous))
+    .contentShape(RoundedRectangle(cornerRadius: Self.mediaCornerRadius, style: .continuous))
+  }
+
+  private func mediaTapGesture(for mediaItem: EventFullscreenMediaItem) -> some Gesture {
+    TapGesture()
+      .onEnded {
+        guard contentPresentationDecision == .display else {
+          return
+        }
+
+        if isBlurred {
+          withAnimation(.easeOut(duration: 0.16)) {
+            isBlurred = false
+          }
+          return
+        }
+
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        mediaPresenter.present(mediaItem)
+      }
+  }
+
+  private func openFullscreenMedia(_ mediaItem: EventFullscreenMediaItem) {
+    guard contentPresentationDecision == .display else {
+      return
+    }
+
+    if isBlurred {
+      withAnimation(.easeOut(duration: 0.16)) {
+        isBlurred = false
+      }
+      return
+    }
+
+    mediaPresenter.present(mediaItem)
+  }
+
+  private var shouldBlurMediaByDefault: Bool {
+    coordinator.blurredImages
+  }
+
+  private func resetBlurState() {
+    isBlurred = shouldBlurMediaByDefault
+  }
+
+  private func shouldLoadAttachment(_ url: URL) -> Bool {
+    guard contentPresentationDecision == .display else {
+      return false
+    }
+
+    if loadedAttachmentURLs.contains(url.absoluteString) {
+      return true
+    }
+
+    switch coordinator.selectedAttachmentLoadingMode {
+    case .automatically:
+      return true
+    case .askFirst:
+      return false
+    }
+  }
+
+  @ViewBuilder
+  private func attachmentPlaceholder(for urls: [URL], includesVideo: Bool = false) -> some View {
+    EventAttachmentPlaceholder(
+      count: urls.count,
+      includesVideo: includesVideo,
+      aspectRatio: urls.first.map(mediaAspectRatio(for:)) ?? Self.mediaAspectRatio,
+      action: {
+        loadAttachments(urls)
+      }
+    )
+  }
+
+  /// What the picture's own shape is, if this row or an earlier one learned it.
+  /// Reading it for layout also notes it as drawn (see `renderedMediaShapes`).
+  private func naturalMediaAspectRatio(for url: URL) -> CGFloat? {
+    let ratio =
+      loadedMediaAspectRatios[url]
+      ?? EventMediaAspectRatioCache.shared.naturalAspectRatio(for: url)
+    renderedMediaShapes.naturalAspectRatios[url] = ratio
+    return ratio
+  }
+
+  private func mediaAspectRatio(for url: URL) -> CGFloat {
+    naturalMediaAspectRatio(for: url).map(EventMediaLayout.sanitizedAspectRatio)
+      ?? presentation.aspectRatio(for: url)
+      ?? Self.mediaAspectRatio
+  }
+
+  private func recordMediaAspectRatio(_ size: CGSize, for url: URL) {
+    guard EventMediaAspectRatioCache.shared.record(size: size, for: url) != nil,
+      let natural = EventMediaAspectRatioCache.shared.naturalAspectRatio(for: url)
+    else {
+      return
+    }
+    // A picture that decoded before can report from a cache hit while SwiftUI is
+    // still building the row, where state cannot change. The row drew this shape
+    // already then, and rows built later read it from the shared cache.
+    guard renderedMediaShapes.naturalAspectRatios[url] != natural,
+      loadedMediaAspectRatios[url] != natural
+    else {
+      return
+    }
+
+    var transaction = Transaction()
+    transaction.disablesAnimations = true
+    withTransaction(transaction) {
+      loadedMediaAspectRatios[url] = natural
+    }
+  }
+
+  private func loadAttachments(_ urls: [URL]) {
+    guard contentPresentationDecision == .display else {
+      return
+    }
+
+    withAnimation(.easeOut(duration: 0.16)) {
+      for url in urls {
+        loadedAttachmentURLs.insert(url.absoluteString)
+      }
+      resetBlurState()
+    }
+  }
+
+}
+
+/// A post's actions (like, comment, repost or quote, zaps received, share)
+/// with everything they need: the counts and the viewer's own state, read from
+/// SwiftData and the event store, and the publishing of a like or a repost.
+/// A thread post and a feed reply's parent use it, and so does a quoted note's
+/// card, whose actions act on the quoted note.
+struct EventActionBar: View {
+  @EnvironmentObject private var nostrData: NostrData
+  @EnvironmentObject private var navigation: AppNavigation
+  @EnvironmentObject private var keyManager: KeyManager
+  @EnvironmentObject private var contentSafety: ContentSafetyStore
+  @EnvironmentObject private var eventPresenter: FeedEventPresenter
+  @Environment(\.modelContext) private var modelContext
+
+  let event: EventViewModel
+  /// For the share sheet and the quote composer.
+  private let authorDisplayName: String
+  private let authorAvatarURL: URL?
+  /// What the comment button does instead of opening the note's thread.
+  private let onComment: (() -> Void)?
+  private let onInteractionRequiresKey: (() -> Void)?
+
+  @Query private var reactions: [RReaction]
+  @Query private var zapReceipts: [RZapReceipt]
+  @Query private var reposts: [RRepost]
+  @Query private var comments: [RTextNote]
+  @Query private var cachedThreadReplies: [RThreadEvent]
+  /// Reposts and replies from the event store; the queries above only add
+  /// older rows SwiftData still holds.
+  @StateObject private var storedEngagement = StoredEngagementModel()
+
+  @State private var isPublishingReaction = false
+  @State private var isPublishingRepost = false
+  @State private var pendingReactionEventID: String?
+  @State private var pendingRepostEventID: String?
+  @State private var likePopID = UUID()
+
+  init(
+    event: EventViewModel,
+    authorDisplayName: String,
+    authorAvatarURL: URL?,
+    onComment: (() -> Void)? = nil,
+    onInteractionRequiresKey: (() -> Void)? = nil
+  ) {
+    self.event = event
+    self.authorDisplayName = authorDisplayName
+    self.authorAvatarURL = authorAvatarURL
+    self.onComment = onComment
+    self.onInteractionRequiresKey = onInteractionRequiresKey
+
+    let reactedEventID = event.id
+    var descriptor = FetchDescriptor<RReaction>(
+      predicate: #Predicate { $0.reactedEventId == reactedEventID },
+      sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
+    )
+    descriptor.fetchLimit = 100
+    _reactions = Query(descriptor)
+
+    let zappedEventID = event.id
+    var zapDescriptor = FetchDescriptor<RZapReceipt>(
+      predicate: #Predicate { $0.targetEventId == zappedEventID },
+      sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
+    )
+    zapDescriptor.fetchLimit = 200
+    _zapReceipts = Query(zapDescriptor)
+
+    let repostedEventID = event.id
+    var repostDescriptor = FetchDescriptor<RRepost>(
+      predicate: #Predicate { $0.targetEventId == repostedEventID },
+      sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
+    )
+    repostDescriptor.fetchLimit = 100
+    _reposts = Query(repostDescriptor)
+
+    let commentedEventID = event.id
+    var commentsDescriptor = FetchDescriptor<RTextNote>(
+      predicate: #Predicate { note in
+        note.eventId != commentedEventID
+          && note.replyEventId == commentedEventID
+      },
+      sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
+    )
+    commentsDescriptor.fetchLimit = 120
+    _comments = Query(commentsDescriptor)
+
+    let parentKey = event.threadTarget.focused.canonicalKey
+    var threadRepliesDescriptor = FetchDescriptor<RThreadEvent>(
+      predicate: #Predicate { $0.parentKey == parentKey },
+      sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
+    )
+    threadRepliesDescriptor.fetchLimit = 120
+    _cachedThreadReplies = Query(threadRepliesDescriptor)
+  }
+
+  var body: some View {
+    eventFooter
+      .task(id: event.id) {
+        storedEngagement.track(event.id)
+        nostrData.requestZapReceipts(forEventID: event.id)
+      }
+      .onChange(of: isLiked) { _, newValue in
+        guard newValue else { return }
+        pendingReactionEventID = nil
+      }
+      .onChange(of: isReposted) { _, newValue in
+        guard newValue else { return }
+        pendingRepostEventID = nil
+      }
   }
 
   private var selectedPublicKeyHex: String? {
@@ -2965,201 +3528,6 @@ struct EventView: View {
     .accessibilityLabel("Share")
   }
 
-  @ViewBuilder
-  private var eventActionsMenu: some View {
-    Menu {
-      if !navigation.isShowingProfile(event.pubkey) {
-        Button {
-          navigateToProfile()
-        } label: {
-          Label("Open Profile", systemImage: "person.crop.circle")
-        }
-      }
-
-      Button {
-        copyEventContent()
-      } label: {
-        Label("Copy Content", systemImage: "doc.on.doc")
-      }
-
-      CopyEventIdentifierMenu(event: event)
-
-      Button {
-        copyUserPublicKey()
-      } label: {
-        Label("Copy npub", systemImage: "key.horizontal")
-      }
-
-      Button {
-        copyProfileURL()
-      } label: {
-        Label("Copy Profile Link", systemImage: "link")
-      }
-
-      Button {
-        navigation.push(.qr(publicKey: event.pubkey))
-      } label: {
-        Label("QR Code", systemImage: "qrcode")
-      }
-
-      Divider()
-
-      Button {
-        contentSafety.hideEvent(event.id)
-        EfimerousManager.shared.showMessage("Post hidden")
-      } label: {
-        Label("Hide Post", systemImage: "eye.slash")
-      }
-
-      if event.pubkey != selectedPublicKeyHex {
-        Button(role: .destructive) {
-          blockEventAuthor()
-        } label: {
-          Label("Block Account", systemImage: "hand.raised")
-        }
-      }
-
-      reportMenu
-    } label: {
-      Group {
-        if isPublishingReport {
-          ProgressView()
-            .controlSize(.small)
-        } else {
-          Image(systemName: "ellipsis")
-            .font(.system(size: 17, weight: .semibold))
-        }
-      }
-      .foregroundColor(.primary)
-      .frame(width: 32, height: 32)
-      .contentShape(Circle())
-    }
-    .buttonStyle(.plain)
-    .disabled(isPublishingReport)
-    .accessibilityLabel("More")
-  }
-
-  @ViewBuilder
-  private var mediaContent: some View {
-    if let youTube = presentation.youTube {
-      YouTubeEventPlayer(embed: youTube)
-    }
-
-    if let linkPreview = presentation.linkPreview {
-      LinkPreviewCard(descriptor: linkPreview)
-    }
-
-    if let inlineImage = presentation.inlineImage {
-      EventDecodedImageAttachment(image: inlineImage, isBlurred: $isBlurred)
-    }
-
-    if let videoUrl = presentation.videoUrl {
-      if shouldLoadAttachment(videoUrl) {
-        let mediaItem = EventFullscreenMediaItem.video(url: videoUrl)
-
-        mediaContainer(aspectRatio: mediaAspectRatio(for: videoUrl)) {
-          EventVideoAttachment(url: videoUrl) { posterSize in
-            recordMediaAspectRatio(posterSize, for: videoUrl)
-          } onOpenFullscreen: {
-            openFullscreenMedia(mediaItem)
-          }
-        }
-      } else {
-        attachmentPlaceholder(for: [videoUrl], includesVideo: true)
-      }
-    } else {
-      let imageUrls = presentation.imageUrls
-
-      if imageUrls.count > 1 {
-        if imageUrls.allSatisfy(shouldLoadAttachment) {
-          // One frame for every page, shaped by the first picture; each page
-          // covers it, as in the other big feeds. Full screen shows each whole.
-          TabView {
-            ForEach(Array(imageUrls.enumerated()), id: \.offset) { _, imageUrl in
-              imageView(for: imageUrl, fillsPage: true)
-            }
-          }
-          .tabViewStyle(.page(indexDisplayMode: .automatic))
-          .indexViewStyle(.page(backgroundDisplayMode: .always))
-          .aspectRatio(mediaAspectRatio(for: imageUrls[0]), contentMode: .fit)
-        } else {
-          attachmentPlaceholder(for: imageUrls)
-        }
-      } else if let imageUrl = imageUrls.first {
-        if shouldLoadAttachment(imageUrl) {
-          imageView(for: imageUrl)
-        } else {
-          attachmentPlaceholder(for: [imageUrl])
-        }
-      }
-    }
-  }
-
-  private var userPublicKeyBech32: String {
-    bech32_pubkey(event.pubkey) ?? event.pubkey
-  }
-
-  @ViewBuilder
-  private func contentView(for content: AttributedString) -> some View {
-    let resolvedContent = NostrInlineText.resolvingProfileMentions(
-      in: content,
-      displayNamesByPublicKey: mentionProfileNames
-    )
-
-    ExpandableEventText(content: resolvedContent, isExpanded: $isContentExpanded)
-    .padding(.top, 2)
-    .environment(\.openURL, OpenURLAction { url in
-      if let publicKey = NostrInlineText.profilePublicKey(from: url) {
-        navigation.push(.profile(publicKey: publicKey))
-        return .handled
-      }
-
-      if let reference = NostrEventReference(url: url) {
-        navigation.push(.event(reference: reference))
-        return .handled
-      }
-
-      return .systemAction
-    })
-  }
-
-  private var profileURL: String {
-    "https://nostr.com/\(userPublicKeyBech32)"
-  }
-
-  private var sensitiveReportTitle: String {
-    event.isSensitiveContent ? "Sensitive Content Warning" : "Missing Content Warning"
-  }
-
-  private var sensitiveReportNote: String {
-    if event.isSensitiveContent {
-      return "Reported sensitive content warning: \(event.sensitiveContentLabel)"
-    }
-
-    return "Reported as sensitive content or missing content warning."
-  }
-
-  private func copyEventContent() {
-    let content = event.content.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !content.isEmpty else {
-      EfimerousManager.shared.showMessage("No content to copy")
-      return
-    }
-
-    UIPasteboard.general.string = content
-    EfimerousManager.shared.showMessage("Copied")
-  }
-
-  private func copyUserPublicKey() {
-    UIPasteboard.general.string = userPublicKeyBech32
-    EfimerousManager.shared.showMessage("Copied")
-  }
-
-  private func copyProfileURL() {
-    UIPasteboard.general.string = profileURL
-    EfimerousManager.shared.showMessage("Copied")
-  }
-
   private func openShareSheet() {
     guard keyManager.selectedPrivateKeyHex != nil else {
       requestKey()
@@ -3168,8 +3536,8 @@ struct EventView: View {
 
     eventPresenter.sheet = .share(
       event: event,
-      authorDisplayName: displayName,
-      authorAvatarURL: profileAvatarURL
+      authorDisplayName: authorDisplayName,
+      authorAvatarURL: authorAvatarURL
     )
   }
 
@@ -3192,63 +3560,10 @@ struct EventView: View {
     eventPresenter.sheet = .quote(
       QuoteComposerContext(
         event: event,
-        authorDisplayName: displayName,
-        authorAvatarURL: profileAvatarURL
+        authorDisplayName: authorDisplayName,
+        authorAvatarURL: authorAvatarURL
       )
     )
-  }
-
-  private var reportMenu: some View {
-    Menu {
-      if ModerationConfiguration.current.isConfigured {
-        NavigationLink("Report to a", value: AppNavigation.Route.safetyReport(
-          target: .event(id: event.id, authorPublicKey: event.pubkey), threadTarget: event.threadTarget
-        ))
-      }
-      if let reportURL = AppSafetyContact.reportURL(
-        target: .event(id: event.id, authorPublicKey: event.pubkey)
-      ) {
-        Link(destination: reportURL) {
-          Label("Email Safety Support", systemImage: "envelope")
-        }
-      }
-
-      Section(
-        ModerationConfiguration.current.isConfigured
-          ? "Public Nostr Report. The post is hidden immediately. Your signed report is sent to your active relays and to a's safety team."
-          : "Public Nostr Report. The post is hidden immediately. When signing is available, the report is published to your active relays."
-      ) {
-        Button(NIP56.ReportType.nudity.title, role: .destructive) {
-          publishReport(type: .nudity)
-        }
-        Button(sensitiveReportTitle, role: .destructive) {
-          publishReport(
-            type: event.isSensitiveContent ? .nudity : .other,
-            note: sensitiveReportNote
-          )
-        }
-        Button(NIP56.ReportType.spam.title, role: .destructive) {
-          publishReport(type: .spam)
-        }
-        Button(NIP56.ReportType.illegal.title, role: .destructive) {
-          publishReport(type: .illegal)
-        }
-        Button(NIP56.ReportType.malware.title, role: .destructive) {
-          publishReport(type: .malware)
-        }
-        Button(NIP56.ReportType.impersonation.title, role: .destructive) {
-          publishReport(type: .impersonation)
-        }
-        Button(NIP56.ReportType.profanity.title, role: .destructive) {
-          publishReport(type: .profanity)
-        }
-        Button(NIP56.ReportType.other.title, role: .destructive) {
-          publishReport(type: .other)
-        }
-      }
-    } label: {
-      Label("Report", systemImage: "exclamationmark.bubble")
-    }
   }
 
   private func publishLike() {
@@ -3428,80 +3743,8 @@ struct EventView: View {
     nostrData.removePublishedReaction(eventID: eventID)
   }
 
-  private func publishReport(type: NIP56.ReportType, note: String = "") {
-    guard !isPublishingReport else { return }
-    guard keyManager.selectedPrivateKeyHex != nil else {
-      performReport(type: type, note: note, privateKeyHex: nil)
-      return
-    }
-
-    Task { @MainActor in
-      guard let privateKeyHex = await keyManager.authorizedPrivateKey(for: .publicReport) else {
-        return
-      }
-      performReport(type: type, note: note, privateKeyHex: privateKeyHex)
-    }
-  }
-
-  private func performReport(
-    type: NIP56.ReportType,
-    note: String,
-    privateKeyHex: String?
-  ) {
-    contentSafety.hideEvent(event.id)
-    isPublishingReport = true
-
-    NostrModerationService().publishReport(
-      target: .event(id: event.id, authorPublicKey: event.pubkey),
-      type: type,
-      note: note.trimmingCharacters(in: .whitespacesAndNewlines),
-      privateKeyHex: privateKeyHex,
-      relayURLs: selectedRelayURLs()
-    ) { result in
-      finishReportPublishing(result)
-    }
-  }
-
-  private func blockEventAuthor() {
-    guard event.pubkey != selectedPublicKeyHex else {
-      return
-    }
-    guard keyManager.selectedPrivateKeyHex != nil else {
-      performBlockEventAuthor(privateKeyHex: nil)
-      return
-    }
-
-    Task { @MainActor in
-      guard let privateKeyHex = await keyManager.authorizedPrivateKey(for: .blockList) else {
-        return
-      }
-      performBlockEventAuthor(privateKeyHex: privateKeyHex)
-    }
-  }
-
-  private func performBlockEventAuthor(privateKeyHex: String?) {
-    guard contentSafety.block(event.pubkey) else { return }
-
-    NostrModerationService().reconcileAndPublishMuteList(
-      mutation: .block(event.pubkey),
-      localBlockedPublicKeys: contentSafety.blockedPublicKeys,
-      privateKeyHex: privateKeyHex,
-      nostrData: nostrData,
-      relayURLs: selectedRelayURLs()
-    ) { result in
-      switch result {
-      case .completed(let acceptedRelayCount, _):
-        EfimerousManager.shared.showMessage(
-          acceptedRelayCount > 0 ? "Account blocked" : "Blocked on this device"
-        )
-      case .notAttempted, .couldNotCreateEvent, .remoteMuteListUnavailable:
-        EfimerousManager.shared.showMessage("Blocked on this device")
-      }
-    }
-  }
-
   private func selectedRelayURLs() -> [URL] {
-    return nostrData.storedRelays.activeRelayAddresses.compactMap { URL(string: $0) }
+    nostrData.storedRelays.activeRelayAddresses.compactMap { URL(string: $0) }
   }
 
   private var eventAddress: String? {
@@ -3510,194 +3753,6 @@ struct EventView: View {
     }
     return coordinate
   }
-
-  private func finishReportPublishing(_ result: SafetyReportPublicationResult) {
-    isPublishingReport = false
-    EfimerousManager.shared.showMessage(result.message(localAction: "Post hidden"))
-  }
-
-  // MARK: - Image renderer honoring your existing handling
-  @ViewBuilder
-  private func imageView(for imageUrl: URL, fillsPage: Bool = false) -> some View {
-    let mediaItem = EventFullscreenMediaItem.image(url: imageUrl)
-
-    mediaContainer(aspectRatio: fillsPage ? nil : mediaAspectRatio(for: imageUrl)) {
-      switch imageUrl.pathExtension.lowercased() {
-      case "gif", "webp", "svg":
-        AnimatedImage(
-          url: imageUrl,
-          context: [
-            .imageThumbnailPixelSize: CGSize(width: 1_024, height: 768)
-          ]
-        )
-          .onSuccess { image, _, _ in
-            recordMediaAspectRatio(image.size, for: imageUrl)
-          }
-          .resizable()
-          .coveringMediaFrame(
-            aspectRatio: naturalMediaAspectRatio(for: imageUrl) ?? mediaAspectRatio(for: imageUrl))
-          .blur(radius: isBlurred ? 40 : 0)
-
-      default:
-        EventStillImage(
-          url: imageUrl, isBlurred: isBlurred,
-          naturalAspectRatio: naturalMediaAspectRatio(for: imageUrl)
-        ) { size in
-          recordMediaAspectRatio(size, for: imageUrl)
-        }
-        .id(imageUrl)
-      }
-    }
-    .gesture(mediaTapGesture(for: mediaItem))
-    .accessibilityAction {
-      openFullscreenMedia(mediaItem)
-    }
-  }
-
-  /// With no ratio the container takes the size it is offered, which is how a
-  /// page of a carousel fills the frame the carousel decided on.
-  private func mediaContainer<Content: View>(
-    aspectRatio: CGFloat?,
-    @ViewBuilder content: @escaping () -> Content
-  ) -> some View {
-    GeometryReader { proxy in
-      ZStack {
-        EventMediaSkeleton()
-
-        content()
-          .frame(width: proxy.size.width, height: proxy.size.height)
-          .clipped()
-      }
-    }
-    .fittingAspectRatio(aspectRatio)
-    .frame(maxWidth: .infinity, alignment: .leading)
-    .background(Color.secondary.opacity(0.08))
-    .clipShape(RoundedRectangle(cornerRadius: Self.mediaCornerRadius, style: .continuous))
-    .contentShape(RoundedRectangle(cornerRadius: Self.mediaCornerRadius, style: .continuous))
-  }
-
-  private func mediaTapGesture(for mediaItem: EventFullscreenMediaItem) -> some Gesture {
-    TapGesture()
-      .onEnded {
-        guard contentPresentationDecision == .display else {
-          return
-        }
-
-        if isBlurred {
-          withAnimation(.easeOut(duration: 0.16)) {
-            isBlurred = false
-          }
-          return
-        }
-
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        mediaPresenter.present(mediaItem)
-      }
-  }
-
-  private func openFullscreenMedia(_ mediaItem: EventFullscreenMediaItem) {
-    guard contentPresentationDecision == .display else {
-      return
-    }
-
-    if isBlurred {
-      withAnimation(.easeOut(duration: 0.16)) {
-        isBlurred = false
-      }
-      return
-    }
-
-    mediaPresenter.present(mediaItem)
-  }
-
-  private var shouldBlurMediaByDefault: Bool {
-    coordinator.blurredImages
-  }
-
-  private func resetBlurState() {
-    isBlurred = shouldBlurMediaByDefault
-  }
-
-  private func shouldLoadAttachment(_ url: URL) -> Bool {
-    guard contentPresentationDecision == .display else {
-      return false
-    }
-
-    if loadedAttachmentURLs.contains(url.absoluteString) {
-      return true
-    }
-
-    switch coordinator.selectedAttachmentLoadingMode {
-    case .automatically:
-      return true
-    case .askFirst:
-      return false
-    }
-  }
-
-  @ViewBuilder
-  private func attachmentPlaceholder(for urls: [URL], includesVideo: Bool = false) -> some View {
-    EventAttachmentPlaceholder(
-      count: urls.count,
-      includesVideo: includesVideo,
-      aspectRatio: urls.first.map(mediaAspectRatio(for:)) ?? Self.mediaAspectRatio,
-      action: {
-        loadAttachments(urls)
-      }
-    )
-  }
-
-  /// What the picture's own shape is, if this row or an earlier one learned it.
-  /// Reading it for layout also notes it as drawn (see `renderedMediaShapes`).
-  private func naturalMediaAspectRatio(for url: URL) -> CGFloat? {
-    let ratio =
-      loadedMediaAspectRatios[url]
-      ?? EventMediaAspectRatioCache.shared.naturalAspectRatio(for: url)
-    renderedMediaShapes.naturalAspectRatios[url] = ratio
-    return ratio
-  }
-
-  private func mediaAspectRatio(for url: URL) -> CGFloat {
-    naturalMediaAspectRatio(for: url).map(EventMediaLayout.sanitizedAspectRatio)
-      ?? presentation.aspectRatio(for: url)
-      ?? Self.mediaAspectRatio
-  }
-
-  private func recordMediaAspectRatio(_ size: CGSize, for url: URL) {
-    guard EventMediaAspectRatioCache.shared.record(size: size, for: url) != nil,
-      let natural = EventMediaAspectRatioCache.shared.naturalAspectRatio(for: url)
-    else {
-      return
-    }
-    // A picture that decoded before can report from a cache hit while SwiftUI is
-    // still building the row, where state cannot change. The row drew this shape
-    // already then, and rows built later read it from the shared cache.
-    guard renderedMediaShapes.naturalAspectRatios[url] != natural,
-      loadedMediaAspectRatios[url] != natural
-    else {
-      return
-    }
-
-    var transaction = Transaction()
-    transaction.disablesAnimations = true
-    withTransaction(transaction) {
-      loadedMediaAspectRatios[url] = natural
-    }
-  }
-
-  private func loadAttachments(_ urls: [URL]) {
-    guard contentPresentationDecision == .display else {
-      return
-    }
-
-    withAnimation(.easeOut(duration: 0.16)) {
-      for url in urls {
-        loadedAttachmentURLs.insert(url.absoluteString)
-      }
-      resetBlurState()
-    }
-  }
-
 }
 
 /// Who zapped a note, in one line: the avatars of the biggest zappers and the
@@ -5087,7 +5142,9 @@ private struct EventEmbeddedReferences: View {
     ForEach(presentation.referenceEmbeds, id: \.self) { embed in
       switch embed {
       case .event(let reference):
-        EventReferencePreview(reference: reference, sourceEventID: sourceEventID)
+        EventReferencePreview(
+          reference: reference, sourceEventID: sourceEventID, showsEventActions: true
+        )
       case .article(let reference):
         ArticleReferencePreview(reference: reference)
       case .address(let reference):
@@ -5108,6 +5165,10 @@ struct EventReferencePreview: View {
   var loadingTitle = "Loading mentioned note"
   var accessibilityNoun = "mentioned note"
   var role: Role = .quote
+  /// A note quoted in a post shows its own actions under it, like a feed
+  /// reply's parent; a card that only previews a note (in the composer, a
+  /// message, search, or a repost still loading) does not.
+  var showsEventActions = false
   var onResolvedTextNote: ((FeedItem) -> Void)? = nil
 
   enum Role {
@@ -5314,9 +5375,8 @@ private struct EventReferenceCard: View {
   }
 
   private func resolvedPreview(_ preview: EventReferencePreviewModel) -> some View {
-    let quotedPresentation = EventRenderCache.shared.rendered(
-      for: EventViewModel(feedItem: preview.item)
-    )
+    let quotedEvent = EventViewModel(feedItem: preview.item)
+    let quotedPresentation = EventRenderCache.shared.rendered(for: quotedEvent)
     let excerpt = excerpt(from: quotedPresentation)
 
     return VStack(alignment: .leading, spacing: 8) {
@@ -5346,6 +5406,14 @@ private struct EventReferenceCard: View {
       .accessibilityLabel("Open \(configuration.accessibilityNoun) by \(displayName(for: preview))")
 
       EventInlineMedia(presentation: quotedPresentation)
+
+      if configuration.showsEventActions {
+        EventActionBar(
+          event: quotedEvent,
+          authorDisplayName: displayName(for: preview),
+          authorAvatarURL: preview.profile?.avatarURL ?? quotedEvent.profileAvatarURL
+        )
+      }
     }
   }
 

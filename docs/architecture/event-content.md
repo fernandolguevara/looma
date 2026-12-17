@@ -167,6 +167,12 @@ is a typed model with a parser, a renderer fallback, fixtures and tests.
   A quoted poll or voice message follows the same safety rules as a quoted
   note (content warnings, blocked authors, hidden events) and has no thread
   to open, so its author line opens the author's profile.
+- **Actions on a quote**: a note quoted in a post shows its own actions under
+  it (like, comment, repost or quote, zaps received, share), and they act on
+  the quoted note, as a feed reply's parent does. One `EventActionBar` draws
+  them for both and for thread posts. Cards that only preview a note (the
+  composer, a direct message, search, a repost still loading) and quoted
+  polls, voice messages and picture posts show none.
 - **Picture posts** are kind 20 events whose pictures are `imeta` tags. A
   picture counts when its address is http(s) and its stated `m` type, if any,
   is an image; the same address counts once, at most 20. The `title` tag and
