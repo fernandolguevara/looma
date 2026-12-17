@@ -997,13 +997,19 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
       return item
     }
 
-    guard target.focused.nostrKind == 1 else { return nil }
-    let context = ModelContext(nostrData.modelContainer)
-    var descriptor = FetchDescriptor<RTextNote>(
-      predicate: #Predicate { $0.eventId == eventID }
-    )
-    descriptor.fetchLimit = 1
-    return (try? context.fetch(descriptor).first).map(ThreadItem.init(textNote:))
+    if target.focused.nostrKind == 1 {
+      let context = ModelContext(nostrData.modelContainer)
+      var descriptor = FetchDescriptor<RTextNote>(
+        predicate: #Predicate { $0.eventId == eventID }
+      )
+      descriptor.fetchLimit = 1
+      if let note = try? context.fetch(descriptor).first {
+        return ThreadItem(textNote: note)
+      }
+    }
+
+    // Any event the app has seen and verified, from the feed or elsewhere.
+    return NostrEventStore.shared.eventNow(id: eventID).flatMap(ThreadItem.init(event:))
   }
 
   func cachedReplies(for target: ThreadTarget, limit: Int) -> [ThreadItem] {
@@ -1025,6 +1031,19 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
       )
       noteDescriptor.fetchLimit = max(1, limit)
       items.append(contentsOf: ((try? context.fetch(noteDescriptor)) ?? []).map(ThreadItem.init))
+    }
+
+    // Replies the app received anywhere (feed, profiles, other threads), by
+    // the same tag a relay would be asked for.
+    if let query = try? ThreadProtocolStrategies.strategy(for: target)
+      .replyQuery(for: target, cursor: nil, limit: max(1, limit))
+    {
+      let stored = NostrEventStore.shared.eventsNow(matching: StoreFilter(
+        kinds: [query.eventKind],
+        tags: [query.indexedTag: [query.indexedValue]],
+        limit: query.limit
+      ))
+      items.append(contentsOf: stored.compactMap(ThreadItem.init(event:)))
     }
 
     return Array(
@@ -1322,6 +1341,18 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
 
     try? context.save()
     nostrData.nostrRelays.forEach { $0.subscribeProfiles() }
+
+    // Pages from relays outside the shared connections (author outbox, relay
+    // hints) reach the event store here.
+    let decoder = JSONDecoder()
+    let events = items.compactMap { item in
+      item.rawEventJSON.flatMap { try? decoder.decode(Event.self, from: Data($0.utf8)) }
+    }
+    if !events.isEmpty {
+      Task.detached(priority: .utility) {
+        _ = try? await NostrEventStore.shared.insert(events)
+      }
+    }
   }
 
   private func aggregateRelayEvents(

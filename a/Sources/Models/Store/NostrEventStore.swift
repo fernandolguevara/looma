@@ -110,14 +110,41 @@ final class NostrEventStore: @unchecked Sendable {
   /// not. Verification runs before the write, off the caller's actor.
   @discardableResult
   func insert(_ events: [Event]) async throws -> [String] {
-    let verified = events.filter {
-      !Self.isEphemeral($0.kind.integerValue)
-        && (try? NostrEventFactory.validateEventSignature($0)) != nil
+    var seen = Set<String>()
+    let candidates = events.filter {
+      !Self.isEphemeral($0.kind.integerValue) && seen.insert($0.id).inserted
     }
+    guard !candidates.isEmpty else { return [] }
+
+    // The same event arrives from several relays: skip the ones already
+    // stored before paying for their signatures.
+    let candidateIDs = candidates.map(\.id)
+    let known = try await writer.read { db in
+      Set(try String.fetchAll(
+        db,
+        sql: "SELECT id FROM events WHERE id IN (\(Array(repeating: "?", count: candidateIDs.count).joined(separator: ",")))",
+        arguments: StatementArguments(candidateIDs)
+      ))
+    }
+    let verified = Self.verified(candidates.filter { !known.contains($0.id) })
     guard !verified.isEmpty else { return [] }
     return try await writer.write { db in
       try verified.compactMap { try Self.insert($0, in: db) ? $0.id : nil }
     }
+  }
+
+  /// The events whose id and signature verify, checked on every core.
+  private static func verified(_ events: [Event]) -> [Event] {
+    guard events.count > 1 else {
+      return events.filter { (try? NostrEventFactory.validateEventSignature($0)) != nil }
+    }
+    let valid = UnsafeMutableBufferPointer<Bool>.allocate(capacity: events.count)
+    valid.initialize(repeating: false)
+    defer { valid.deallocate() }
+    DispatchQueue.concurrentPerform(iterations: events.count) { index in
+      valid[index] = (try? NostrEventFactory.validateEventSignature(events[index])) != nil
+    }
+    return events.indices.compactMap { valid[$0] ? events[$0] : nil }
   }
 
   private static func isEphemeral(_ kind: Int) -> Bool { (20_000..<30_000).contains(kind) }
@@ -201,7 +228,68 @@ final class NostrEventStore: @unchecked Sendable {
     return true
   }
 
+  // MARK: Retention
+
+  /// Events of other people older than this are pruned.
+  static let retention: TimeInterval = 30 * 24 * 60 * 60
+  private static let lastPrunedDefaultsKey = "eventStore.lastPrunedAt"
+
+  /// Removes events older than `cutoff`, except the ones `keepingAuthors`
+  /// wrote and every replaceable and addressable event (only their newest
+  /// version is kept anyway). Deletion records stay, so a deleted event never
+  /// comes back. Returns how many events were removed.
+  @discardableResult
+  func prune(before cutoff: Date, keepingAuthors authors: Set<String>) async throws -> Int {
+    let kept = authors.map { $0.lowercased() }
+    return try await writer.write { db in
+      var arguments = StatementArguments([Int(cutoff.timeIntervalSince1970)])
+      arguments += StatementArguments(kept)
+      let keptAuthors = kept.isEmpty
+        ? ""
+        : "AND pubkey NOT IN (\(Array(repeating: "?", count: kept.count).joined(separator: ",")))"
+      try db.execute(sql: """
+        DELETE FROM events
+        WHERE created_at < ?
+          AND kind NOT IN (0, 3)
+          AND NOT (kind BETWEEN 10000 AND 19999)
+          AND NOT (kind BETWEEN 30000 AND 39999)
+          \(keptAuthors)
+        """, arguments: arguments)
+      return db.changesCount
+    }
+  }
+
+  /// Prunes at most once a day, keeping `retention` of other people's events.
+  func pruneIfDue(keepingAuthors authors: Set<String>, now: Date = Date()) async {
+    let defaults = UserDefaults.standard
+    if let last = defaults.object(forKey: Self.lastPrunedDefaultsKey) as? Date,
+      now.timeIntervalSince(last) < 24 * 60 * 60
+    {
+      return
+    }
+    do {
+      try await prune(before: now.addingTimeInterval(-Self.retention), keepingAuthors: authors)
+      defaults.set(now, forKey: Self.lastPrunedDefaultsKey)
+    } catch {
+      print("[EventStore] Pruning failed: \(error)")
+    }
+  }
+
   // MARK: Reading
+
+  /// For a synchronous read during layout or from a cache method. Indexed
+  /// lookups take well under a millisecond; anything larger should use the
+  /// async reads.
+  func eventNow(id: String) -> Event? {
+    try? writer.read { db in
+      try Self.events(db, sql: "SELECT json FROM events WHERE id = ?", arguments: [id]).first
+    }
+  }
+
+  /// The synchronous form of `events(matching:)`, for small indexed reads.
+  func eventsNow(matching filter: StoreFilter) -> [Event] {
+    (try? writer.read { db in try Self.fetch(filter, in: db) }) ?? []
+  }
 
   func event(id: String) async throws -> Event? {
     try await writer.read { db in

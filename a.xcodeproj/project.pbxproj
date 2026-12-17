@@ -13,6 +13,7 @@
 		A0C0DE000000000000000117 /* JobTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE000000000000000116 /* JobTests.swift */; };
 		A0C0DE00000000000000011B /* EventStoreBenchmarkTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE00000000000000011C /* EventStoreBenchmarkTests.swift */; };
 		A0C0DE00000000000000011E /* NostrEventStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE00000000000000011D /* NostrEventStore.swift */; };
+		A0C0DE000000000000000123 /* RelayEventIngester.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE000000000000000122 /* RelayEventIngester.swift */; };
 		A0C0DE000000000000000121 /* NostrEventStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE000000000000000120 /* NostrEventStoreTests.swift */; };
 		A0C0DE00000000000000011A /* GRDB in Frameworks */ = {isa = PBXBuildFile; productRef = A0C0DE000000000000000119 /* GRDB */; };
 		00B66D112EB80000007FF8F2 /* ProfileSearchTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00B66D102EB80000007FF8F2 /* ProfileSearchTests.swift */; };
@@ -339,6 +340,7 @@
 		A0C0DE000000000000000116 /* JobTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JobTests.swift; sourceTree = "<group>"; };
 		A0C0DE00000000000000011C /* EventStoreBenchmarkTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EventStoreBenchmarkTests.swift; sourceTree = "<group>"; };
 		A0C0DE00000000000000011D /* NostrEventStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NostrEventStore.swift; sourceTree = "<group>"; };
+		A0C0DE000000000000000122 /* RelayEventIngester.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RelayEventIngester.swift; sourceTree = "<group>"; };
 		A0C0DE000000000000000120 /* NostrEventStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NostrEventStoreTests.swift; sourceTree = "<group>"; };
 		00B66D102EB80000007FF8F2 /* ProfileSearchTests.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = ProfileSearchTests.swift; sourceTree = "<group>"; };
 		C7A1B2C3D4E5F60718293A42 /* CrewGraphTests.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = CrewGraphTests.swift; sourceTree = "<group>"; };
@@ -690,6 +692,7 @@
 			isa = PBXGroup;
 			children = (
 				A0C0DE00000000000000011D /* NostrEventStore.swift */,
+				A0C0DE000000000000000122 /* RelayEventIngester.swift */,
 			);
 			path = Store;
 			sourceTree = "<group>";
@@ -1746,6 +1749,7 @@
 				A0C0DE000000000000000111 /* Transports.swift in Sources */,
 				A0C0DE000000000000000115 /* Jobs.swift in Sources */,
 				A0C0DE00000000000000011E /* NostrEventStore.swift in Sources */,
+				A0C0DE000000000000000123 /* RelayEventIngester.swift in Sources */,
 				00B676012EC10000007FF8F2 /* IncrementalListPagination.swift in Sources */,
 				00B672012EBD0000007FF8F2 /* LegalView.swift in Sources */,
 				00B674012EBF0000007FF8F2 /* IdentityFaceMotionCatalog.swift in Sources */,

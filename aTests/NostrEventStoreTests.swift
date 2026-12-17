@@ -154,4 +154,67 @@ final class NostrEventStoreTests: XCTestCase {
     let updated = try await iterator.next()
     XCTAssertEqual(updated?.map(\.id), [note.id])
   }
+
+  func testPruneKeepsOwnEventsAndLatestVersionsOfReplaceableOnes() async throws {
+    let store = try store()
+    let day = 24 * 60 * 60
+    let now = 1_800_000_000
+    let oldNote = try event(bob, kind: 1, content: "old", at: now - 40 * day)
+    let recentNote = try event(bob, kind: 1, content: "recent", at: now - day)
+    let oldOwnNote = try event(alice, kind: 1, content: "mine", at: now - 40 * day)
+    let oldProfile = try event(bob, kind: 0, content: "{}", at: now - 40 * day)
+    let oldArticle = try event(bob, kind: 30023, tags: [EventTag(id: "d", otherInformation: "a")], at: now - 40 * day)
+    let oldReaction = try event(bob, kind: 7, tags: [EventTag(id: "e", otherInformation: oldOwnNote.id)], content: "+", at: now - 40 * day)
+    try await store.insert([oldNote, recentNote, oldOwnNote, oldProfile, oldArticle, oldReaction])
+
+    let removed = try await store.prune(
+      before: Date(timeIntervalSince1970: TimeInterval(now - 30 * day)),
+      keepingAuthors: [oldOwnNote.publicKey.uppercased()]
+    )
+
+    XCTAssertEqual(removed, 2)
+    let remaining = try await store.events(matching: StoreFilter())
+    XCTAssertEqual(
+      Set(remaining.map(\.id)),
+      [recentNote.id, oldOwnNote.id, oldProfile.id, oldArticle.id]
+    )
+  }
+
+  func testSynchronousReadsMatchTheAsyncOnes() async throws {
+    let store = try store()
+    let note = try event(alice, kind: 1, content: "now", at: 100)
+    try await store.insert([note])
+
+    XCTAssertEqual(store.eventNow(id: note.id)?.id, note.id)
+    XCTAssertEqual(store.eventsNow(matching: StoreFilter(kinds: [1])).map(\.id), [note.id])
+  }
+
+  func testABatchKeepsOnlyTheEventsThatVerify() async throws {
+    let store = try store()
+    let notes = try (0..<20).map { try event(alice, kind: 1, content: "note \($0)", at: 100 + $0) }
+    var json = try XCTUnwrap(
+      JSONSerialization.jsonObject(with: JSONEncoder().encode(notes[0])) as? [String: Any]
+    )
+    json["id"] = String(repeating: "f", count: 64)
+    let forged = try JSONDecoder().decode(Event.self, from: JSONSerialization.data(withJSONObject: json))
+
+    let stored = try await store.insert(notes + [forged])
+
+    XCTAssertEqual(Set(stored), Set(notes.map(\.id)))
+  }
+
+  func testIngesterWritesRelayEventsOnceAndInBatches() async throws {
+    let store = try store()
+    let ingester = RelayEventIngester(store: store)
+    let note = try event(alice, kind: 1, content: "from a relay", at: 100)
+    let reaction = try event(bob, kind: 7, tags: [EventTag(id: "e", otherInformation: note.id)], content: "+", at: 101)
+
+    ingester.submit(note)
+    ingester.submit(note)
+    ingester.submit(reaction)
+    await ingester.flushNow()
+
+    let stored = try await store.events(matching: StoreFilter())
+    XCTAssertEqual(Set(stored.map(\.id)), [note.id, reaction.id])
+  }
 }

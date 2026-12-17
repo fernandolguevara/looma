@@ -258,8 +258,10 @@ Each stage ships on its own and keeps the app working.
    `CrewGraphRefreshJob` with its progress in Feed Settings.)*
 3. **Event store engine.** Benchmark, choose, and store notes, reposts and
    lookup-only events; feeds, threads and quotes read through intents.
-   *(Chosen: SQLite through GRDB. `NostrEventStore` exists and serves quote,
-   reply-parent and repost lookups; feeds and threads are next.)*
+   *(Chosen: SQLite through GRDB. `NostrEventStore` receives every event of
+   the shared relay connections through `RelayEventIngester`, keeps other
+   people's events 30 days, and serves quote, reply-parent and repost lookups
+   and thread caches. Feeds and profiles are next.)*
 4. **Profiles and lists.** Kind 0, kind 3, relay lists; follow changes merge
    three ways.
 5. **Direct messages.**
@@ -271,7 +273,8 @@ Each stage ships on its own and keeps the app working.
 ## Open questions
 
 - Event store engine (benchmark above).
-- Retention: how many events, and for how long, before pruning.
+- Retention: decided for now as 30 days for other people's events; revisit
+  with measurements of how fast the store grows.
 - Migration from the current SwiftData cache: rebuild from relays, or convert
   what can be converted.
 - Which app state crosses devices, and which CRDT each one needs.

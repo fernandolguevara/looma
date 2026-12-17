@@ -3269,6 +3269,9 @@ final class NostrRelay: NSObject, @unchecked Sendable {
   func parse(_ message: RelayMessage) {
     switch message {
     case .event(let id, let event):
+      // Every event also goes to the device's event store, verified and
+      // written in batches off the main thread.
+      RelayEventIngester.shared.submit(event)
       if event.kind == .textNote,
         !TextNoteFeedPolicy.accepts(content: event.content)
       {

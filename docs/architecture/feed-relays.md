@@ -48,6 +48,16 @@
   one at a time, and asks for the next frame only after the caller handled the
   previous one. After `close()` it reports nothing more, so a retired socket
   cannot change the state of the connection that replaced it.
+- Every event a shared relay connection receives is also submitted to
+  `RelayEventIngester`, which writes it to the event store in batches (200
+  events or 0.3 s) off the main thread. The store skips ids it already holds
+  before verifying, verifies signatures in parallel and keeps only events that
+  verify. The feed's own handling of the event is unchanged.
+- The event store keeps other people's events for 30 days
+  (`NostrEventStore.retention`). Pruning runs at most once a day when the app
+  becomes active, never removes events by a stored key, replaceable or
+  addressable events (only their newest version is kept anyway), or deletion
+  records.
 - Every relay socket is opened with `URLRequest.nostrRelayWebSocket`, which
   turns off permessage-deflate. URLSession's compression fails on the
   second compressed frame from common relays (strfry), so a socket that kept it

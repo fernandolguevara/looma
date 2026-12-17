@@ -270,6 +270,11 @@ struct RootView: View {
         publicKeys: keyManager.storedPublicKeyHexes,
         nostrData: nostrData
       )
+      // At most once a day: other people's events older than 30 days leave
+      // the event store; every stored key's own events stay.
+      await NostrEventStore.shared.pruneIfDue(
+        keepingAuthors: Set(keyManager.storedPublicKeyHexes)
+      )
     }
     .onChange(of: storedRelays.activeRelayAddresses) { _, _ in
       activateMessagingInbox(forceRefresh: true)
