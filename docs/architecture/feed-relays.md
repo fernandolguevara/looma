@@ -319,6 +319,14 @@ protection is enabled.
 - Following and follower screens are keyed by the complete persisted public-key
   lists. A bounded `RUserProfile` relationship is a presentation cache, not the
   source of membership.
+- A profile the event store holds (its newest kind `0`) is shown without the
+  network: profile hydration and a lookup of one key read the store first
+  (`NostrData.loadStoredProfiles`) and ask the relays only for keys it does
+  not hold. Opening a profile, searching for a key, and the explicit refresh
+  of the keys stored on this device still ask the relays for a newer version
+  after showing the stored one (`ProfileLookupFreshness`). A stored kind `0`
+  is written to the profile cache only when it is newer or different
+  (`RUserProfile.apply`).
 - Missing kind `0` metadata is hydrated for the visible page and the next one
   (prefetched so names are ready when rows scroll in), in serial bounded
   batches. Increasing the visible page may schedule more batches, but

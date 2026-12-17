@@ -219,7 +219,11 @@ final class ProfileSearchController {
     guard self.generation == generation, let context else { return }
 
     let repository = NostrProfileSearchRepository(nostrData: context.nostrData)
-    remoteSearchRequest = repository.search(mode: mode, limit: Self.resultLimit) { [weak self] profiles in
+    remoteSearchRequest = repository.search(
+      mode: mode,
+      limit: Self.resultLimit,
+      freshness: .refreshFromRelays
+    ) { [weak self] profiles in
       Task { @MainActor in
         guard let self, self.generation == generation else { return }
 
@@ -254,7 +258,8 @@ final class ProfileSearchController {
       let repository = NostrProfileSearchRepository(nostrData: context.nostrData)
       self.nip05MetadataRequest = repository.search(
         mode: .publicKey(resolvedProfile.publicKey),
-        limit: 1
+        limit: 1,
+        freshness: .refreshFromRelays
       ) { [weak self] profiles in
         Task { @MainActor in
           guard let self, self.generation == generation else { return }

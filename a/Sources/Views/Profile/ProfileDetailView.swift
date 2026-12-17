@@ -848,7 +848,8 @@ struct ProfileDetailView: View {
     let repository = NostrProfileSearchRepository(nostrData: nostrData)
     profileMetadataRequest = repository.search(
       mode: .publicKey(requestedPublicKey),
-      limit: 1
+      limit: 1,
+      freshness: .refreshFromRelays
     ) { profiles in
       let resolvedProfile = profiles.first { $0.publicKey == requestedPublicKey }
       Task { @MainActor in

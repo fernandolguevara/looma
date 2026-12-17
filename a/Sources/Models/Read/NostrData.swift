@@ -1761,48 +1761,45 @@ class NostrData: ObservableObject {
   @discardableResult
   func persistPublishedProfileMetadata(_ event: Event) -> Bool {
     RelayEventIngester.shared.submit(event)
-    guard let publishedProfile = RUserProfile.create(with: event) else {
-      return false
-    }
+    return applyProfileMetadata([event]) != nil
+  }
 
+  /// Profiles (kind 0) the event store holds for these keys, written to the
+  /// profile cache, so every screen shows them without asking a relay. Returns
+  /// the events found: one per key at most, the newest the store kept.
+  @MainActor
+  @discardableResult
+  func loadStoredProfiles(publicKeys: [String]) async -> [Event] {
+    let keys = Array(Set(publicKeys.map { $0.lowercased() }))
+    guard !keys.isEmpty else { return [] }
+    let events = (try? await NostrEventStore.shared.events(
+      matching: StoreFilter(authors: keys, kinds: [0])
+    )) ?? []
+    applyProfileMetadata(events)
+    return events
+  }
+
+  /// Writes kind 0 events into the profile cache: a newer event replaces the
+  /// cached metadata, the same event is not written twice, and a changed
+  /// NIP-05 identifier is verified again. Returns the number of profiles that
+  /// changed, or nil when saving failed.
+  @MainActor
+  @discardableResult
+  func applyProfileMetadata(_ events: [Event]) -> Int? {
     let context = ModelContext(modelContainer)
-    let publicKey = publishedProfile.publicKey
-    var descriptor = FetchDescriptor<RUserProfile>(
-      predicate: #Predicate { $0.publicKey == publicKey }
-    )
-    descriptor.fetchLimit = 1
-
+    let changedCount = RUserProfile.apply(events, in: context)
+    guard changedCount > 0 else { return 0 }
     do {
-      if let existingProfile = try context.fetch(descriptor).first {
-        guard publishedProfile.createdAt >= existingProfile.createdAt else {
-          return true
-        }
-
-        existingProfile.name = publishedProfile.name
-        existingProfile.about = publishedProfile.about
-        existingProfile.picture = publishedProfile.picture
-        existingProfile.banner = publishedProfile.banner
-        existingProfile.lud06 = publishedProfile.lud06
-        existingProfile.lud16 = publishedProfile.lud16
-        if existingProfile.nip05 != publishedProfile.nip05 {
-          existingProfile.nip05 = publishedProfile.nip05
-          existingProfile.resetNIP05Verification()
-        }
-        existingProfile.createdAt = publishedProfile.createdAt
-      } else {
-        context.insert(publishedProfile)
-      }
-
       try context.save()
-      notifyPersistedProfiles()
-      for relay in nostrRelays {
-        relay.refreshProfileSubscription()
-      }
-      return true
     } catch {
-      print("Error saving published profile metadata: \(error)")
-      return false
+      print("Error saving profile metadata: \(error)")
+      return nil
     }
+    notifyPersistedProfiles()
+    for relay in nostrRelays {
+      relay.refreshProfileSubscription()
+    }
+    return changedCount
   }
 
   @discardableResult

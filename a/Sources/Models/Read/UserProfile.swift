@@ -194,6 +194,58 @@ extension RUserProfile {
     }
   }
 
+  /// Writes kind 0 events into the profile cache in `context`: a newer event
+  /// replaces the cached metadata, the same metadata is not written again, an
+  /// older event changes nothing, and a changed NIP-05 identifier is verified
+  /// again. Returns how many profiles changed; the caller saves.
+  static func apply(_ events: [Event], in context: ModelContext) -> Int {
+    let profiles = events.compactMap(RUserProfile.create(with:))
+    guard !profiles.isEmpty else { return 0 }
+
+    let publicKeys = Set(profiles.map(\.publicKey))
+    let descriptor = FetchDescriptor<RUserProfile>(
+      predicate: #Predicate { publicKeys.contains($0.publicKey) }
+    )
+    var cached = Dictionary(
+      ((try? context.fetch(descriptor)) ?? []).map { ($0.publicKey, $0) },
+      uniquingKeysWith: { first, _ in first }
+    )
+    var changedCount = 0
+
+    for profile in profiles {
+      guard let existing = cached[profile.publicKey] else {
+        context.insert(profile)
+        cached[profile.publicKey] = profile
+        changedCount += 1
+        continue
+      }
+      guard profile.createdAt >= existing.createdAt else { continue }
+      let isSameMetadata = profile.createdAt == existing.createdAt
+        && existing.name == profile.name
+        && existing.about == profile.about
+        && existing.picture == profile.picture
+        && existing.banner == profile.banner
+        && existing.lud06 == profile.lud06
+        && existing.lud16 == profile.lud16
+        && existing.nip05 == profile.nip05
+      guard !isSameMetadata else { continue }
+
+      existing.name = profile.name
+      existing.about = profile.about
+      existing.picture = profile.picture
+      existing.banner = profile.banner
+      existing.lud06 = profile.lud06
+      existing.lud16 = profile.lud16
+      if existing.nip05 != profile.nip05 {
+        existing.nip05 = profile.nip05
+        existing.resetNIP05Verification()
+      }
+      existing.createdAt = profile.createdAt
+      changedCount += 1
+    }
+    return changedCount
+  }
+
   static func createEmpty(withPublicKey publicKey: String) -> RUserProfile {
     return RUserProfile(publicKey: publicKey, createdAt: .distantPast)
   }

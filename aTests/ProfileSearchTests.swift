@@ -462,6 +462,38 @@ final class ProfileSearchTests: XCTestCase {
     XCTAssertEqual(profiles.first?.name, "Alice")
   }
 
+  func testStoredProfileEventsUpdateTheCacheOnlyWhenNewerOrDifferent() throws {
+    let schema = Schema([RUserProfile.self])
+    let container = try ModelContainer(
+      for: schema, configurations: [ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)]
+    )
+    let context = ModelContext(container)
+    let first = try metadataEvent(
+      id: "1", publicKey: alicePublicKey, createdAt: 100,
+      metadata: ["name": "Alice", "nip05": "alice@example.com"]
+    )
+    XCTAssertEqual(RUserProfile.apply([first], in: context), 1, "A missing profile is inserted")
+    XCTAssertEqual(RUserProfile.apply([first], in: context), 0, "The same event writes nothing")
+
+    let cached = try XCTUnwrap(context.fetch(FetchDescriptor<RUserProfile>()).first)
+    cached.nip05VerificationStatusRaw = NIP05VerificationStatus.verified.rawValue
+
+    let older = try metadataEvent(
+      id: "2", publicKey: alicePublicKey, createdAt: 90, metadata: ["name": "Old Alice"]
+    )
+    XCTAssertEqual(RUserProfile.apply([older], in: context), 0, "An older event changes nothing")
+    XCTAssertEqual(cached.name, "Alice")
+    XCTAssertEqual(cached.nip05VerificationStatus, .verified)
+
+    let newer = try metadataEvent(
+      id: "3", publicKey: alicePublicKey, createdAt: 110,
+      metadata: ["name": "Alice B", "nip05": "alice@other.example"]
+    )
+    XCTAssertEqual(RUserProfile.apply([newer], in: context), 1)
+    XCTAssertEqual(cached.name, "Alice B")
+    XCTAssertNotEqual(cached.nip05VerificationStatus, .verified, "A new identifier is verified again")
+  }
+
   func testBannerIsReadFromProfileMetadataAndTrimmed() throws {
     let withBanner = try JSONDecoder().decode(
       NostrProfileMetadata.self,
