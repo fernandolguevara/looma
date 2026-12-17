@@ -133,16 +133,18 @@ final class NostrEventStore: @unchecked Sendable {
     }
   }
 
-  /// The events whose id and signature verify, checked on every core.
+  /// The events whose id and signature verify, checked on every core. Events
+  /// the relay connections already verified only have their id recomputed.
   private static func verified(_ events: [Event]) -> [Event] {
+    let verifier = NostrEventVerifier.shared
     guard events.count > 1 else {
-      return events.filter { (try? NostrEventFactory.validateEventSignature($0)) != nil }
+      return events.filter { verifier.isValid($0) }
     }
     let valid = UnsafeMutableBufferPointer<Bool>.allocate(capacity: events.count)
     valid.initialize(repeating: false)
     defer { valid.deallocate() }
     DispatchQueue.concurrentPerform(iterations: events.count) { index in
-      valid[index] = (try? NostrEventFactory.validateEventSignature(events[index])) != nil
+      valid[index] = verifier.isValid(events[index])
     }
     return events.indices.compactMap { valid[$0] ? events[$0] : nil }
   }

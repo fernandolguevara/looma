@@ -124,6 +124,20 @@ enum NostrEventFactory {
     return event
   }
 
+  /// Whether the event's id is the hash of its content (NIP-01), without
+  /// checking the signature.
+  static func hasValidEventID(_ event: Event) -> Bool {
+    let serializableEvent = NostrSerializableEvent(
+      publicKey: event.publicKey,
+      createdAt: event.createdAt,
+      kind: event.kind,
+      tags: event.tags,
+      content: event.content
+    )
+    guard let serializedEvent = try? NostrCanonicalJSON.encode(serializableEvent) else { return false }
+    return hex_encode(Data(CryptoKit.SHA256.hash(data: serializedEvent))) == event.id
+  }
+
   static func validateEventSignature(_ event: Event) throws {
     let serializableEvent = NostrSerializableEvent(
       publicKey: event.publicKey,

@@ -884,6 +884,10 @@ final class NostrRelay: NSObject, @unchecked Sendable {
   /// The socket this relay owns. Events from any other socket, such as one
   /// retired by a reconnect, are ignored.
   var connection: (any RelayConnection)?
+  /// Frames are decoded and their events verified here, off the main thread.
+  private lazy var decodingQueue = DispatchQueue(
+    label: "nostr.relay.decode.\(urlString)", qos: .userInitiated
+  )
   var connected = false
   var isConnecting = false
   var shouldReconnect = false
@@ -1010,8 +1014,39 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     connectionID = UUID().uuidString
     logRelay("CONNECT")
 
-    connection = RelayTransport.shared.open(url, on: .main) { [weak self] socket, event in
-      self?.handleSocketEvent(event, from: socket)
+    connection = RelayTransport.shared.open(url, on: decodingQueue) { [weak self] socket, event in
+      self?.receive(event, from: socket)
+    }
+  }
+
+  /// Runs on `decodingQueue`. A text frame is decoded and, when it carries an
+  /// event, its id and signature are verified here; an event that does not
+  /// verify is dropped before any feed, lookup or page sees it. The result is
+  /// then handled on the main queue, waiting for it, so frames stay in order
+  /// (an event before its EOSE) and a busy main thread still slows the relay
+  /// down.
+  private func receive(_ event: RelaySocketEvent, from socket: any RelayConnection) {
+    guard case .frame(let frame) = event else {
+      DispatchQueue.main.sync { self.handleSocketEvent(event, from: socket) }
+      return
+    }
+    var message: RelayMessage?
+    if case .text(let text) = frame {
+      message = try? RelayMessage(text: text)
+    }
+    if case .event(_, let nostrEvent)? = message, !NostrEventVerifier.shared.isValid(nostrEvent) {
+      message = nil
+    }
+    DispatchQueue.main.sync { self.handleDecodedFrame(message, from: socket) }
+  }
+
+  /// A frame from the socket, already decoded and verified off the main
+  /// thread; nil when it was not a message or its event did not verify.
+  func handleDecodedFrame(_ message: RelayMessage?, from socket: any RelayConnection) {
+    guard owns(socket) else { return }
+    reconnectBackoff.recordHealthyConnection()
+    if let message {
+      parse(message)
     }
   }
 
@@ -2753,9 +2788,10 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     connection === socket
   }
 
-  /// Every event of this relay's socket arrives here, on the main queue.
-  /// Events from a socket the relay no longer owns are ignored: a retired
-  /// connection must not change the state of the next one.
+  /// Every lifecycle event of this relay's socket arrives here, on the main
+  /// queue; frames arrive decoded through `handleDecodedFrame`. Events from a
+  /// socket the relay no longer owns are ignored: a retired connection must not
+  /// change the state of the next one.
   func handleSocketEvent(_ event: RelaySocketEvent, from socket: any RelayConnection) {
     guard owns(socket) else { return }
 
@@ -3269,8 +3305,8 @@ final class NostrRelay: NSObject, @unchecked Sendable {
   func parse(_ message: RelayMessage) {
     switch message {
     case .event(let id, let event):
-      // Every event also goes to the device's event store, verified and
-      // written in batches off the main thread.
+      // Every event also goes to the device's event store, written in
+      // batches off the main thread. Events reach `parse` already verified.
       RelayEventIngester.shared.submit(event)
       if event.kind == .textNote,
         !TextNoteFeedPolicy.accepts(content: event.content)
@@ -3321,7 +3357,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
 
       switch event.kind {
       case .setMetadata:
-        guard (try? NostrEventFactory.validateEventSignature(event)) != nil else { return }
+        // Verified with every other event before parsing (`receive`).
         guard NostrEventIngestionGate.shared.claim(event.id) else { return }
         enqueueProfileEvent(event)
 

@@ -217,4 +217,25 @@ final class NostrEventStoreTests: XCTestCase {
     let stored = try await store.events(matching: StoreFilter())
     XCTAssertEqual(Set(stored.map(\.id)), [note.id, reaction.id])
   }
+
+  func testVerifierRemembersSignaturesButStillChecksTheContent() throws {
+    let verifier = NostrEventVerifier()
+    let note = try event(alice, kind: 1, content: "signed", at: 100)
+
+    XCTAssertTrue(verifier.isValid(note))
+    XCTAssertTrue(verifier.isValid(note), "A known id and signature is still valid")
+
+    // Same id and signature as a verified event, different content.
+    var json = try XCTUnwrap(
+      JSONSerialization.jsonObject(with: JSONEncoder().encode(note)) as? [String: Any]
+    )
+    json["content"] = "changed"
+    let changed = try JSONDecoder().decode(Event.self, from: JSONSerialization.data(withJSONObject: json))
+    XCTAssertFalse(verifier.isValid(changed))
+
+    json["content"] = "signed"
+    json["sig"] = String(repeating: "0", count: 128)
+    let forged = try JSONDecoder().decode(Event.self, from: JSONSerialization.data(withJSONObject: json))
+    XCTAssertFalse(verifier.isValid(forged))
+  }
 }

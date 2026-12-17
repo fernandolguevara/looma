@@ -1231,9 +1231,7 @@ private final class NostrOneShotRequest: @unchecked Sendable {
       guard let relayMessage = try? RelayMessage(text: text) else { return }
       switch relayMessage {
       case .event(let eventSubscriptionID, let event):
-        if eventSubscriptionID == subscriptionID,
-          (try? NostrEventFactory.validateEventSignature(event)) != nil
-        {
+        if eventSubscriptionID == subscriptionID, NostrEventVerifier.shared.isValid(event) {
           eventsByID[event.id] = event
         }
       case .other(let values):
