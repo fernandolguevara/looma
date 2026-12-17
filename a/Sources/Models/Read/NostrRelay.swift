@@ -140,10 +140,11 @@ actor RelayPersistenceActor {
     var insertedZapReceiptCount = 0
     var insertedFollowCount = 0
 
-    for data in batch.profileEvents {
-      guard let event = try? decoder.decode(Event.self, from: data) else { continue }
-      didPersistProfiles = upsertProfileEvent(event, profileCache: &profileCache)
-        || didPersistProfiles
+    // Every profile write uses the one rule `RUserProfile.apply` follows, as
+    // the search and the event store's profiles do.
+    let profileEvents = batch.profileEvents.compactMap { try? decoder.decode(Event.self, from: $0) }
+    if RUserProfile.apply(profileEvents, in: modelContext) > 0 {
+      didPersistProfiles = true
     }
 
     // Reactions are kept by the event store like every relay event; here
@@ -245,59 +246,6 @@ actor RelayPersistenceActor {
         errorDescription: error.localizedDescription
       )
     }
-  }
-
-  private func upsertProfileEvent(
-    _ event: Event,
-    profileCache: inout [String: RUserProfile]
-  ) -> Bool {
-    guard let data = event.content.data(using: .utf8),
-      let metadata = try? JSONDecoder().decode(NostrProfileMetadata.self, from: data)
-    else {
-      return false
-    }
-
-    let profile = profileForMetadataPublicKey(
-      event.publicKey,
-      profileCache: &profileCache
-    )
-    let eventDate = Date(timeIntervalSince1970: Double(event.createdAt.timestamp))
-    let isPlaceholder = profile.createdAt == .distantPast
-    guard isPlaceholder || eventDate >= profile.createdAt else { return false }
-
-    let nextName = metadata.preferredName
-    let nextAbout = metadata.about ?? ""
-    let nextPicture = metadata.picture ?? ""
-    let nextBanner = metadata.normalizedBanner
-    let nextNIP05 = metadata.normalizedNIP05
-    let nextLUD06 = metadata.normalizedLUD06
-    let nextLUD16 = metadata.normalizedLUD16
-    let metadataChanged =
-      isPlaceholder
-      || profile.name != nextName
-      || profile.about != nextAbout
-      || profile.picture != nextPicture
-      || profile.banner != nextBanner
-      || profile.nip05 != nextNIP05
-      || profile.lud06 != nextLUD06
-      || profile.lud16 != nextLUD16
-
-    guard metadataChanged || eventDate > profile.createdAt else { return false }
-
-    let shouldResetNIP05 = profile.nip05 != nextNIP05
-
-    profile.name = nextName
-    profile.about = nextAbout
-    profile.picture = nextPicture
-    profile.banner = nextBanner
-    profile.nip05 = nextNIP05
-    profile.lud06 = nextLUD06
-    profile.lud16 = nextLUD16
-    if shouldResetNIP05 {
-      profile.resetNIP05Verification()
-    }
-    profile.createdAt = eventDate
-    return metadataChanged
   }
 
   private func insertZapReceipt(_ receipt: ValidatedZapReceipt) -> RZapReceipt? {
@@ -427,23 +375,6 @@ actor RelayPersistenceActor {
     }
 
     return nil
-  }
-
-  private func profileForMetadataPublicKey(
-    _ publicKey: String,
-    profileCache: inout [String: RUserProfile]
-  ) -> RUserProfile {
-    if let existing = existingProfileForPublicKey(
-      publicKey,
-      profileCache: &profileCache
-    ) {
-      return existing
-    }
-
-    let profile = RUserProfile.createEmpty(withPublicKey: publicKey)
-    modelContext.insert(profile)
-    profileCache[publicKey] = profile
-    return profile
   }
 
   private func pruneStoredFollowNotifications() {

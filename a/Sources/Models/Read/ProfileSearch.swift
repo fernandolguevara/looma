@@ -332,7 +332,7 @@ final class NostrProfileSearchRepository: ProfileSearchRepositoryProtocol {
 
         guard isComplete else { return }
         let profiles = Self.process(events: mergedEvents, mode: mode, limit: query.limit)
-        self.persist(profiles)
+        self.persist(mergedEvents, for: profiles)
         completion(profiles)
       }
       state.requests.append((relay, subscriptionID))
@@ -394,44 +394,17 @@ final class NostrProfileSearchRepository: ProfileSearchRepositoryProtocol {
     profile.matches(text: query)
   }
 
-  private func persist(_ profiles: [ProfileSearchProfile]) {
-    guard !profiles.isEmpty else { return }
+  /// Writes the profiles found into the profile cache from their kind 0
+  /// events, by the one rule every profile write follows (`RUserProfile.apply`).
+  private func persist(_ events: [Event], for profiles: [ProfileSearchProfile]) {
+    let keys = Set(profiles.map { $0.publicKey.lowercased() })
+    let metadata = events.filter {
+      $0.kind.integerValue == 0 && keys.contains($0.publicKey.lowercased())
+    }
+    guard !metadata.isEmpty else { return }
 
     let context = ModelContext(nostrData.modelContainer)
-    for profile in profiles {
-      let publicKey = profile.publicKey
-      var descriptor = FetchDescriptor<RUserProfile>(
-        predicate: #Predicate { $0.publicKey == publicKey }
-      )
-      descriptor.fetchLimit = 1
-
-      if let cached = try? context.fetch(descriptor).first {
-        guard cached.createdAt <= profile.createdAt else { continue }
-        let nip05Changed = cached.nip05 != profile.nip05
-        cached.name = profile.name
-        cached.about = profile.about
-        cached.picture = profile.picture
-        cached.banner = profile.banner
-        cached.nip05 = profile.nip05
-        cached.createdAt = profile.createdAt
-        if nip05Changed {
-          cached.resetNIP05Verification()
-        }
-      } else {
-        context.insert(
-          RUserProfile(
-            publicKey: profile.publicKey,
-            name: profile.name,
-            about: profile.about,
-            picture: profile.picture,
-            banner: profile.banner,
-            createdAt: profile.createdAt,
-            nip05: profile.nip05
-          )
-        )
-      }
-    }
-
+    guard RUserProfile.apply(metadata, in: context) > 0 else { return }
     do {
       try context.save()
     } catch {
