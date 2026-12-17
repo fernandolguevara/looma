@@ -38,11 +38,12 @@
   NIP-65 write relays only when External Relay Reads allows it (setting off,
   a stored account's own profile, or approval on that profile screen). Crew
   routing is exempt, as described under Circle of Trust and relay privacy.
-- Notes and reposts are stored only in the event store. SwiftData's
-  `RTextNote` and `RRepost` rows are no longer written; the rows cached before
-  the store existed are read as older history until local-relay stage 7
-  removes them. Wipe Local Data also empties the event store: the relays stay
-  disconnected until it is empty, and ids seen before can be stored again.
+- Notes and reposts are stored only in the event store. SwiftData no longer
+  has models for them: the rows it cached before the store existed carried no
+  signatures, so they could not be moved into the store and were dropped
+  (local-relay stage 7); relays serve those notes again when a screen asks.
+  Wipe Local Data also empties the event store: the relays stay disconnected
+  until it is empty, and ids seen before can be stored again.
 - A bare kind `6` repost is retained as a typed unresolved row instead of being
   discarded when its original note is absent. A repost whose `e` tag has no
   author (`p` tag) cannot become a reference row; its note is looked up on the
@@ -79,17 +80,13 @@
   that verify. A repost's embedded note is stored with it when its
   signature verifies.
 - A repost's embedded note is used only when its id and signature verify
-  (`RRepost.embeddedTextNoteEvent`); the relay connection checks it off the
+  (`NIP18.embeddedTextNoteEvent`); the relay connection checks it off the
   main thread with the repost. Otherwise the repost stays a reference and the
   note is read from the store or looked up, wherever the row comes from.
 - A cached feed page (`HomeFeedController.cachedItems`) reads verified notes
   and reposts from the event store (`FeedStoreReader`), narrowed in SQL by
-  author, reposted author (`p` tag) and hashtag, and merges them by id with
-  SwiftData rows from the same span of time; the store's copy wins and both
-  are judged by the same scope rules. When the store fills the page,
-  SwiftData is read only between the page's oldest row and its cutoff, so a
-  row only SwiftData holds is never skipped; otherwise SwiftData also
-  supplies history from before the store existed.
+  author, reposted author (`p` tag) and hashtag, judged by the same scope
+  rules as rows from the relays.
 - New feed rows come from the store, not from SwiftData: the controller
   observes what each ingester write added. An event newer than the top row
   joins the new-posts counter when the live subscription delivered it (it is
@@ -100,7 +97,7 @@
   (`NostrData.observeResolvedReposts`), whichever source the row came from.
 - Repost and reply counts, and whether the selected key reposted or answered,
   come from the event store (`EventEngagementReader`) on Home cards and
-  thread cards, merged with older rows only SwiftData holds. A repost counts
+  thread cards, with replies the thread cache still holds. A repost counts
   for the note its first `e` tag names, a reply for the note it answers
   directly. A card reads again only when the store adds a repost or reply
   that points at it, and reads asynchronously.
@@ -113,10 +110,9 @@
   (`NostrData.storeAcceptedEvent`). A repost or reaction shows before any
   relay answers, but if every relay refuses it, nothing of it stays in the
   store.
-- Every other read of stored notes and reposts asks the event store first
-  and SwiftData only for history from before the store existed: note lookups
-  (quotes, a repost's original, whether a repost's note is already on the
-  device), a thread's focused note and reply summaries, the key's own notes
+- Every other read of stored notes and reposts asks the event store: note
+  lookups (quotes, a repost's original, whether a repost's note is already on
+  the device), a thread's focused note and reply summaries, the key's own notes
   for notifications, recent notes for profile search, hashtag suggestions
   (read from the store's tag index) and the keys protected from profile cache
   pruning. Reads that need only ids, keys or tags

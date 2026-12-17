@@ -275,48 +275,6 @@ struct ThreadItem: Identifiable, Hashable, Sendable {
     guard let parsed = ThreadProtocolStrategies.parse(event) else { return nil }
     self = parsed
   }
-
-  init(textNote: RTextNote) {
-    let reference = ThreadReference.event(
-      id: textNote.eventId,
-      kind: 1,
-      publicKey: textNote.publicKey,
-      relayHints: []
-    )
-    let rootReference = textNote.rootEventId.isEmpty
-      ? reference
-      : ThreadReference.event(
-        id: textNote.rootEventId,
-        kind: 1,
-        publicKey: nil,
-        relayHints: []
-      )
-    let parentReference = textNote.replyEventId.isEmpty
-      ? nil
-      : ThreadReference.event(
-        id: textNote.replyEventId,
-        kind: 1,
-        publicKey: nil,
-        relayHints: []
-      )
-
-    self.init(
-      id: textNote.eventId,
-      reference: reference,
-      root: rootReference,
-      parent: parentReference,
-      commentProtocol: .nip10,
-      publicKey: textNote.publicKey,
-      kind: 1,
-      createdAt: textNote.createdAt,
-      content: textNote.content,
-      tags: textNote.taggedHashtags.map { NostrTag(id: "t", values: [$0]) },
-      participantPublicKeys: [],
-      isSensitiveContent: textNote.isSensitiveContent,
-      sensitiveContentReason: textNote.sensitiveContentReason,
-      rawEventJSON: nil
-    )
-  }
 }
 
 /// What a feed row says about the conversation its note belongs to: the note it
@@ -998,18 +956,7 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
     }
 
     // Any event the app has seen and verified, from the feed or elsewhere.
-    if let item = NostrEventStore.shared.eventNow(id: eventID).flatMap(ThreadItem.init(event:)) {
-      return item
-    }
-
-    // A note cached before the event store existed.
-    guard target.focused.nostrKind == 1 else { return nil }
-    let context = ModelContext(nostrData.modelContainer)
-    var descriptor = FetchDescriptor<RTextNote>(
-      predicate: #Predicate { $0.eventId == eventID }
-    )
-    descriptor.fetchLimit = 1
-    return (try? context.fetch(descriptor).first).map(ThreadItem.init(textNote:))
+    return NostrEventStore.shared.eventNow(id: eventID).flatMap(ThreadItem.init(event:))
   }
 
   func cachedReplies(for target: ThreadTarget, limit: Int) -> [ThreadItem] {
@@ -1021,17 +968,6 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
     )
     descriptor.fetchLimit = max(1, limit)
     var items = ((try? context.fetch(descriptor)) ?? []).compactMap { $0.threadItem() }
-
-    if target.commentProtocol == .nip10,
-      let parentEventID = target.focused.eventID
-    {
-      var noteDescriptor = FetchDescriptor<RTextNote>(
-        predicate: #Predicate { $0.replyEventId == parentEventID },
-        sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
-      )
-      noteDescriptor.fetchLimit = max(1, limit)
-      items.append(contentsOf: ((try? context.fetch(noteDescriptor)) ?? []).map(ThreadItem.init))
-    }
 
     // Replies the app received anywhere (feed, profiles, other threads), by
     // the same tag a relay would be asked for.
@@ -1082,26 +1018,6 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
         .filter { $0.commentProtocol == .nip10 }
         .compactMap { $0.reference.eventID }
     )
-    if !noteParentIDs.isEmpty {
-      var noteDescriptor = FetchDescriptor<RTextNote>(
-        predicate: #Predicate { noteParentIDs.contains($0.replyEventId) },
-        sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
-      )
-      noteDescriptor.fetchLimit = Self.maximumSummarizedReplies
-      for note in (try? context.fetch(noteDescriptor)) ?? [] {
-        stored.append(
-          ThreadStoredReply(
-            parentKey: "e:\(note.replyEventId)",
-            reply: ThreadReplyStub(
-              id: note.eventId,
-              publicKey: note.publicKey,
-              createdAt: note.createdAt
-            )
-          )
-        )
-      }
-    }
-
     // Direct replies the event store holds; the same reply from both stores
     // counts once.
     if !noteParentIDs.isEmpty {
@@ -1111,7 +1027,7 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
         limit: Self.maximumSummarizedReplies
       ))
       for note in storedReplies {
-        let parentID = RTextNote.replyTargets(from: note).reply
+        let parentID = NIP10.replyTargets(from: note).reply
         guard noteParentIDs.contains(parentID) else { continue }
         stored.append(
           ThreadStoredReply(

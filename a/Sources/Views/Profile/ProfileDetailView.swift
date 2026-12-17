@@ -157,7 +157,6 @@ struct ProfileDetailView: View {
     // FETCH
     .task(id: publicKey) {
       profileFeedController.configure(
-        modelContainer: nostrData.modelContainer,
         nostrData: nostrData,
         allowsExternalRelayReads: externalRelayReadsAllowed
       )

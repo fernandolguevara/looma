@@ -496,27 +496,8 @@ actor ProfileCacheMaintenance {
       protectedKeys.insert(message.recipientPublicKey)
     }
 
-    var noteDescriptor = FetchDescriptor<RTextNote>(
-      sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
-    )
-    noteDescriptor.fetchLimit = 2_000
-    protectedKeys.formUnion(
-      try modelContext.fetch(noteDescriptor)
-        .filter { TextNoteFeedPolicy.accepts(content: $0.content) }
-        .map(\.publicKey)
-    )
-
-    var repostDescriptor = FetchDescriptor<RRepost>(
-      sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
-    )
-    repostDescriptor.fetchLimit = 1_000
-    for repost in try modelContext.fetch(repostDescriptor) {
-      protectedKeys.insert(repost.publicKey)
-      protectedKeys.insert(repost.targetPublicKey)
-    }
-
-    // The same from the event store: authors of its newest notes and reposts,
-    // and the authors those reposts point at.
+    // Authors of the event store's newest notes and reposts, and the authors
+    // those reposts point at.
     let store = NostrEventStore.shared
     protectedKeys.formUnion(store.recentEventSummariesNow(kinds: [1], limit: 2_000).map(\.pubkey))
     protectedKeys.formUnion(store.recentEventSummariesNow(kinds: [6], limit: 1_000).map(\.pubkey))

@@ -395,17 +395,13 @@ struct ContentSafetyTests {
     ) == .display)
   }
 
-  @Test func warningPolicyMatchesFreshCachedThreadAndEventPresentations() throws {
+  @Test func warningPolicyMatchesThreadAndEventPresentations() throws {
     let draft = NIP01.textNote(content: "Test post", isSensitive: true, sensitiveReason: "Spoilers")
     let event = try PostEventContent(privateKeyHex: privateKeyHex, draft: draft).event
     let fresh = FeedItem(textNoteEvent: event)
-    let cached = FeedItem(textNote: RTextNote(
-      eventId: event.id, publicKey: event.publicKey, content: event.content,
-      createdAt: Date(), isSensitiveContent: true, sensitiveContentReason: "Spoilers"
-    ))
     let thread = ThreadProtocolStrategies.contentWarning(from: fresh.tags)
     #expect(thread.reason == "Spoilers")
-    for item in [fresh, cached] {
+    for item in [fresh] {
       let model = EventViewModel(feedItem: item)
       #expect(model.contentPresentation(hideGeneralWarnings: true) == .sensitiveUnavailable)
       #expect(model.contentPresentation(hideGeneralWarnings: false) == .display)
@@ -417,7 +413,7 @@ struct ContentSafetyTests {
     }
   }
 
-  @Test func cachedWarningSummaryPreservesTheMostRestrictiveWarning() throws {
+  @Test func warningSummaryPreservesTheMostRestrictiveWarning() throws {
     for restriction in ["nudity", "", "Unrecognized warning"] {
       let draft = NostrWriteEventDraft(
         kind: .textNote,
@@ -429,14 +425,9 @@ struct ContentSafetyTests {
       )
       let event = try PostEventContent(privateKeyHex: privateKeyHex, draft: draft).event
       let fresh = FeedItem(textNoteEvent: event)
-      let cached = FeedItem(textNote: RTextNote(
-        eventId: event.id, publicKey: event.publicKey, content: event.content,
-        createdAt: Date(), isSensitiveContent: fresh.isSensitiveContent,
-        sensitiveContentReason: fresh.sensitiveContentReason
-      ))
       #expect(fresh.sensitiveContentReason == restriction)
       #expect(ThreadProtocolStrategies.contentWarning(from: fresh.tags).reason == restriction)
-      for item in [fresh, cached] {
+      for item in [fresh] {
         let model = EventViewModel(feedItem: item)
         #expect(model.contentPresentation(hideGeneralWarnings: false) == .sensitiveUnavailable)
         #expect(!model.canRevealContentWarning)
@@ -477,7 +468,7 @@ struct ContentSafetyTests {
     #expect(components.queryItems == nil)
   }
 
-  @Test func nsfwFilteringCoversFreshAndPreviouslyCachedPosts() throws {
+  @Test func nsfwFilteringCoversUnmarkedPosts() throws {
     let draft = NostrWriteEventDraft(
       kind: .textNote,
       tags: [EventTag(id: "t", otherInformation: "NSFW")],
@@ -486,17 +477,6 @@ struct ContentSafetyTests {
     )
     let event = try PostEventContent(privateKeyHex: privateKeyHex, draft: draft).event
     #expect(FeedItem(textNoteEvent: event).isSensitiveContent)
-
-    // A row SwiftData cached before the event store, stored unmarked.
-    let cachedNote = RTextNote(
-      eventId: event.id,
-      publicKey: event.publicKey,
-      content: event.content,
-      createdAt: Date(),
-      isSensitiveContent: false,
-      taggedHashtagsText: "nsfw"
-    )
-    #expect(FeedItem(textNote: cachedNote).isSensitiveContent)
   }
 
   @Test func bundledLegalDocumentsAreCompleteAndUseSecurePublicURLs() throws {

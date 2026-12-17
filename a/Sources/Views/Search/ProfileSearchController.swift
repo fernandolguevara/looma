@@ -546,28 +546,10 @@ final class ProfileSearchController {
     watcherTerms: [String],
     in modelContext: ModelContext
   ) -> PostSignals {
-    var noteDescriptor = FetchDescriptor<RTextNote>(
-      sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
-    )
-    noteDescriptor.fetchLimit = 220
-    // The newest notes: the event store's, plus older ones only SwiftData holds.
-    let storedNotes = NostrEventStore.shared
+    // The event store's newest notes.
+    let notes = NostrEventStore.shared
       .eventsNow(matching: StoreFilter(kinds: [1], limit: 220))
       .map { RecentNote(eventID: $0.id, publicKey: $0.publicKey, content: $0.content, createdAt: Int64($0.createdAt.timestamp)) }
-    let storedIDs = Set(storedNotes.map(\.eventID))
-    let legacyNotes = ((try? modelContext.fetch(noteDescriptor)) ?? [])
-      .filter { !storedIDs.contains($0.eventId) }
-      .map {
-        RecentNote(
-          eventID: $0.eventId,
-          publicKey: $0.publicKey,
-          content: $0.content,
-          createdAt: Int64($0.createdAt.timeIntervalSince1970)
-        )
-      }
-    let notes = (storedNotes + legacyNotes)
-      .sorted { $0.createdAt > $1.createdAt }
-      .prefix(220)
 
     var likeScoresByEventID: [String: Int] = [:]
     var reactionDescriptor = FetchDescriptor<RReaction>(

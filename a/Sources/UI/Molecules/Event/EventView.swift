@@ -3209,11 +3209,9 @@ struct EventActionBar: View {
 
   @Query private var reactions: [RReaction]
   @Query private var zapReceipts: [RZapReceipt]
-  @Query private var reposts: [RRepost]
-  @Query private var comments: [RTextNote]
   @Query private var cachedThreadReplies: [RThreadEvent]
-  /// Reposts and replies from the event store; the queries above only add
-  /// older rows SwiftData still holds.
+  /// Reposts and replies from the event store; the thread cache above only
+  /// adds replies SwiftData still holds.
   @StateObject private var storedEngagement = StoredEngagementModel()
 
   @State private var isPublishingReaction = false
@@ -3250,25 +3248,6 @@ struct EventActionBar: View {
     )
     zapDescriptor.fetchLimit = 200
     _zapReceipts = Query(zapDescriptor)
-
-    let repostedEventID = event.id
-    var repostDescriptor = FetchDescriptor<RRepost>(
-      predicate: #Predicate { $0.targetEventId == repostedEventID },
-      sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
-    )
-    repostDescriptor.fetchLimit = 100
-    _reposts = Query(repostDescriptor)
-
-    let commentedEventID = event.id
-    var commentsDescriptor = FetchDescriptor<RTextNote>(
-      predicate: #Predicate { note in
-        note.eventId != commentedEventID
-          && note.replyEventId == commentedEventID
-      },
-      sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
-    )
-    commentsDescriptor.fetchLimit = 120
-    _comments = Query(commentsDescriptor)
 
     let parentKey = event.threadTarget.focused.canonicalKey
     var threadRepliesDescriptor = FetchDescriptor<RThreadEvent>(
@@ -3314,9 +3293,7 @@ struct EventActionBar: View {
 
   private var isReposted: Bool {
     guard let selectedPublicKeyHex else { return false }
-    return reposts.contains {
-      $0.targetEventId == event.id && $0.publicKey == selectedPublicKeyHex
-    } || storedEngagement.engagement.reposterPublicKeys(of: event.id)
+    return storedEngagement.engagement.reposterPublicKeys(of: event.id)
       .contains(selectedPublicKeyHex.lowercased())
   }
 
@@ -3327,9 +3304,7 @@ struct EventActionBar: View {
   private var isCommentedByCurrentUser: Bool {
     guard let selectedPublicKeyHex else { return false }
     let key = selectedPublicKeyHex.lowercased()
-    if comments.contains(where: { $0.publicKey.lowercased() == key })
-      || storedEngagement.engagement.hasReply(to: event.id, by: key)
-    {
+    if storedEngagement.engagement.hasReply(to: event.id, by: key) {
       return true
     }
     return cachedThreadReplies.contains {
@@ -3360,15 +3335,13 @@ struct EventActionBar: View {
   }
 
   private var commentCount: Int {
-    var commentIDs = Set(comments.map(\.eventId))
-    commentIDs.formUnion(cachedThreadReplies.map(\.eventId))
+    var commentIDs = Set(cachedThreadReplies.map(\.eventId))
     commentIDs.formUnion(storedEngagement.engagement.replyIDs(to: event.id))
     return commentIDs.count
   }
 
   private var repostCount: Int {
-    var keys = Set(reposts.map { $0.publicKey.lowercased() })
-    keys.formUnion(storedEngagement.engagement.reposterPublicKeys(of: event.id))
+    var keys = storedEngagement.engagement.reposterPublicKeys(of: event.id)
     if let selectedPublicKeyHex, pendingRepostEventID != nil {
       keys.insert(selectedPublicKeyHex.lowercased())
     }
@@ -6002,10 +5975,6 @@ final class EventRenderCache: @unchecked Sendable {
         _ = self.rendered(id: input.id, content: input.content, tags: input.tags)
       }
     }
-  }
-
-  func rendered(for textNote: RTextNote) -> EventPresentationModel {
-    rendered(id: textNote.eventId, content: textNote.content)
   }
 
   func rendered(for event: EventViewModel) -> EventPresentationModel {

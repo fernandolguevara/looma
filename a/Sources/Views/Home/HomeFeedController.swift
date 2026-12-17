@@ -3,7 +3,6 @@
 import Combine
 import Foundation
 import NostrKit
-import SwiftData
 
 enum FeedOlderPageState: Equatable {
   case available
@@ -177,7 +176,8 @@ struct HomeFeedSectionPreviews<Item> {
 
 @MainActor
 final class HomeFeedController: ObservableObject {
-  private(set) var modelContainer: ModelContainer?
+  /// Set once by `configure`; nothing reads the store or the relays before.
+  private var isConfigured = false
   private(set) weak var nostrData: NostrData?
 
   @Published private(set) var visibleItems: [FeedItem] = []
@@ -305,14 +305,13 @@ final class HomeFeedController: ObservableObject {
   /// Nothing loads before this call, so every request carries the owner's
   /// External Relay Reads permission from the start.
   func configure(
-    modelContainer: ModelContainer,
     nostrData: NostrData,
     allowsExternalRelayReads: Bool
   ) {
     self.allowsExternalRelayReads = allowsExternalRelayReads
-    guard self.modelContainer == nil else { return }
+    guard !isConfigured else { return }
 
-    self.modelContainer = modelContainer
+    isConfigured = true
     self.nostrData = nostrData
     storeObserverID = ingester.observeStoredEvents { [weak self] events in
       self?.receiveStoredEvents(events)
@@ -524,9 +523,8 @@ final class HomeFeedController: ObservableObject {
   }
 
   private func savedFirstPage(for target: FeedScope) -> [FeedItem] {
-    guard let modelContainer else { return [] }
+    guard isConfigured else { return [] }
     return Self.cachedItems(
-      in: modelContainer,
       scope: target,
       through: Date().addingTimeInterval(TextNoteFeedPolicy.maximumFutureSkew),
       limit: initialPageSize,
@@ -1189,9 +1187,9 @@ final class HomeFeedController: ObservableObject {
     crewGap = (authors, floor)
     let gapScope = FeedScope.crew(pubkeys: authors)
     let generation = feedGeneration
-    if let modelContainer {
+    if isConfigured {
       let stored = Self.cachedItems(
-        in: modelContainer, scope: gapScope,
+        scope: gapScope,
         through: Date().addingTimeInterval(TextNoteFeedPolicy.maximumFutureSkew),
         limit: relayFetchPageSize * Self.maximumCrewGapPages,
         fetchLimit: Self.fetchLimit(forPageSize: relayFetchPageSize * Self.maximumCrewGapPages, scope: gapScope),
@@ -1342,40 +1340,20 @@ final class HomeFeedController: ObservableObject {
     )
   }
 
-  /// The waiting posts the counter shows, read back from the cache with the
-  /// same scope rules as every other cached row.
+  /// The waiting posts the counter shows, read back from the event store with
+  /// the same scope rules as every other stored row.
   private func cachedPendingNewerItems() -> [FeedItem] {
-    guard let modelContainer, !pendingNewerIds.isEmpty else { return [] }
-    return Self.cachedItems(in: modelContainer, scope: scope, ids: pendingNewerIds, store: store)
+    guard isConfigured, !pendingNewerIds.isEmpty else { return [] }
+    return Self.cachedItems(scope: scope, ids: pendingNewerIds, store: store)
   }
 
   static func cachedItems(
-    in modelContainer: ModelContainer,
     scope: FeedScope,
     ids: Set<String>,
     store: NostrEventStore = .shared
   ) -> [FeedItem] {
     guard !ids.isEmpty else { return [] }
-    // The event store first; SwiftData only for ids the store does not hold.
-    let stored = FeedStoreReader.items(ids: ids, store: store)
-    let missingIDs = ids.subtracting(stored.map(\.id))
-    guard !missingIDs.isEmpty else {
-      return stored
-        .filter { scope.accepts($0) && scope.textNoteFeedScope.matches($0) }
-        .sorted(by: Self.sortNewestFirst)
-    }
-    let context = ModelContext(modelContainer)
-    let notes = (try? context.fetch(
-      FetchDescriptor<RTextNote>(predicate: #Predicate { ids.contains($0.eventId) })
-    )) ?? []
-    let reposts = (try? context.fetch(
-      FetchDescriptor<RRepost>(predicate: #Predicate { ids.contains($0.eventId) })
-    )) ?? []
-
-    return Self.uniqued(
-      stored + notes.map(FeedItem.init(textNote:)) + reposts.compactMap(FeedItem.init(repost:))
-    )
-      .filter { ids.contains($0.id) }
+    return FeedStoreReader.items(ids: ids, store: store)
       .filter { scope.accepts($0) && scope.textNoteFeedScope.matches($0) }
       .sorted(by: Self.sortNewestFirst)
   }
@@ -1385,12 +1363,11 @@ final class HomeFeedController: ObservableObject {
     limit: Int,
     excludingVisible: Bool = true
   ) -> [FeedItem] {
-    guard let modelContainer else { return [] }
+    guard isConfigured else { return [] }
 
     let futureCutoff = Date().addingTimeInterval(TextNoteFeedPolicy.maximumFutureSkew)
     let cutoff = date.map { min($0, futureCutoff) } ?? futureCutoff
     return Self.cachedItems(
-      in: modelContainer,
       scope: scope,
       through: cutoff,
       limit: limit,
@@ -1400,14 +1377,9 @@ final class HomeFeedController: ObservableObject {
     )
   }
 
-  /// A cached page: verified rows from the event store, merged by id with
-  /// SwiftData rows from the same span of time and judged by the same scope
-  /// rules. When the store fills the page, SwiftData is read only between the
-  /// page's oldest row and the cutoff, so a row only SwiftData holds is never
-  /// skipped; when it cannot, SwiftData also supplies the older history from
-  /// before the store existed.
+  /// A cached page: verified rows from the event store, judged by the same
+  /// scope rules as rows from the relays.
   static func cachedItems(
-    in modelContainer: ModelContainer,
     scope: FeedScope,
     through cutoff: Date,
     limit: Int,
@@ -1415,73 +1387,18 @@ final class HomeFeedController: ObservableObject {
     excluding excludedIDs: Set<String> = [],
     store: NostrEventStore = .shared
   ) -> [FeedItem] {
-    func page(_ items: [FeedItem]) -> [FeedItem] {
-      // Merged by id before sorting, so the store's row wins over the
-      // SwiftData copy of the same event.
-      Self.uniqued(items).sorted(by: Self.sortNewestFirst)
-        .filter { scope.accepts($0) }
-        .filter { !excludedIDs.contains($0.id) }
-        .filter { scope.textNoteFeedScope.matches($0) }
-        .prefix(limit)
-        .map { $0 }
-    }
-
     let stored = FeedStoreReader.items(
       scope: scope,
       through: cutoff,
       limit: scope.includesReplies ? limit + excludedIDs.count : fetchLimit,
       store: store
     )
-    let storedPage = page(stored)
-    let floor: Date = storedPage.count >= limit
-      ? storedPage.last.map { Date(timeIntervalSince1970: TimeInterval($0.createdAtTimestamp)) }
-        ?? .distantPast
-      : .distantPast
-
-    let context = ModelContext(modelContainer)
-    let notes: [RTextNote]
-    let reposts: [RRepost]
-
-    if case .profile(let publicKey) = scope {
-      let targetPublicKey = publicKey
-      var noteDescriptor = FetchDescriptor<RTextNote>(
-        predicate: #Predicate {
-          $0.createdAt <= cutoff && $0.createdAt >= floor && $0.publicKey == targetPublicKey
-        },
-        sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
-      )
-      noteDescriptor.fetchLimit = limit
-
-      var repostDescriptor = FetchDescriptor<RRepost>(
-        predicate: #Predicate {
-          $0.createdAt <= cutoff && $0.createdAt >= floor && $0.publicKey == targetPublicKey
-        },
-        sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
-      )
-      repostDescriptor.fetchLimit = limit
-
-      notes = (try? context.fetch(noteDescriptor)) ?? []
-      reposts = (try? context.fetch(repostDescriptor)) ?? []
-    } else {
-      var noteDescriptor = FetchDescriptor<RTextNote>(
-        predicate: #Predicate { $0.createdAt <= cutoff && $0.createdAt >= floor },
-        sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
-      )
-      noteDescriptor.fetchLimit = fetchLimit
-
-      var repostDescriptor = FetchDescriptor<RRepost>(
-        predicate: #Predicate { $0.createdAt <= cutoff && $0.createdAt >= floor },
-        sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
-      )
-      repostDescriptor.fetchLimit = fetchLimit
-
-      notes = (try? context.fetch(noteDescriptor)) ?? []
-      reposts = (try? context.fetch(repostDescriptor)) ?? []
-    }
-
-    return page(
-      stored + notes.map(FeedItem.init(textNote:)) + reposts.compactMap(FeedItem.init(repost:))
-    )
+    return Self.uniqued(stored).sorted(by: Self.sortNewestFirst)
+      .filter { scope.accepts($0) }
+      .filter { !excludedIDs.contains($0.id) }
+      .filter { scope.textNoteFeedScope.matches($0) }
+      .prefix(limit)
+      .map { $0 }
   }
 
   static func initialPagePresentation(

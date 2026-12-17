@@ -374,7 +374,7 @@ private final class ActivityController: ObservableObject {
     let context = ModelContext(modelContainer)
     let cutoff = date ?? Date()
     let fetchLimit = max(limit * 8, 120)
-    let ownEventIDs = fetchOwnEventIDs(in: context, scope: scope)
+    let ownEventIDs = Self.ownEventIDs(scope: scope)
     var items: [ActivityItem] = []
 
     if scope.includesReactions {
@@ -472,29 +472,22 @@ private final class ActivityController: ObservableObject {
   }
 
   private func fetchOwnEventIDs() -> Set<String> {
-    guard let modelContainer, let scope else { return [] }
-
-    return fetchOwnEventIDs(in: ModelContext(modelContainer), scope: scope)
+    guard modelContainer != nil, let scope else { return [] }
+    return Self.ownEventIDs(scope: scope)
   }
 
-  private func fetchOwnEventIDs(in context: ModelContext, scope: ActivityScope) -> Set<String> {
+  /// The ids of the key's notes the event store holds, whose reactions and
+  /// zaps are activity.
+  private static func ownEventIDs(scope: ActivityScope) -> Set<String> {
     guard scope.includesReactions || scope.includesZaps else { return [] }
 
-    let publicKey = scope.publicKey
-    var descriptor = FetchDescriptor<RTextNote>(
-      predicate: #Predicate { $0.publicKey == publicKey },
-      sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
-    )
-    descriptor.fetchLimit = 1_000
-
-    // The key's notes in the event store, plus older ones only SwiftData holds.
+    // The key's notes in the event store.
     let stored = NostrEventStore.shared.recentEventSummariesNow(
       kinds: [1],
-      authors: [publicKey],
+      authors: [scope.publicKey],
       limit: 1_000
     )
     return Set(stored.map(\.id))
-      .union(((try? context.fetch(descriptor)) ?? []).map(\.eventId))
   }
 
   private static func sortNewestFirst(_ lhs: ActivityItem, _ rhs: ActivityItem) -> Bool {

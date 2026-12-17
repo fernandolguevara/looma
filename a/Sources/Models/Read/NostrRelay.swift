@@ -121,42 +121,10 @@ struct RelayPersistenceResult: Sendable {
 actor RelayPersistenceActor {
   private static let maxStoredActivityItems = 1_000
   private static let pruneBatchSize = 150
-  private var didPruneTechnicalTransportTextNotes = false
   private var reactionInsertionsSincePrune = 0
   private var zapReceiptInsertionsSincePrune = 0
   private var followInsertionsSincePrune = 0
   private var threadActivityInsertionsSincePrune = 0
-
-  func pruneTechnicalTransportTextNotes() -> Int {
-    guard !didPruneTechnicalTransportTextNotes else { return 0 }
-    didPruneTechnicalTransportTextNotes = true
-
-    let descriptor = FetchDescriptor<RTextNote>(
-      predicate: #Predicate {
-        $0.content.starts(with: "channel:__roster")
-      }
-    )
-
-    do {
-      let notes = try modelContext.fetch(descriptor)
-      let rejectedNotes = notes.filter {
-        TextNoteFeedPolicy.isTechnicalTransportEnvelope($0.content)
-      }
-      for note in rejectedNotes {
-        modelContext.delete(note)
-      }
-      if !rejectedNotes.isEmpty {
-        try modelContext.save()
-      }
-      return rejectedNotes.count
-    } catch {
-      modelContext.rollback()
-      #if DEBUG
-        print("[TextNoteFeedPolicy] cache prune failed error=\(error.localizedDescription)")
-      #endif
-      return 0
-    }
-  }
 
   func ingest(_ batch: RelayPersistenceBatch) -> RelayPersistenceResult {
     guard !batch.isEmpty else {
@@ -839,7 +807,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
       } else if nostrEvent.kind.integerValue == 6 {
         // A repost's embedded note is verified here as well, so the main
         // thread finds its signature already checked.
-        _ = RRepost.embeddedTextNoteEvent(from: nostrEvent)
+        _ = NIP18.embeddedTextNoteEvent(from: nostrEvent)
       }
     }
     DispatchQueue.main.sync { self.handleDecodedFrame(message, from: socket) }
@@ -2955,7 +2923,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     // that names its note without the author's key cannot become a reference
     // row, so its note is looked up on this relay, unless the store has it;
     // the store is asked off the main thread.
-    guard feedItem == nil, let targetEventID = RRepost.targetEventID(from: event) else { return }
+    guard feedItem == nil, let targetEventID = NIP18.repostTargetEventID(from: event) else { return }
     Task { @MainActor [weak self] in
       guard await NostrEventStore.shared.hasEvent(id: targetEventID, kind: 1) == false else { return }
       self?.enqueueRepostOriginalLookup(repostEvent: event, targetEventID: targetEventID)

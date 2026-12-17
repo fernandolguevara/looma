@@ -7,10 +7,9 @@ import NostrKit
 /// Reposts and replies the event store holds, keyed by the note they repost
 /// or answer.
 ///
-/// The same rules as the SwiftData rows: a repost counts for the note its
-/// first `e` tag names, a reply for the note it answers directly (NIP-10
-/// markers, positional `e` tags otherwise). The store keeps other people's
-/// events for 30 days; callers merge older rows that only SwiftData holds.
+/// A repost counts for the note its first `e` tag names, a reply for the note
+/// it answers directly (NIP-10 markers, positional `e` tags otherwise). The
+/// store keeps other people's events for 30 days.
 enum EventEngagementReader {
   struct Engagement: Equatable, Sendable {
     /// Note id to the keys that reposted it, lowercased.
@@ -56,11 +55,11 @@ enum EventEngagementReader {
     for event in events {
       switch event.kind.integerValue {
       case 6:
-        if let target = RRepost.targetEventID(from: event), eventIDs.contains(target) {
+        if let target = NIP18.repostTargetEventID(from: event), eventIDs.contains(target) {
           result.reposters[target, default: []].insert(event.publicKey.lowercased())
         }
       case 1:
-        let parent = RTextNote.replyTargets(from: event).reply
+        let parent = NIP10.replyTargets(from: event).reply
         if eventIDs.contains(parent) {
           result.replies[parent, default: [:]][event.id] = event.publicKey.lowercased()
         }

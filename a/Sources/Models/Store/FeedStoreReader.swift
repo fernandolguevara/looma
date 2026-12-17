@@ -53,9 +53,9 @@ enum FeedStoreReader {
     var embeddedByRepostID: [String: Event] = [:]
     var missingOriginalIDs: [String] = []
     for event in events where event.kind.integerValue == 6 {
-      if let embedded = RRepost.embeddedTextNoteEvent(from: event) {
+      if let embedded = NIP18.embeddedTextNoteEvent(from: event) {
         embeddedByRepostID[event.id] = embedded
-      } else if let reference = RRepost.originalReference(from: event) {
+      } else if let reference = NIP18.repostOriginalReference(from: event) {
         missingOriginalIDs.append(reference.id)
       }
     }
@@ -71,7 +71,7 @@ enum FeedStoreReader {
       guard event.kind.integerValue == 6 else {
         return FeedItem(networkEvent: event, includeReplies: true)
       }
-      let reference = RRepost.originalReference(from: event)
+      let reference = NIP18.repostOriginalReference(from: event)
       if let original = embeddedByRepostID[event.id] ?? reference.flatMap({ originalsByID[$0.id] }) {
         guard TextNoteFeedPolicy.accepts(content: original.content) else { return nil }
         return FeedItem(repostEvent: event, originalEvent: original)

@@ -279,12 +279,11 @@ Each stage ships on its own and keeps the app working.
    *(Chosen: SQLite through GRDB. `NostrEventStore` receives every event of
    the shared relay connections through `RelayEventIngester`, keeps other
    people's events 30 days, and serves quote, reply-parent and repost lookups
-   and thread caches. Cached feed pages (Home and profiles) read it,
-   merged with SwiftData rows from the same span of time, and new feed rows
-   are announced by the store, not by SwiftData. Card counts, note lookups,
-   thread summaries, notifications, profile search and hashtag suggestions
-   read the store first. Notes and reposts are no longer written to SwiftData;
-   its older rows are read as history until stage 7.)*
+   and thread caches. Cached feed pages (Home and profiles) read it, and new
+   feed rows are announced by the store, not by SwiftData. Card counts, note
+   lookups, thread summaries, notifications, profile search and hashtag
+   suggestions read the store first. Notes and reposts are no longer written
+   to SwiftData.)*
 4. **Profiles and lists.** Kind 0, kind 3, relay lists; follow changes merge
    three ways. *(Profiles: cards, mentions and lists show a stored kind 0
    without the network; opening a profile still refreshes it from the relays.
@@ -300,7 +299,22 @@ Each stage ships on its own and keeps the app working.
 6. **Private app data across devices.** NIP-78 with NIP-44, CRDT payloads.
    *(Foundations ready: `AppData.swift`. The first document and its sync are
    next.)*
-7. **Retire the old cache paths** once nothing reads them.
+7. **Retire the old cache paths** once nothing reads them. SwiftData keeps
+   app state (direct messages and their cursors, watchers, relay settings,
+   the publish queue, the console, the Circle of Trust snapshot) and
+   `RUserProfile`, which only the store fills. Steps, one commit each:
+   1. *(Done.)* The notes and reposts cached before the store
+      (`RTextNote`, `RRepost`) and the unused `SwiftDataEvent`. They carried
+      no signatures, so they are dropped, not converted; relays serve those
+      notes again when a screen asks.
+   2. The thread cache (`RThreadEvent`): its rows keep the signed event, so
+      they are copied into the store, then retired.
+   3. Reactions and zap receipts (`RReaction`, `RZapReceipt`), read from the
+      store; the key's own reactions are fetched once so its likes stay shown.
+   4. Follow lists and follow notifications (`RContactList`,
+      `RFollowNotification`), built from kind 3 lists in the store.
+   5. Published relay lists (`RPublishedRelayObservation`), read from kinds
+      10002 and 10050 in the store.
 8. **Later:** LAN and Bluetooth / Wi-Fi Direct adapters; distributed actors for
    live calls between a person's devices.
 
@@ -309,8 +323,10 @@ Each stage ships on its own and keeps the app working.
 - Event store engine (benchmark above).
 - Retention: decided for now as 30 days for other people's events; revisit
   with measurements of how fast the store grows.
-- Migration from the current SwiftData cache: rebuild from relays, or convert
-  what can be converted.
+- Migration from the current SwiftData cache: decided in stage 7. Rows that
+  keep the signed event are copied into the store; rows without a signature
+  are dropped and rebuilt from relays. SwiftData drops the tables of removed
+  models itself, so nothing else (messages included) is wiped.
 - Which app state crosses devices, and which CRDT each one needs.
 - What a device may expose to peers on a LAN: only public or encrypted events,
   never session APIs.

@@ -39,7 +39,7 @@ identity, kind, tags and ordering guarantees established by lower layers.
 | Parsed event embeds | `EventContentParser` | Event renderers |
 | Search video notes, cursors and session like counts | `VideoFeedController` per source, kept by `VideoFeedStore` | Search grid and reel |
 | Typed people search: ranking, relay (NIP-50) and NIP-05 lookups | `ProfileSearchController` (`.search` and `.completion` options) | Search, the share sheet, composer @mentions, watcher people |
-| Hashtag completion while typing `#` | `HashtagCompletion` (hashtags of the newest stored notes, from the event store's tag index, then older SwiftData notes; then Welcome's starter topics) | Composer, watcher filters |
+| Hashtag completion while typing `#` | `HashtagCompletion` (hashtags of the newest stored notes, from the event store's tag index; then Welcome's starter topics) | Composer, watcher filters |
 
 Views must not own a competing copy of these values or infer missing protocol
 state from timing, visible rows or cached UI state.

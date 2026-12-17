@@ -155,7 +155,7 @@ final class RelayEventIngester: @unchecked Sendable {
   /// reposted note is on the device even when no relay sent it on its own.
   private static func withEmbeddedNotes(_ batch: [Event]) -> [Event] {
     batch + batch.compactMap {
-      $0.kind.integerValue == 6 ? RRepost.embeddedTextNoteEvent(from: $0) : nil
+      $0.kind.integerValue == 6 ? NIP18.embeddedTextNoteEvent(from: $0) : nil
     }
   }
 
