@@ -57,5 +57,8 @@ state from timing, visible rows or cached UI state.
 Proposed, stages 1 (transports) and 2 (jobs) in progress: [Intents, jobs, protocol modules and transports](docs/implementation-plans/local-relay.md).
 
 Architectural decisions that need historical rationale belong in
-`docs/architecture/decisions/`. Tests remain the executable form of every
-important invariant.
+`docs/architecture/decisions/`:
+
+- [0001. Event store engine: SQLite through GRDB](docs/architecture/decisions/0001-event-store-engine.md)
+
+Tests remain the executable form of every important invariant.

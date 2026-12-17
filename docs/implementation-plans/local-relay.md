@@ -215,44 +215,16 @@ Two different needs, solved differently.
   `distributed actor` requires.
 - The transport interface can address a peer, not only a relay.
 
-## Event store engine (decided: SQLite through GRDB)
+## Event store engine
 
-The benchmark below ran on 2026-12-16 (`aTests/EventStoreBenchmarkTests.swift`,
-opt-in): 100,000 generated events from 2,000 authors with 312,000 indexed
-tags, Debug build on the simulator, both engines returning identical answers.
-SQLite through GRDB answered tag queries (`#e`, `#p`, `#t`) about 15 times
-faster than SwiftData, newest replaceable events 6 to 16 times faster, the
-feed page 2.4 times faster, and used less disk (135 MB against 161 MB). Load
-times were dominated by Debug-build Swift code in both engines. Numbers on an
-iPhone will be slower; the ratios are what decided.
-
-The original comparison, before measuring:
-
-| | SwiftData | SQLite (GRDB) | nostrdb |
-|---|---|---|---|
-| New dependency | None | Swift package over the system SQLite | C library with Swift bindings |
-| Typed queries (joins, counts, FTS) | Limited by `#Predicate` | Full SQL, FTS5 | Built around relay filters; the rest is ours |
-| Tag queries (`#e`, `#p`, `#t`) | Tag model and joins; "any of these values" is awkward | Indexed tag table | Built in |
-| Control of indexes | `#Index` (iOS 18+) | Full | Fixed |
-| Batched writes | Moderate | High (WAL, prepared statements) | Very high |
-| Reads off the main thread | Yes, with care for contexts | Yes, concurrent readers | Yes, zero-copy |
-| Signature checks, replaceable selection | Ours | Ours | Built in |
-| Observation for live queries | Model context notifications | `ValueObservation` | Library subscriptions |
-| Risk | Performance at 100k+ events | More of our own code | External project, C interop, licence to verify |
-
-Opinion: SwiftData stays right for derived models, and is the weakest of the
-three for the event store. SQLite through GRDB is the likely fit, because the
-store must answer typed queries, not only filters. Considered and left out:
-
-- **redb** (embedded key-value store in Rust): no bindings for other languages,
-  so it would add a Rust toolchain and an FFI layer to every build, and every
-  index for filters and typed queries would be ours; its own benchmarks trail
-  LMDB on reads, which is most of what a feed does.
+Decided: SQLite through GRDB. The options, the benchmark data and what was
+not measured are in
+[decision 0001](../architecture/decisions/0001-event-store-engine.md).
 
 ### Benchmark spike
 
-Behind one `EventStore` protocol, implement SwiftData and GRDB (and nostrdb if
-its licence fits) and measure on a device with 100,000 real events:
+Done for SwiftData and GRDB (see the decision). The planned measurements, for
+reruns and for nostrdb if it is ever added; memory was not measured yet:
 
 - batched insert of 1,000 events with tag indexing;
 - latest 50 notes from 500 authors;
