@@ -33,6 +33,14 @@ final class TransportTests: XCTestCase {
   /// the test never leaves the device.
   private let refusedRelayURL = URL(string: "wss://127.0.0.1:1")!
 
+  func testTheConnectionStripSaysOfflineThenBackOnlineOnlyAfterBeingOffline() {
+    XCTAssertNil(ConnectivityNotice.after(isConnected: true, previous: nil), "A connected launch shows nothing")
+    XCTAssertEqual(ConnectivityNotice.after(isConnected: false, previous: nil), .offline)
+    XCTAssertEqual(ConnectivityNotice.after(isConnected: true, previous: .offline), .backOnline)
+    XCTAssertEqual(ConnectivityNotice.after(isConnected: false, previous: .backOnline), .offline)
+    XCTAssertNil(ConnectivityNotice.after(isConnected: true, previous: .backOnline))
+  }
+
   func testEveryCallerKeepsItsOwnSocketToTheSameRelay() {
     let configuration = RelayTransport.sessionConfiguration()
 

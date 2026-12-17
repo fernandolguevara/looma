@@ -652,6 +652,17 @@ class NostrData: ObservableObject {
     }
   }
 
+  /// The device's network came back. Relays that are not connected, whether
+  /// waiting for their next retry or out of retries after a long time
+  /// offline, connect now with their retry budget refilled.
+  func networkPathDidReturn() {
+    guard isNetworkEnabled else { return }
+    for relay in nostrRelays where !relay.connected {
+      relay.resetReconnectBackoff()
+    }
+    reconnect()
+  }
+
   func disconnectRelay(urlString: String) {
     guard let relay = nostrRelays.first(where: { $0.urlString == urlString }) else {
       return

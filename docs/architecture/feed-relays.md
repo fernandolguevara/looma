@@ -148,7 +148,17 @@
 - A relay's retry budget refills only after its connection has carried traffic
   (a received frame or an answered ping). A socket that opens and then fails on
   the first frame does not refill it, so a relay that cannot be used runs out
-  of retries instead of cycling connect, open and fail forever.
+  of retries instead of cycling connect, open and fail forever. The device's
+  network coming back (`NetworkPathMonitor`) is the exception: relays that are
+  not connected get their retries back and connect at once
+  (`NostrData.networkPathDidReturn`), so a relay that gave up during a long
+  time offline is not left disconnected.
+- While the device has no network, a strip at the top of the app says "No
+  Internet Connection" (`ConnectivityNoticeBar`); when the network returns it
+  says "Back Online" for two seconds and goes away. It takes its own space,
+  so it never covers a control, and VoiceOver announces each change. It is
+  about the device's connection, not the app's own network switch. Stored
+  posts, profiles and threads keep showing from the device while offline.
 - Asking the relays to connect (`bootstrapConfiguredRelays`) never cancels a
   retry that is already scheduled; the scheduled attempt is the next connection.
   While a relay waits out its backoff it is not a participant of new requests.

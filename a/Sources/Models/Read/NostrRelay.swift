@@ -2476,6 +2476,12 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     connected = false
   }
 
+  /// The device's network came back: the next failure starts the retry
+  /// delays over. A relay that had run out of retries may try again.
+  func resetReconnectBackoff() {
+    reconnectBackoff.reset()
+  }
+
   private func retryConnect() {
     guard shouldReconnect, !connected, !isConnecting, reconnectWorkItem == nil else { return }
 

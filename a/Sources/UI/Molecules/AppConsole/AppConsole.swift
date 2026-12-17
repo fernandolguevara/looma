@@ -260,6 +260,53 @@ class EfimerousManager: ObservableObject {
   }
 }
 
+// MARK: - Connection strip
+
+/// The strip at the top of the app while the device has no network, and for a
+/// moment once it is back, as other apps show it. It takes its own space at
+/// the top, so it never covers a control, and VoiceOver announces each change.
+struct ConnectivityNoticeBar: View {
+  @ObservedObject var monitor: NetworkPathMonitor
+  @State private var notice: ConnectivityNotice?
+
+  var body: some View {
+    VStack(spacing: 0) {
+      if let notice {
+        Label(Self.text(for: notice), systemImage: notice == .offline ? "wifi.slash" : "wifi")
+          .font(.footnote.weight(.semibold))
+          .foregroundStyle(notice == .offline ? Color.primary : Color.green)
+          .frame(maxWidth: .infinity)
+          .padding(.vertical, 6)
+          .background(.regularMaterial)
+          .transition(.move(edge: .top).combined(with: .opacity))
+      }
+    }
+    .animation(.easeInOut(duration: 0.25), value: notice)
+    .onAppear {
+      notice = ConnectivityNotice.after(isConnected: monitor.isConnected, previous: nil)
+    }
+    .onChange(of: monitor.isConnected) { _, isConnected in
+      notice = ConnectivityNotice.after(isConnected: isConnected, previous: notice)
+      if let notice {
+        AccessibilityNotification.Announcement(Self.text(for: notice)).post()
+      }
+    }
+    .task(id: notice) {
+      guard notice == .backOnline else { return }
+      try? await Task.sleep(for: ConnectivityNotice.backOnlineDuration)
+      guard !Task.isCancelled else { return }
+      notice = nil
+    }
+  }
+
+  private static func text(for notice: ConnectivityNotice) -> String {
+    switch notice {
+    case .offline: "No Internet Connection"
+    case .backOnline: "Back Online"
+    }
+  }
+}
+
 // MARK: - Quick ephemeral notification (Does not necessarily belong to App Console)
 
 struct EphemeralNotificationView: View {

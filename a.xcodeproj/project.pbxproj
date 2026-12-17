@@ -149,6 +149,7 @@
 		A0C0DE00000000000000000A /* RemoteVideoResourceLoader.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE000000000000000009 /* RemoteVideoResourceLoader.swift */; };
 		A0C0DE000000000000000008 /* ByteRangeSet.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE000000000000000007 /* ByteRangeSet.swift */; };
 		A0C0DE000000000000000111 /* Transports.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE000000000000000110 /* Transports.swift */; };
+		A0C0DE000000000000000133 /* NetworkPathMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE000000000000000132 /* NetworkPathMonitor.swift */; };
 		A0C0DE000000000000000115 /* Jobs.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE000000000000000114 /* Jobs.swift */; };
 		14CDB0EE2A03F3A8003D6787 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 14CDB0ED2A03F3A8003D6787 /* Assets.xcassets */; };
 		A1C0A1C0A1C0A1C0A1C0A102 /* AppIcon.icon in Resources */ = {isa = PBXBuildFile; fileRef = A1C0A1C0A1C0A1C0A1C0A101 /* AppIcon.icon */; };
@@ -483,6 +484,7 @@
 		A0C0DE000000000000000009 /* RemoteVideoResourceLoader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteVideoResourceLoader.swift; sourceTree = "<group>"; };
 		A0C0DE000000000000000007 /* ByteRangeSet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ByteRangeSet.swift; sourceTree = "<group>"; };
 		A0C0DE000000000000000110 /* Transports.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Transports.swift; sourceTree = "<group>"; };
+		A0C0DE000000000000000132 /* NetworkPathMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NetworkPathMonitor.swift; sourceTree = "<group>"; };
 		A0C0DE000000000000000114 /* Jobs.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Jobs.swift; sourceTree = "<group>"; };
 		14CDB0ED2A03F3A8003D6787 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		A1C0A1C0A1C0A1C0A1C0A101 /* AppIcon.icon */ = {isa = PBXFileReference; lastKnownFileType = folder.iconcomposer.icon; path = AppIcon.icon; sourceTree = "<group>"; };
@@ -678,6 +680,7 @@
 				A0C0DE000000000000000009 /* RemoteVideoResourceLoader.swift */,
 				A0C0DE000000000000000007 /* ByteRangeSet.swift */,
 				A0C0DE000000000000000110 /* Transports.swift */,
+				A0C0DE000000000000000132 /* NetworkPathMonitor.swift */,
 				A0C0DE000000000000000114 /* Jobs.swift */,
 				00B670002EBB0000007FF8F2 /* ContentSafety.swift */,
 				00D001002F00000000000001 /* Moderation.swift */,
@@ -1771,6 +1774,7 @@
 				A0C0DE00000000000000000A /* RemoteVideoResourceLoader.swift in Sources */,
 				A0C0DE000000000000000008 /* ByteRangeSet.swift in Sources */,
 				A0C0DE000000000000000111 /* Transports.swift in Sources */,
+				A0C0DE000000000000000133 /* NetworkPathMonitor.swift in Sources */,
 				A0C0DE000000000000000115 /* Jobs.swift in Sources */,
 				A0C0DE00000000000000011E /* NostrEventStore.swift in Sources */,
 				A0C0DE000000000000000123 /* RelayEventIngester.swift in Sources */,
