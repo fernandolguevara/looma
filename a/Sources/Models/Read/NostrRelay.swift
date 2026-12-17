@@ -1164,47 +1164,6 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     self.textNoteSub = nil
   }
 
-  func subscribeOlderTextNotes(
-    until date: Date,
-    limit: Int,
-    scope: TextNoteFeedScope = .global,
-    completion: @escaping ([PersistedTextNoteSummary]) -> Void
-  ) {
-    let until = Timestamp(date: date)
-    let subscriptionID = UUID().uuidString
-    let standardFilters = standardTextNoteFilters(
-      scope: scope,
-      since: nil,
-      until: until,
-      limit: limit
-    )
-    let rawFilters =
-      standardFilters == nil
-      ? rawTextNoteFilters(scope: scope, since: nil, until: until, limit: limit)
-      : nil
-
-    guard standardFilters?.isEmpty == false || rawFilters?.isEmpty == false else {
-      completion([])
-      return
-    }
-
-    let subscription = Subscription(filters: standardFilters ?? [], id: subscriptionID)
-
-    let pageSub = TextNotePageSub(
-      subscription: subscription,
-      rawFilters: rawFilters,
-      scope: scope,
-      includeReplies: false,
-      purpose: .older,
-      receivedEvents: [],
-      summaryCompletion: completion,
-      feedItemCompletion: nil
-    )
-    textNotePageSubs.append(pageSub)
-    sendTextNotePageSubscribe(pageSub)
-    scheduleOlderTextNotePageTimeout(subscriptionID: subscription.id)
-  }
-
   func subscribeOlderFeedItems(
     until date: Date,
     limit: Int,
@@ -1239,8 +1198,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
       includeReplies: includeReplies,
       purpose: .older,
       receivedEvents: [],
-      summaryCompletion: nil,
-      feedItemCompletion: completion
+      completion: completion
     )
     textNotePageSubs.append(pageSub)
     logRelay(
@@ -1281,8 +1239,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
       includeReplies: includeReplies,
       purpose: .latest,
       receivedEvents: [],
-      summaryCompletion: nil,
-      feedItemCompletion: completion
+      completion: completion
     )
     textNotePageSubs.append(pageSub)
     logRelay(
@@ -1326,24 +1283,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     logRelay(
       "PAGE-END purpose=\(sub.purpose.logValue) reason=\(reason) sub=\(subscriptionID) scope=\(sub.scope.debugDescription) receivedEvents=\(sortedEvents.count) feedItems=\(feedItems.count)"
     )
-    let summaries = feedItems
-      .map {
-        PersistedTextNoteSummary(
-          id: $0.id,
-          eventId: $0.eventId,
-          publicKey: $0.pubkey,
-          content: $0.content,
-          createdAt: $0.createdAt,
-          eventCreatedAt: $0.eventCreatedAt,
-          hashtags: $0.hashtags,
-          isSensitiveContent: $0.isSensitiveContent,
-          sensitiveContentReason: $0.sensitiveContentReason,
-          repost: $0.repost
-        )
-      }
-
-    sub.summaryCompletion?(summaries)
-    sub.feedItemCompletion?(
+    sub.completion(
       FeedPage(
         items: feedItems,
         cursor: cursor,
@@ -1358,8 +1298,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
 
     for sub in subs {
       unsubscribe(subscriptionID: sub.subscription.id)
-      sub.summaryCompletion?([])
-      sub.feedItemCompletion?(FeedPage(items: [], cursor: nil, exhausted: true))
+      sub.completion(FeedPage(items: [], cursor: nil, exhausted: true))
     }
   }
 
@@ -1683,8 +1622,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     let includeReplies: Bool
     let purpose: TextNotePagePurpose
     var receivedEvents: [Event]
-    let summaryCompletion: (([PersistedTextNoteSummary]) -> Void)?
-    let feedItemCompletion: ((FeedPage<FeedItem>) -> Void)?
+    let completion: (FeedPage<FeedItem>) -> Void
   }
 
   private struct EventLookupSub {
@@ -2711,8 +2649,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     muteListSubs.removeAll()
 
     pendingTextNotePages.forEach {
-      $0.summaryCompletion?([])
-      $0.feedItemCompletion?(FeedPage(items: [], cursor: nil, exhausted: true))
+      $0.completion(FeedPage(items: [], cursor: nil, exhausted: true))
     }
     pendingActivityPages.forEach { $0.completion([]) }
     pendingEventLookups.forEach {

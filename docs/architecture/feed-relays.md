@@ -83,6 +83,16 @@
   feed reloads its cached page when a row it shows is stored. A repost row
   shown as a reference is completed in place when its card finds the note
   (`NostrData.observeResolvedReposts`), whichever source the row came from.
+- Repost and reply counts, and whether the selected key reposted or answered,
+  come from the event store (`EventEngagementReader`) on Home cards and
+  thread cards, merged with older rows only SwiftData holds. A repost counts
+  for the note its first `e` tag names, a reply for the note it answers
+  directly. A card reads again only when the store adds a repost or reply
+  that points at it.
+- The app's own events reach the store only once a relay accepted them
+  (`NostrData.storeAcceptedEvent`). A repost or reaction shows before any
+  relay answers, but if every relay refuses it, nothing of it stays in the
+  store.
 - Hashtags (`t` tags) are stored lowercased and matched without case.
 - The event store keeps other people's events for 30 days
   (`NostrEventStore.retention`). Pruning runs at most once a day when the app

@@ -1882,13 +1882,13 @@ struct FeedEventView: View, Equatable {
           }
 
           guard completedCount == relayUrls.count else { return }
-          finishRepostPublishing(relayCount: relayUrls.count, failedCount: failedCount)
+          finishRepostPublishing(repostEvent.event, relayCount: relayUrls.count, failedCount: failedCount)
         }
       }
     }
   }
 
-  private func finishRepostPublishing(relayCount: Int, failedCount: Int) {
+  private func finishRepostPublishing(_ published: Event, relayCount: Int, failedCount: Int) {
     withAnimation(.spring(response: 0.18, dampingFraction: 0.78)) {
       isPublishingRepost = false
     }
@@ -1904,6 +1904,7 @@ struct FeedEventView: View, Equatable {
       return
     }
 
+    nostrData.storeAcceptedEvent(published)
     pendingRepostEventID = nil
   }
 
@@ -1936,13 +1937,13 @@ struct FeedEventView: View, Equatable {
           }
 
           guard completedCount == relayUrls.count else { return }
-          finishReactionPublishing(relayCount: relayUrls.count, failedCount: failedCount)
+          finishReactionPublishing(reactionEvent.event, relayCount: relayUrls.count, failedCount: failedCount)
         }
       }
     }
   }
 
-  private func finishReactionPublishing(relayCount: Int, failedCount: Int) {
+  private func finishReactionPublishing(_ published: Event, relayCount: Int, failedCount: Int) {
     withAnimation(.spring(response: 0.18, dampingFraction: 0.78)) {
       isPublishingReaction = false
     }
@@ -1958,6 +1959,7 @@ struct FeedEventView: View, Equatable {
       return
     }
 
+    nostrData.storeAcceptedEvent(published)
   }
 
   private func cacheReactionEvent(_ event: Event) {
@@ -2387,6 +2389,9 @@ struct EventView: View {
   @Query private var reposts: [RRepost]
   @Query private var comments: [RTextNote]
   @Query private var cachedThreadReplies: [RThreadEvent]
+  /// Reposts and replies from the event store; the queries above only add
+  /// older rows SwiftData still holds.
+  @StateObject private var storedEngagement = StoredEngagementModel()
   @Query private var userProfiles: [RUserProfile]
   @Query private var reposterProfiles: [RUserProfile]
   @Query private var mentionedProfiles: [RUserProfile]
@@ -2536,6 +2541,7 @@ struct EventView: View {
       resetBlurState()
     }
     .task(id: event.id) {
+      storedEngagement.track(event.id)
       nostrData.requestZapReceipts(forEventID: event.id)
     }
     .task(id: authorNIP05VerificationTaskID) {
@@ -2769,7 +2775,8 @@ struct EventView: View {
     guard let selectedPublicKeyHex else { return false }
     return reposts.contains {
       $0.targetEventId == event.id && $0.publicKey == selectedPublicKeyHex
-    }
+    } || storedEngagement.engagement.reposterPublicKeys(of: event.id)
+      .contains(selectedPublicKeyHex.lowercased())
   }
 
   private var isVisuallyReposted: Bool {
@@ -2779,7 +2786,9 @@ struct EventView: View {
   private var isCommentedByCurrentUser: Bool {
     guard let selectedPublicKeyHex else { return false }
     let key = selectedPublicKeyHex.lowercased()
-    if comments.contains(where: { $0.publicKey.lowercased() == key }) {
+    if comments.contains(where: { $0.publicKey.lowercased() == key })
+      || storedEngagement.engagement.hasReply(to: event.id, by: key)
+    {
       return true
     }
     return cachedThreadReplies.contains {
@@ -2812,13 +2821,15 @@ struct EventView: View {
   private var commentCount: Int {
     var commentIDs = Set(comments.map(\.eventId))
     commentIDs.formUnion(cachedThreadReplies.map(\.eventId))
+    commentIDs.formUnion(storedEngagement.engagement.replyIDs(to: event.id))
     return commentIDs.count
   }
 
   private var repostCount: Int {
-    var keys = Set(reposts.map(\.publicKey))
+    var keys = Set(reposts.map { $0.publicKey.lowercased() })
+    keys.formUnion(storedEngagement.engagement.reposterPublicKeys(of: event.id))
     if let selectedPublicKeyHex, pendingRepostEventID != nil {
-      keys.insert(selectedPublicKeyHex)
+      keys.insert(selectedPublicKeyHex.lowercased())
     }
     return keys.count
   }
@@ -3381,13 +3392,13 @@ struct EventView: View {
           }
 
           guard completedCount == relayUrls.count else { return }
-          finishRepostPublishing(relayCount: relayUrls.count, failedCount: failedCount)
+          finishRepostPublishing(repostEvent.event, relayCount: relayUrls.count, failedCount: failedCount)
         }
       }
     }
   }
 
-  private func finishRepostPublishing(relayCount: Int, failedCount: Int) {
+  private func finishRepostPublishing(_ published: Event, relayCount: Int, failedCount: Int) {
     withAnimation(.spring(response: 0.18, dampingFraction: 0.78)) {
       isPublishingRepost = false
     }
@@ -3403,6 +3414,7 @@ struct EventView: View {
       return
     }
 
+    nostrData.storeAcceptedEvent(published)
     pendingRepostEventID = nil
   }
 
@@ -3435,13 +3447,13 @@ struct EventView: View {
           }
 
           guard completedCount == relayUrls.count else { return }
-          finishReactionPublishing(relayCount: relayUrls.count, failedCount: failedCount)
+          finishReactionPublishing(reactionEvent.event, relayCount: relayUrls.count, failedCount: failedCount)
         }
       }
     }
   }
 
-  private func finishReactionPublishing(relayCount: Int, failedCount: Int) {
+  private func finishReactionPublishing(_ published: Event, relayCount: Int, failedCount: Int) {
     withAnimation(.spring(response: 0.18, dampingFraction: 0.78)) {
       isPublishingReaction = false
     }
@@ -3457,6 +3469,7 @@ struct EventView: View {
       return
     }
 
+    nostrData.storeAcceptedEvent(published)
   }
 
   private func cacheReactionEvent(_ event: Event) {

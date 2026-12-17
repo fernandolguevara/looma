@@ -1400,7 +1400,9 @@ extension RTextNote {
     ContentSafetyPolicy.contentWarning(from: event.tags.map(NostrTag.init(eventTag:)))
   }
 
-  private static func replyTargets(from event: Event) -> (root: String, reply: String) {
+  /// The note an event answers directly and the root of its thread (NIP-10
+  /// markers, positional `e` tags otherwise); empty when it answers nothing.
+  static func replyTargets(from event: Event) -> (root: String, reply: String) {
     let eventTags = event.tags.filter { $0.id.lowercased() == "e" }
     guard !eventTags.isEmpty else { return ("", "") }
 

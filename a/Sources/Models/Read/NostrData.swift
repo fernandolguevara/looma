@@ -1244,8 +1244,6 @@ class NostrData: ObservableObject {
     originalIsSensitiveContent: Bool,
     originalSensitiveContentReason: String
   ) -> Bool {
-    rememberLocallyPublishedFeedEvent(repostEvent.id)
-    RelayEventIngester.shared.submit(repostEvent)
     let context = ModelContext(modelContainer)
     let targetEventID = originalEventID
     var noteDescriptor = FetchDescriptor<RTextNote>(
@@ -1304,8 +1302,6 @@ class NostrData: ObservableObject {
   @MainActor
   @discardableResult
   func persistPublishedGenericRepost(_ repostEvent: Event) -> Bool {
-    rememberLocallyPublishedFeedEvent(repostEvent.id)
-    RelayEventIngester.shared.submit(repostEvent)
     let context = ModelContext(modelContainer)
 
     do {
@@ -1329,7 +1325,6 @@ class NostrData: ObservableObject {
   @MainActor
   @discardableResult
   func persistPublishedReaction(_ event: Event) -> Bool {
-    RelayEventIngester.shared.submit(event)
     let context = ModelContext(modelContainer)
     let eventID = event.id
     var descriptor = FetchDescriptor<RReaction>(
@@ -1506,83 +1501,6 @@ class NostrData: ObservableObject {
 
     for relay in nostrRelays {
       relay.subscribeActivity(forPublicKey: publicKey)
-    }
-  }
-
-  func fetchOlderTextNotes(
-    until date: Date,
-    limit: Int,
-    scope: TextNoteFeedScope = .global,
-    completion: @escaping ([PersistedTextNoteSummary]) -> Void
-  ) {
-    if case .verse(let authors, let hashtags) = scope {
-      let hashtagTerms = hashtags.map { "#\($0)" }
-      var branchScopes: [TextNoteFeedScope] = []
-      if !authors.isEmpty {
-        branchScopes.append(.authors(authors))
-      }
-      if !hashtagTerms.isEmpty {
-        branchScopes.append(.terms(hashtagTerms))
-      }
-
-      guard !branchScopes.isEmpty else {
-        completion([])
-        return
-      }
-
-      fetchOlderTextNoteBranches(
-        branchScopes,
-        until: date,
-        limit: max(1, limit / branchScopes.count),
-        completion: completion
-      )
-      return
-    }
-
-    guard isNetworkEnabled else {
-      completion([])
-      return
-    }
-
-    bootstrapConfiguredRelays()
-
-    let relays = nostrRelays.filter { $0.connected || $0.isConnecting }
-    guard !relays.isEmpty else {
-      completion([])
-      return
-    }
-
-    let lock = NSLock()
-    var completedCount = 0
-    var receivedSummariesByID: [String: PersistedTextNoteSummary] = [:]
-
-    func relayDidComplete(with summaries: [PersistedTextNoteSummary]) {
-      lock.lock()
-      for summary in summaries {
-        receivedSummariesByID[summary.eventId] = summary
-      }
-      completedCount += 1
-      let shouldComplete = completedCount == relays.count
-      let summaries = receivedSummariesByID.values.sorted {
-        if $0.createdAt == $1.createdAt {
-          return $0.eventId < $1.eventId
-        }
-
-        return $0.createdAt > $1.createdAt
-      }
-      lock.unlock()
-
-      if shouldComplete {
-        DispatchQueue.main.async {
-          completion(summaries)
-        }
-      }
-    }
-
-    for relay in relays {
-      relay.subscribeOlderTextNotes(until: date, limit: limit, scope: scope) { summaries in
-        relayDidComplete(with: summaries)
-      }
     }
   }
 
@@ -1861,46 +1779,6 @@ class NostrData: ObservableObject {
     }
   }
 
-  private func fetchOlderTextNoteBranches(
-    _ branchScopes: [TextNoteFeedScope],
-    until date: Date,
-    limit: Int,
-    completion: @escaping ([PersistedTextNoteSummary]) -> Void
-  ) {
-    let lock = NSLock()
-    var completedCount = 0
-    var receivedSummariesByID: [String: PersistedTextNoteSummary] = [:]
-
-    func branchDidComplete(with summaries: [PersistedTextNoteSummary]) {
-      lock.lock()
-      for summary in summaries {
-        receivedSummariesByID[summary.eventId] = summary
-      }
-      completedCount += 1
-      let shouldComplete = completedCount == branchScopes.count
-      let summaries = receivedSummariesByID.values.sorted {
-        if $0.createdAt == $1.createdAt {
-          return $0.eventId < $1.eventId
-        }
-
-        return $0.createdAt > $1.createdAt
-      }
-      lock.unlock()
-
-      if shouldComplete {
-        DispatchQueue.main.async {
-          completion(summaries)
-        }
-      }
-    }
-
-    for branchScope in branchScopes {
-      fetchOlderTextNotes(until: date, limit: limit, scope: branchScope) { summaries in
-        branchDidComplete(with: summaries)
-      }
-    }
-  }
-
   /// The relays select Home's live events by the scope's authors or terms;
   /// the admission keeps only what the scope shows, so the new-posts counter
   /// counts the same posts the latest page will bring.
@@ -1950,6 +1828,18 @@ class NostrData: ObservableObject {
   /// the live subscription and waiting behind the counter, or published here.
   func isLiveFeedEvent(_ eventID: String) -> Bool {
     homeLiveAdmission.isPending(eventID) || locallyPublishedFeedEventIDs.contains(eventID)
+  }
+
+  /// An event published from this device that a relay accepted. It reaches
+  /// the event store like one a relay delivered. Reposts and reactions are
+  /// shown before any relay answers, but only reach the store through this,
+  /// so a publish every relay refused leaves nothing behind there.
+  @MainActor
+  func storeAcceptedEvent(_ event: Event) {
+    if [1, 6].contains(event.kind.integerValue) {
+      rememberLocallyPublishedFeedEvent(event.id)
+    }
+    RelayEventIngester.shared.submit(event)
   }
 
   private func rememberLocallyPublishedFeedEvent(_ eventID: String) {
@@ -2065,8 +1955,7 @@ class NostrData: ObservableObject {
   func persistPublishedTextNote(_ event: Event) -> Bool {
     // A relay accepted it: the feed reads it from the event store at once,
     // without waiting for a relay to echo it back.
-    rememberLocallyPublishedFeedEvent(event.id)
-    RelayEventIngester.shared.submit(event)
+    storeAcceptedEvent(event)
     let context = ModelContext(modelContainer)
     let eventID = event.id
     var noteDescriptor = FetchDescriptor<RTextNote>(

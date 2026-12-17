@@ -1,6 +1,7 @@
 // a
 
 import Kingfisher
+import NostrKit
 import SwiftData
 import SwiftUI
 
@@ -2454,6 +2455,7 @@ final class FeedEventSupplementStore: ObservableObject {
   private var modelContainer: ModelContainer?
   private weak var nostrData: NostrData?
   private var textNoteObserverID: UUID?
+  private var storeObserverID: UUID?
   private var activityObserverID: UUID?
   private var profileObserverID: UUID?
   private var visibleItems: [FeedItem] = []
@@ -2472,6 +2474,9 @@ final class FeedEventSupplementStore: ObservableObject {
       Task { @MainActor in
         self?.refreshIfAffected(by: summaries)
       }
+    }
+    storeObserverID = RelayEventIngester.shared.observeStoredEvents { [weak self] events in
+      self?.refreshIfAffected(byStored: events)
     }
     activityObserverID = nostrData.observePersistedActivityItems { [weak self] items in
       Task { @MainActor in
@@ -2527,6 +2532,15 @@ final class FeedEventSupplementStore: ObservableObject {
       targetEventIDs.contains(summary.eventId)
         || summary.replyEventId.map(targetEventIDs.contains) == true
     }) else {
+      return
+    }
+    refresh()
+  }
+
+  /// Reposts and replies the event store just added for a presented note.
+  private func refreshIfAffected(byStored events: [Event]) {
+    guard EventEngagementReader.touches(events, eventIDs: Set(presentedItems.map(\.eventId)))
+    else {
       return
     }
     refresh()
@@ -2626,6 +2640,9 @@ final class FeedEventSupplementStore: ObservableObject {
       for: targetEventIDs,
       in: context
     )
+    // Reposts and replies from the event store, merged with the older rows
+    // only SwiftData still holds.
+    let storedEngagement = EventEngagementReader.engagement(for: targetEventIDs)
     let textRepliesByEventID = fetchTextReplies(
       for: targetEventIDs,
       in: context
@@ -2651,14 +2668,17 @@ final class FeedEventSupplementStore: ObservableObject {
       )
       let reposterPublicKeySet = Set(
         (repostsByEventID[item.eventId] ?? [])
-          .map(\.publicKey)
-      )
+          .map { $0.publicKey.lowercased() }
+      ).union(storedEngagement.reposterPublicKeys(of: item.eventId))
       let textReplies = textRepliesByEventID[item.eventId] ?? []
       let threadReplies = threadRepliesByParentKey["e:\(item.eventId)"] ?? []
-      let commentIDs = Set(textReplies.map(\.eventId)).union(threadReplies.map(\.eventId))
+      let commentIDs = Set(textReplies.map(\.eventId))
+        .union(threadReplies.map(\.eventId))
+        .union(storedEngagement.replyIDs(to: item.eventId))
       let selectedKey = selectedPublicKeyHex?.lowercased()
       let isCommentedBySelectedKey = selectedKey.map { key in
         textReplies.contains { $0.publicKey.lowercased() == key }
+          || storedEngagement.hasReply(to: item.eventId, by: key)
           || threadReplies.contains {
             $0.threadItem()?.publicKey.lowercased() == key
           }
@@ -2689,7 +2709,7 @@ final class FeedEventSupplementStore: ObservableObject {
         ),
         isLikedBySelectedKey: selectedPublicKeyHex.map(likerPublicKeys.contains) ?? false,
         isCommentedBySelectedKey: isCommentedBySelectedKey,
-        isRepostedBySelectedKey: selectedPublicKeyHex.map(reposterPublicKeySet.contains) ?? false,
+        isRepostedBySelectedKey: selectedKey.map(reposterPublicKeySet.contains) ?? false,
         isZappedBySelectedKey: selectedPublicKeyHex.map { publicKey in
           let key = publicKey.lowercased()
           return zapReceipts.contains { !$0.isAnonymous && $0.senderPublicKey.lowercased() == key }
@@ -2869,6 +2889,9 @@ final class FeedEventSupplementStore: ObservableObject {
     let activityObserverID = activityObserverID
     let profileObserverID = profileObserverID
     let profileMetadataRequests = profileMetadataRequests
+    if let storeObserverID {
+      RelayEventIngester.shared.removeObserver(storeObserverID)
+    }
 
     Task { @MainActor in
       if let textNoteObserverID {
