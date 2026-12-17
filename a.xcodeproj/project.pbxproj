@@ -9,6 +9,20 @@
 /* Begin PBXBuildFile section */
 		00B66C012EB70000007FF8F2 /* ThreadProtocolTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00B66C002EB70000007FF8F2 /* ThreadProtocolTests.swift */; };
 		A0C0DE000000000000000029 /* EmbeddedEventTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE000000000000000028 /* EmbeddedEventTests.swift */; };
+		A0C0DE000000000000000113 /* TransportTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE000000000000000112 /* TransportTests.swift */; };
+		A0C0DE000000000000000117 /* JobTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE000000000000000116 /* JobTests.swift */; };
+		A0C0DE00000000000000011B /* EventStoreBenchmarkTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE00000000000000011C /* EventStoreBenchmarkTests.swift */; };
+		A0C0DE00000000000000011E /* NostrEventStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE00000000000000011D /* NostrEventStore.swift */; };
+		A0C0DE000000000000000123 /* RelayEventIngester.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE000000000000000122 /* RelayEventIngester.swift */; };
+		A0C0DE000000000000000125 /* NostrEventVerifier.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE000000000000000124 /* NostrEventVerifier.swift */; };
+		A0C0DE000000000000000127 /* AppData.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE000000000000000126 /* AppData.swift */; };
+		A0C0DE00000000000000012B /* FeedStoreReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE00000000000000012A /* FeedStoreReader.swift */; };
+		A0C0DE00000000000000012D /* FeedStoreReaderTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE00000000000000012C /* FeedStoreReaderTests.swift */; };
+		A0C0DE00000000000000012F /* EventEngagementReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE00000000000000012E /* EventEngagementReader.swift */; };
+		A0C0DE000000000000000131 /* EventEngagementReaderTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE000000000000000130 /* EventEngagementReaderTests.swift */; };
+		A0C0DE000000000000000129 /* AppDataTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE000000000000000128 /* AppDataTests.swift */; };
+		A0C0DE000000000000000121 /* NostrEventStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE000000000000000120 /* NostrEventStoreTests.swift */; };
+		A0C0DE00000000000000011A /* GRDB in Frameworks */ = {isa = PBXBuildFile; productRef = A0C0DE000000000000000119 /* GRDB */; };
 		00B66D112EB80000007FF8F2 /* ProfileSearchTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00B66D102EB80000007FF8F2 /* ProfileSearchTests.swift */; };
 		C7A1B2C3D4E5F60718293A41 /* CrewGraphTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C7A1B2C3D4E5F60718293A42 /* CrewGraphTests.swift */; };
 		00B66E112EB90000007FF8F2 /* HomeFeedBackpressureTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00B66E102EB90000007FF8F2 /* HomeFeedBackpressureTests.swift */; };
@@ -134,6 +148,9 @@
 		A0C0DE000000000000000004 /* RemoteVideoCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE000000000000000003 /* RemoteVideoCache.swift */; };
 		A0C0DE00000000000000000A /* RemoteVideoResourceLoader.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE000000000000000009 /* RemoteVideoResourceLoader.swift */; };
 		A0C0DE000000000000000008 /* ByteRangeSet.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE000000000000000007 /* ByteRangeSet.swift */; };
+		A0C0DE000000000000000111 /* Transports.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE000000000000000110 /* Transports.swift */; };
+		A0C0DE000000000000000133 /* NetworkPathMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE000000000000000132 /* NetworkPathMonitor.swift */; };
+		A0C0DE000000000000000115 /* Jobs.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE000000000000000114 /* Jobs.swift */; };
 		14CDB0EE2A03F3A8003D6787 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 14CDB0ED2A03F3A8003D6787 /* Assets.xcassets */; };
 		A1C0A1C0A1C0A1C0A1C0A102 /* AppIcon.icon in Resources */ = {isa = PBXBuildFile; fileRef = A1C0A1C0A1C0A1C0A1C0A101 /* AppIcon.icon */; };
 		14CDB0F22A03F3A9003D6787 /* Preview Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 14CDB0F12A03F3A9003D6787 /* Preview Assets.xcassets */; };
@@ -327,6 +344,19 @@
 		00B66C002EB70000007FF8F2 /* ThreadProtocolTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThreadProtocolTests.swift; sourceTree = "<group>"; };
 		00B66C022EB70000007FF8F2 /* aTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = aTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		A0C0DE000000000000000028 /* EmbeddedEventTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EmbeddedEventTests.swift; sourceTree = "<group>"; };
+		A0C0DE000000000000000112 /* TransportTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TransportTests.swift; sourceTree = "<group>"; };
+		A0C0DE000000000000000116 /* JobTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JobTests.swift; sourceTree = "<group>"; };
+		A0C0DE00000000000000011C /* EventStoreBenchmarkTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EventStoreBenchmarkTests.swift; sourceTree = "<group>"; };
+		A0C0DE00000000000000011D /* NostrEventStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NostrEventStore.swift; sourceTree = "<group>"; };
+		A0C0DE000000000000000122 /* RelayEventIngester.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RelayEventIngester.swift; sourceTree = "<group>"; };
+		A0C0DE000000000000000124 /* NostrEventVerifier.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NostrEventVerifier.swift; sourceTree = "<group>"; };
+		A0C0DE000000000000000126 /* AppData.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppData.swift; sourceTree = "<group>"; };
+		A0C0DE00000000000000012A /* FeedStoreReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FeedStoreReader.swift; sourceTree = "<group>"; };
+		A0C0DE00000000000000012C /* FeedStoreReaderTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FeedStoreReaderTests.swift; sourceTree = "<group>"; };
+		A0C0DE00000000000000012E /* EventEngagementReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EventEngagementReader.swift; sourceTree = "<group>"; };
+		A0C0DE000000000000000130 /* EventEngagementReaderTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EventEngagementReaderTests.swift; sourceTree = "<group>"; };
+		A0C0DE000000000000000128 /* AppDataTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDataTests.swift; sourceTree = "<group>"; };
+		A0C0DE000000000000000120 /* NostrEventStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NostrEventStoreTests.swift; sourceTree = "<group>"; };
 		00B66D102EB80000007FF8F2 /* ProfileSearchTests.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = ProfileSearchTests.swift; sourceTree = "<group>"; };
 		C7A1B2C3D4E5F60718293A42 /* CrewGraphTests.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = CrewGraphTests.swift; sourceTree = "<group>"; };
 		00B66E102EB90000007FF8F2 /* HomeFeedBackpressureTests.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = HomeFeedBackpressureTests.swift; sourceTree = "<group>"; };
@@ -453,6 +483,9 @@
 		A0C0DE000000000000000003 /* RemoteVideoCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteVideoCache.swift; sourceTree = "<group>"; };
 		A0C0DE000000000000000009 /* RemoteVideoResourceLoader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteVideoResourceLoader.swift; sourceTree = "<group>"; };
 		A0C0DE000000000000000007 /* ByteRangeSet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ByteRangeSet.swift; sourceTree = "<group>"; };
+		A0C0DE000000000000000110 /* Transports.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Transports.swift; sourceTree = "<group>"; };
+		A0C0DE000000000000000132 /* NetworkPathMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NetworkPathMonitor.swift; sourceTree = "<group>"; };
+		A0C0DE000000000000000114 /* Jobs.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Jobs.swift; sourceTree = "<group>"; };
 		14CDB0ED2A03F3A8003D6787 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		A1C0A1C0A1C0A1C0A1C0A101 /* AppIcon.icon */ = {isa = PBXFileReference; lastKnownFileType = folder.iconcomposer.icon; path = AppIcon.icon; sourceTree = "<group>"; };
 		14CDB0EF2A03F3A8003D6787 /* a.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = a.entitlements; sourceTree = "<group>"; };
@@ -627,6 +660,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				A0C0DE00000000000000011A /* GRDB in Frameworks */,
 				14CDB1002A03F42F003D6787 /* NostrKit in Frameworks */,
 				14CDB11E2A04624C003D6787 /* SDWebImageSVGCoder in Frameworks */,
 				14CDB1212A046274003D6787 /* SDWebImageSwiftUI in Frameworks */,
@@ -645,6 +679,9 @@
 				A0C0DE000000000000000003 /* RemoteVideoCache.swift */,
 				A0C0DE000000000000000009 /* RemoteVideoResourceLoader.swift */,
 				A0C0DE000000000000000007 /* ByteRangeSet.swift */,
+				A0C0DE000000000000000110 /* Transports.swift */,
+				A0C0DE000000000000000132 /* NetworkPathMonitor.swift */,
+				A0C0DE000000000000000114 /* Jobs.swift */,
 				00B670002EBB0000007FF8F2 /* ContentSafety.swift */,
 				00D001002F00000000000001 /* Moderation.swift */,
 				00B676002EC10000007FF8F2 /* IncrementalListPagination.swift */,
@@ -662,9 +699,23 @@
 			isa = PBXGroup;
 			children = (
 				00B669DF2EAE67CB007FF8F2 /* Read */,
+				A0C0DE00000000000000011F /* Store */,
 				00B669E02EAE67D1007FF8F2 /* Write */,
 			);
 			path = Models;
+			sourceTree = "<group>";
+		};
+		A0C0DE00000000000000011F /* Store */ = {
+			isa = PBXGroup;
+			children = (
+				A0C0DE00000000000000011D /* NostrEventStore.swift */,
+				A0C0DE000000000000000122 /* RelayEventIngester.swift */,
+				A0C0DE000000000000000124 /* NostrEventVerifier.swift */,
+				A0C0DE000000000000000126 /* AppData.swift */,
+				A0C0DE00000000000000012A /* FeedStoreReader.swift */,
+				A0C0DE00000000000000012E /* EventEngagementReader.swift */,
+			);
+			path = Store;
 			sourceTree = "<group>";
 		};
 		00B669DF2EAE67CB007FF8F2 /* Read */ = {
@@ -994,6 +1045,13 @@
 				00B66C002EB70000007FF8F2 /* ThreadProtocolTests.swift */,
 				00B66D102EB80000007FF8F2 /* ProfileSearchTests.swift */,
 				A0C0DE000000000000000028 /* EmbeddedEventTests.swift */,
+				A0C0DE000000000000000112 /* TransportTests.swift */,
+				A0C0DE000000000000000116 /* JobTests.swift */,
+				A0C0DE00000000000000011C /* EventStoreBenchmarkTests.swift */,
+				A0C0DE000000000000000120 /* NostrEventStoreTests.swift */,
+				A0C0DE000000000000000128 /* AppDataTests.swift */,
+				A0C0DE00000000000000012C /* FeedStoreReaderTests.swift */,
+				A0C0DE000000000000000130 /* EventEngagementReaderTests.swift */,
 				C7A1B2C3D4E5F60718293A42 /* CrewGraphTests.swift */,
 				00B66E102EB90000007FF8F2 /* HomeFeedBackpressureTests.swift */,
 				00B66F102EBA0000007FF8F2 /* LinkPreviewTests.swift */,
@@ -1438,6 +1496,7 @@
 				14CDB0FF2A03F42F003D6787 /* NostrKit */,
 				14CDB11D2A04624C003D6787 /* SDWebImageSVGCoder */,
 				14CDB1202A046274003D6787 /* SDWebImageSwiftUI */,
+				A0C0DE000000000000000119 /* GRDB */,
 			);
 			productName = a;
 			productReference = 14CDB0E62A03F3A6003D6787 /* a.app */;
@@ -1478,6 +1537,7 @@
 				14CDB0FE2A03F42F003D6787 /* XCRemoteSwiftPackageReference "NostrKit" */,
 				14CDB11C2A04624C003D6787 /* XCRemoteSwiftPackageReference "SDWebImageSVGCoder" */,
 				14CDB11F2A046274003D6787 /* XCRemoteSwiftPackageReference "SDWebImageSwiftUI" */,
+				A0C0DE000000000000000118 /* XCRemoteSwiftPackageReference "GRDB.swift" */,
 			);
 			productRefGroup = 14CDB0E72A03F3A6003D6787 /* Products */;
 			projectDirPath = "";
@@ -1688,6 +1748,13 @@
 				00B66C012EB70000007FF8F2 /* ThreadProtocolTests.swift in Sources */,
 				00B66D112EB80000007FF8F2 /* ProfileSearchTests.swift in Sources */,
 				A0C0DE000000000000000029 /* EmbeddedEventTests.swift in Sources */,
+				A0C0DE000000000000000113 /* TransportTests.swift in Sources */,
+				A0C0DE000000000000000117 /* JobTests.swift in Sources */,
+				A0C0DE00000000000000011B /* EventStoreBenchmarkTests.swift in Sources */,
+				A0C0DE000000000000000121 /* NostrEventStoreTests.swift in Sources */,
+				A0C0DE000000000000000129 /* AppDataTests.swift in Sources */,
+				A0C0DE00000000000000012D /* FeedStoreReaderTests.swift in Sources */,
+				A0C0DE000000000000000131 /* EventEngagementReaderTests.swift in Sources */,
 				C7A1B2C3D4E5F60718293A41 /* CrewGraphTests.swift in Sources */,
 				00B66E112EB90000007FF8F2 /* HomeFeedBackpressureTests.swift in Sources */,
 				00B66F112EBA0000007FF8F2 /* LinkPreviewTests.swift in Sources */,
@@ -1706,6 +1773,15 @@
 				A0C0DE000000000000000004 /* RemoteVideoCache.swift in Sources */,
 				A0C0DE00000000000000000A /* RemoteVideoResourceLoader.swift in Sources */,
 				A0C0DE000000000000000008 /* ByteRangeSet.swift in Sources */,
+				A0C0DE000000000000000111 /* Transports.swift in Sources */,
+				A0C0DE000000000000000133 /* NetworkPathMonitor.swift in Sources */,
+				A0C0DE000000000000000115 /* Jobs.swift in Sources */,
+				A0C0DE00000000000000011E /* NostrEventStore.swift in Sources */,
+				A0C0DE000000000000000123 /* RelayEventIngester.swift in Sources */,
+				A0C0DE000000000000000125 /* NostrEventVerifier.swift in Sources */,
+				A0C0DE000000000000000127 /* AppData.swift in Sources */,
+				A0C0DE00000000000000012B /* FeedStoreReader.swift in Sources */,
+				A0C0DE00000000000000012F /* EventEngagementReader.swift in Sources */,
 				00B676012EC10000007FF8F2 /* IncrementalListPagination.swift in Sources */,
 				00B672012EBD0000007FF8F2 /* LegalView.swift in Sources */,
 				00B674012EBF0000007FF8F2 /* IdentityFaceMotionCatalog.swift in Sources */,
@@ -2167,6 +2243,14 @@
 				minimumVersion = 2.0.0;
 			};
 		};
+		A0C0DE000000000000000118 /* XCRemoteSwiftPackageReference "GRDB.swift" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/groue/GRDB.swift";
+			requirement = {
+				kind = upToNextMajorVersion;
+				minimumVersion = 7.0.0;
+			};
+		};
 /* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
@@ -2194,6 +2278,11 @@
 			isa = XCSwiftPackageProductDependency;
 			package = 14CDB11F2A046274003D6787 /* XCRemoteSwiftPackageReference "SDWebImageSwiftUI" */;
 			productName = SDWebImageSwiftUI;
+		};
+		A0C0DE000000000000000119 /* GRDB */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = A0C0DE000000000000000118 /* XCRemoteSwiftPackageReference "GRDB.swift" */;
+			productName = GRDB;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

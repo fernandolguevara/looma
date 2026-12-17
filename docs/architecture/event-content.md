@@ -132,12 +132,28 @@ is a typed model with a parser, a renderer fallback, fixtures and tests.
   relays. A relay limit bounds how many run at once, never which are asked.
   Replaceable articles are selected (newest wins) after every relay has
   answered or timed out; an id names one event, so the first valid answer wins.
-  Results are kept in bounded session caches, never in SwiftData: one
-  `NSCache` each for articles, other addressable events and lookup-only
-  events, at most 200 entries each (`EmbeddedEventLookup.bounded`).
+  Every event a lookup finds is verified and written to the device's event
+  store (`NostrEventStore`, SQLite through GRDB), never to SwiftData. A lookup
+  by id reads the store before any relay, so a quoted poll, voice message,
+  picture post or external note shows without a request once it has been seen;
+  addressable events can change, so they are always asked for and the store
+  keeps the newest. Parsed results are also kept in bounded session caches for
+  synchronous reads during layout: one `NSCache` each for articles, other
+  addressable events and lookup-only events, at most 200 entries each
+  (`EmbeddedEventLookup.bounded`).
 - **Quotes**: a `nevent` that names a lookup-only kind goes straight to
   `EmbeddedEventLookup`. A `note` or a `nevent` without a kind is a note until
-  no note answers, then it is tried as lookup-only. When a quoted note or
+  no note answers, then it is tried as lookup-only. `EventReferenceLookupJob`
+  runs these steps for quotes, reply parents and repost originals; cards that
+  show the same reference at once share one run (`JobRunner`), and the last
+  card to go away cancels it, which also stops its relay queries.
+- **Not found and could not load** are different answers. A reference is
+  "not found" only when every relay that was asked finished its answer (EOSE)
+  without it. A relay that timed out, failed, refused (CLOSED) or could not be
+  asked makes it "could not load", shown with Try Again; a timeout never reads
+  as "not found". Relays that are not connected are not asked, and when none
+  can be asked the reference could not be loaded. An event with the right id
+  that is not a supported kind is "not found". When a quoted note or
   lookup-only event is in a bounded session cache, a recreated feed cell
   measures the actual quote on its first layout pass. `NostrData.cachedQuote`
   reads those caches with the same routing as the lookup and returns a typed
@@ -151,6 +167,12 @@ is a typed model with a parser, a renderer fallback, fixtures and tests.
   A quoted poll or voice message follows the same safety rules as a quoted
   note (content warnings, blocked authors, hidden events) and has no thread
   to open, so its author line opens the author's profile.
+- **Actions on a quote**: a note quoted in a post shows its own actions under
+  it (like, comment, repost or quote, zaps received, share), and they act on
+  the quoted note, as a feed reply's parent does. One `EventActionBar` draws
+  them for both and for thread posts. Cards that only preview a note (the
+  composer, a direct message, search, a repost still loading) and quoted
+  polls, voice messages and picture posts show none.
 - **Picture posts** are kind 20 events whose pictures are `imeta` tags. A
   picture counts when its address is http(s) and its stated `m` type, if any,
   is an image; the same address counts once, at most 20. The `title` tag and

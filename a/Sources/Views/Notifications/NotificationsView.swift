@@ -487,7 +487,14 @@ private final class ActivityController: ObservableObject {
     )
     descriptor.fetchLimit = 1_000
 
-    return Set(((try? context.fetch(descriptor)) ?? []).map(\.eventId))
+    // The key's notes in the event store, plus older ones only SwiftData holds.
+    let stored = NostrEventStore.shared.recentEventSummariesNow(
+      kinds: [1],
+      authors: [publicKey],
+      limit: 1_000
+    )
+    return Set(stored.map(\.id))
+      .union(((try? context.fetch(descriptor)) ?? []).map(\.eventId))
   }
 
   private static func sortNewestFirst(_ lhs: ActivityItem, _ rhs: ActivityItem) -> Bool {

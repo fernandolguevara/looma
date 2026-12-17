@@ -1,4 +1,5 @@
 import AVFoundation
+import GRDB
 import NostrKit
 import SwiftData
 import SwiftUI
@@ -86,7 +87,7 @@ final class MessagingTests: XCTestCase {
     let recipient = try XCTUnwrap(privkey_to_pubkey(privkey: recipientKey))
     let container = try officialInboxContainer()
     let endpoint = URL(string: "https://example.com/api/moderation/")!
-    let sync = MessagingInboxSync()
+    let sync = try isolatedInboxSync()
     let message = try MessagingService().buildDirectMessage(currentUserPublicKey: owner, peerPublicKey: recipient, content: "Report resolved", createdAt: Date(timeIntervalSince1970: 100))
     let envelopes = try NIP17MessagingCryptoProvider().seal(message, senderPrivateKeyHex: ownerKey)
     let envelope = try XCTUnwrap(envelopes.first { $0.recipientPublicKey == recipient })
@@ -97,7 +98,7 @@ final class MessagingTests: XCTestCase {
     let duplicate = try await sync.ingestOfficialPage(page, endpoint: endpoint, ownerPublicKey: owner,
       privateKey: recipientKey, publicKey: recipient, modelContainer: container)
     XCTAssertEqual(duplicate, 0)
-    let newSync = MessagingInboxSync()
+    let newSync = try isolatedInboxSync()
     let cachedCursor = try await newSync.officialCursor(publicKey: recipient, endpoint: endpoint, modelContainer: container)
     let otherCursor = try await newSync.officialCursor(publicKey: owner, endpoint: endpoint, modelContainer: container)
     XCTAssertEqual(cachedCursor, 7)
@@ -120,7 +121,7 @@ final class MessagingTests: XCTestCase {
     let attacker = try XCTUnwrap(privkey_to_pubkey(privkey: attackerKey))
     let message = try MessagingService().buildDirectMessage(currentUserPublicKey: attacker, peerPublicKey: recipient, content: "Fake official notice")
     let envelope = try XCTUnwrap(NIP17MessagingCryptoProvider().seal(message, senderPrivateKeyHex: attackerKey).first { $0.recipientPublicKey == recipient })
-    let container = try officialInboxContainer(), sync = MessagingInboxSync()
+    let container = try officialInboxContainer(), sync = try isolatedInboxSync()
     let endpoint = URL(string: "https://example.com/api/moderation/")!
     do {
       _ = try await sync.ingestOfficialPage(ModerationOfficialInboxPage(events: [try officialEventJSON(envelope.event)], cursor: 99, hasMore: false),
@@ -157,6 +158,70 @@ final class MessagingTests: XCTestCase {
   private func officialInboxContainer() throws -> ModelContainer {
     let schema = Schema([RDirectMessage.self, RMessagingGiftWrapReceipt.self, RMessagingOfficialInboxCursor.self])
     return try ModelContainer(for: schema, configurations: [ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)])
+  }
+
+  /// An inbox sync that keeps the gift wraps it receives in its own
+  /// in-memory event store, never in the app's.
+  private func isolatedInboxSync(
+    cryptoProvider: MessagingCryptoProvider = NIP17MessagingCryptoProvider(),
+    store: NostrEventStore? = nil,
+    ingester: RelayEventIngester? = nil
+  ) throws -> MessagingInboxSync {
+    let store = try store ?? NostrEventStore(writer: DatabaseQueue())
+    return MessagingInboxSync(
+      cryptoProvider: cryptoProvider,
+      store: store,
+      ingester: ingester ?? RelayEventIngester(store: store)
+    )
+  }
+
+  @MainActor
+  func testReceivedGiftWrapsAreKeptInTheEventStoreAndOpenedFromThere() async throws {
+    let senderKey = String(repeating: "1", count: 64), recipientKey = String(repeating: "2", count: 64)
+    let sender = try XCTUnwrap(privkey_to_pubkey(privkey: senderKey))
+    let recipient = try XCTUnwrap(privkey_to_pubkey(privkey: recipientKey))
+    let message = try MessagingService().buildDirectMessage(
+      currentUserPublicKey: sender, peerPublicKey: recipient, content: "Kept sealed"
+    )
+    let wrap = try XCTUnwrap(
+      NIP17MessagingCryptoProvider().seal(message, senderPrivateKeyHex: senderKey)
+        .first { $0.recipientPublicKey == recipient }?.event
+    )
+    let store = try NostrEventStore(writer: DatabaseQueue())
+    let ingester = RelayEventIngester(store: store)
+    let sync = try isolatedInboxSync(store: store, ingester: ingester)
+    let messages = try officialInboxContainer()
+
+    let delivered: MessagingInboxSyncSummary = try await withCheckedThrowingContinuation { continuation in
+      sync.ingestLiveGiftWrap(
+        wrap, relayURL: URL(string: "wss://relay.example")!,
+        recipientPrivateKeyHex: recipientKey, recipientPublicKey: recipient,
+        modelContainer: messages
+      ) { continuation.resume(with: $0) }
+    }
+    await ingester.flushNow()
+
+    XCTAssertEqual(delivered.insertedMessageCount, 1)
+    // Only the signed, encrypted wrap is stored; the text stays out of it.
+    XCTAssertEqual(store.eventsNow(matching: StoreFilter()).map(\.id), [wrap.id])
+
+    // A device whose messages are gone (or that may open more now) reads the
+    // wrap from the store, once, without any relay.
+    let emptyMessages = try officialInboxContainer()
+    let opened = try MessagingInboxSync.openStoredGiftWraps(
+      recipientPrivateKeyHex: recipientKey, recipientPublicKey: recipient,
+      modelContainer: emptyMessages, cryptoProvider: NIP17MessagingCryptoProvider(), store: store
+    )
+    let openedAgain = try MessagingInboxSync.openStoredGiftWraps(
+      recipientPrivateKeyHex: recipientKey, recipientPublicKey: recipient,
+      modelContainer: emptyMessages, cryptoProvider: NIP17MessagingCryptoProvider(), store: store
+    )
+    XCTAssertEqual(opened, 1)
+    XCTAssertEqual(openedAgain, 0)
+    let rows = try ModelContext(emptyMessages).fetch(FetchDescriptor<RDirectMessage>())
+    XCTAssertEqual(rows.map(\.content), ["Kept sealed"])
+    let receipt = try XCTUnwrap(ModelContext(emptyMessages).fetch(FetchDescriptor<RMessagingGiftWrapReceipt>()).first)
+    XCTAssertTrue(receipt.relayURLs.isEmpty)
   }
 
   private func officialEventJSON(_ event: Event) throws -> String {
@@ -880,9 +945,10 @@ final class MessagingTests: XCTestCase {
     ))
     try context.save()
 
+    let inboxSync = try isolatedInboxSync()
     func ingest() async throws -> MessagingInboxSyncSummary {
       try await withCheckedThrowingContinuation { continuation in
-        MessagingInboxSync().ingestLiveGiftWrap(
+        inboxSync.ingestLiveGiftWrap(
           event, relayURL: URL(string: "wss://second.example")!,
           recipientPrivateKeyHex: recipientKey, recipientPublicKey: recipient, modelContainer: container
         ) { continuation.resume(with: $0) }
@@ -908,7 +974,7 @@ final class MessagingTests: XCTestCase {
       content: "invalid encrypted content"
     )
     let cryptoProvider = RejectingMessagingCryptoProvider()
-    let sync = MessagingInboxSync(cryptoProvider: cryptoProvider)
+    let sync = try isolatedInboxSync(cryptoProvider: cryptoProvider)
     let container = try officialInboxContainer()
 
     func ingest() async throws {

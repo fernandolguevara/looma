@@ -1,6 +1,7 @@
 // a
 
 import Kingfisher
+import NostrKit
 import SwiftData
 import SwiftUI
 
@@ -1183,7 +1184,10 @@ struct HomeView: View {
       },
       onScrollOffsetChange: updateFeedScroll,
       onPull: pullRefresh.updatePull,
-      onDragEnded: finishPullGesture
+      onDragEnded: finishPullGesture,
+      onPrefetchRows: { rows in
+        EventRenderCache.shared.prerender(rows.map { EventViewModel(feedItem: $0.item) })
+      }
     )
     .ignoresSafeArea(.container, edges: .vertical)
   }
@@ -1829,10 +1833,8 @@ struct CrewSettingsContent: View {
         Text("Follow people to build your circle.")
       } else if !request.online {
         Text("Connect to relays to recalculate.")
-      } else if let checked = graph.progress {
-        ProgressView(value: Double(checked), total: Double(total)) {
-          Text("Checking \(checked) of ^[\(total) follow list](inflect: true)")
-        }
+      } else if let activity = graph.activity {
+        CrewGraphActivityView(activity: activity, total: total)
       } else if graph.failed {
         Label("Couldn’t update the circle. Try again.", systemImage: "exclamationmark.triangle")
       } else if let pending = graph.snapshot?.pending.count, pending > 0 {
@@ -1840,6 +1842,39 @@ struct CrewSettingsContent: View {
       }
     } else {
       Text("Waiting for your follow list.")
+    }
+  }
+}
+
+/// What the running Circle of Trust pass is doing, in words built only from
+/// the events it reports. The current step shimmers while it runs, the way
+/// agent interfaces show live work.
+private struct CrewGraphActivityView: View {
+  let activity: JobState
+  let total: Int
+
+  private var isRanking: Bool {
+    activity.step == CrewGraphRefreshJob.Step.ranking.rawValue
+  }
+
+  var body: some View {
+    let checked = isRanking ? total : min(activity.done, total)
+    let unanswered = activity.unansweredSourceCount
+    VStack(alignment: .leading, spacing: 4) {
+      ProgressView(value: Double(checked), total: Double(max(total, 1))) {
+        Group {
+          if isRanking {
+            Text("Ranking shared follows")
+          } else {
+            Text("Reading \(checked) of ^[\(total) follow list](inflect: true)")
+          }
+        }
+        .skeletonShimmer(isActive: activity.isRunning)
+      }
+      if !isRanking, unanswered > 0 {
+        Text("^[\(unanswered) relay](inflect: true) not answering")
+          .foregroundStyle(.secondary)
+      }
     }
   }
 }
@@ -2419,7 +2454,14 @@ final class FeedEventSupplementStore: ObservableObject {
 
   private var modelContainer: ModelContainer?
   private weak var nostrData: NostrData?
-  private var textNoteObserverID: UUID?
+  private var storeObserverID: UUID?
+  /// Reposts and replies from the event store for `storedEngagementIDs`. It
+  /// is read asynchronously, so the main thread never waits for the store;
+  /// `refresh` uses the last result and runs again when a new one differs.
+  private var storedEngagement = EventEngagementReader.Engagement()
+  private var storedEngagementIDs = Set<String>()
+  private var storedEngagementTask: Task<Void, Never>?
+  private var loadingStoredEngagementIDs: Set<String>?
   private var activityObserverID: UUID?
   private var profileObserverID: UUID?
   private var visibleItems: [FeedItem] = []
@@ -2434,10 +2476,8 @@ final class FeedEventSupplementStore: ObservableObject {
 
     self.modelContainer = modelContainer
     self.nostrData = nostrData
-    textNoteObserverID = nostrData.observePersistedTextNotes { [weak self] summaries in
-      Task { @MainActor in
-        self?.refreshIfAffected(by: summaries)
-      }
+    storeObserverID = RelayEventIngester.shared.observeStoredEvents { [weak self] events in
+      self?.refreshIfAffected(byStored: events)
     }
     activityObserverID = nostrData.observePersistedActivityItems { [weak self] items in
       Task { @MainActor in
@@ -2487,15 +2527,27 @@ final class FeedEventSupplementStore: ObservableObject {
     return (visibleItems + cachedItems).filter { seen.insert($0.id).inserted }
   }
 
-  private func refreshIfAffected(by summaries: [PersistedTextNoteSummary]) {
-    let targetEventIDs = Set(presentedItems.map(\.eventId))
-    guard summaries.contains(where: { summary in
-      targetEventIDs.contains(summary.eventId)
-        || summary.replyEventId.map(targetEventIDs.contains) == true
-    }) else {
-      return
+  /// Reposts and replies the event store just added for a presented note.
+  private func refreshIfAffected(byStored events: [Event]) {
+    let eventIDs = Set(presentedItems.map(\.eventId))
+    guard EventEngagementReader.touches(events, eventIDs: eventIDs) else { return }
+    loadStoredEngagement(for: eventIDs)
+  }
+
+  /// Reads the store's reposts and replies for these notes off the main
+  /// thread; supplements are rebuilt only when the answer changed.
+  private func loadStoredEngagement(for eventIDs: Set<String>) {
+    storedEngagementTask?.cancel()
+    loadingStoredEngagementIDs = eventIDs
+    storedEngagementTask = Task { [weak self] in
+      let engagement = await EventEngagementReader.engagement(for: eventIDs)
+      guard !Task.isCancelled, let self else { return }
+      self.loadingStoredEngagementIDs = nil
+      self.storedEngagementIDs = eventIDs
+      guard engagement != self.storedEngagement else { return }
+      self.storedEngagement = engagement
+      self.refresh()
     }
-    refresh()
   }
 
   private func refreshIfAffected(by items: [ActivityItem]) {
@@ -2592,6 +2644,13 @@ final class FeedEventSupplementStore: ObservableObject {
       for: targetEventIDs,
       in: context
     )
+    // Reposts and replies from the event store, merged with the older rows
+    // only SwiftData still holds. A newly presented note is read in the
+    // background and shown with its store counts once they arrive.
+    let storedEngagement = storedEngagement
+    if targetEventIDs != storedEngagementIDs, targetEventIDs != loadingStoredEngagementIDs {
+      loadStoredEngagement(for: targetEventIDs)
+    }
     let textRepliesByEventID = fetchTextReplies(
       for: targetEventIDs,
       in: context
@@ -2617,14 +2676,17 @@ final class FeedEventSupplementStore: ObservableObject {
       )
       let reposterPublicKeySet = Set(
         (repostsByEventID[item.eventId] ?? [])
-          .map(\.publicKey)
-      )
+          .map { $0.publicKey.lowercased() }
+      ).union(storedEngagement.reposterPublicKeys(of: item.eventId))
       let textReplies = textRepliesByEventID[item.eventId] ?? []
       let threadReplies = threadRepliesByParentKey["e:\(item.eventId)"] ?? []
-      let commentIDs = Set(textReplies.map(\.eventId)).union(threadReplies.map(\.eventId))
+      let commentIDs = Set(textReplies.map(\.eventId))
+        .union(threadReplies.map(\.eventId))
+        .union(storedEngagement.replyIDs(to: item.eventId))
       let selectedKey = selectedPublicKeyHex?.lowercased()
       let isCommentedBySelectedKey = selectedKey.map { key in
         textReplies.contains { $0.publicKey.lowercased() == key }
+          || storedEngagement.hasReply(to: item.eventId, by: key)
           || threadReplies.contains {
             $0.threadItem()?.publicKey.lowercased() == key
           }
@@ -2655,7 +2717,7 @@ final class FeedEventSupplementStore: ObservableObject {
         ),
         isLikedBySelectedKey: selectedPublicKeyHex.map(likerPublicKeys.contains) ?? false,
         isCommentedBySelectedKey: isCommentedBySelectedKey,
-        isRepostedBySelectedKey: selectedPublicKeyHex.map(reposterPublicKeySet.contains) ?? false,
+        isRepostedBySelectedKey: selectedKey.map(reposterPublicKeySet.contains) ?? false,
         isZappedBySelectedKey: selectedPublicKeyHex.map { publicKey in
           let key = publicKey.lowercased()
           return zapReceipts.contains { !$0.isAnonymous && $0.senderPublicKey.lowercased() == key }
@@ -2831,15 +2893,15 @@ final class FeedEventSupplementStore: ObservableObject {
 
   deinit {
     let nostrData = nostrData
-    let textNoteObserverID = textNoteObserverID
     let activityObserverID = activityObserverID
     let profileObserverID = profileObserverID
     let profileMetadataRequests = profileMetadataRequests
+    if let storeObserverID {
+      RelayEventIngester.shared.removeObserver(storeObserverID)
+    }
+    storedEngagementTask?.cancel()
 
     Task { @MainActor in
-      if let textNoteObserverID {
-        nostrData?.removePersistedTextNoteObserver(textNoteObserverID)
-      }
       if let activityObserverID {
         nostrData?.removePersistedActivityObserver(activityObserverID)
       }

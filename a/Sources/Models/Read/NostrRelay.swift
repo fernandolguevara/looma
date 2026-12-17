@@ -15,18 +15,19 @@
     - `subscribe()` / `unsubscribe()`: Convenience methods to manage all subscriptions at once.
 
  3. **Message Handling**
-    - `receiveMessage()`: Listens continuously for incoming WebSocket messages and forwards them to `parse()`.
+    - `handleSocketEvent(_:from:)`: Receives the socket's frames one at a time and forwards them to `parse()`.
     - `parse(_:)`: Processes messages based on type (event, notice, EOSE).
-      Creates, updates, or links local records (`RUserProfile`, `RTextNote`, `RContactList`) using **SwiftData**.
-      Temporary in-memory storage is used before the initial data bootstrap completes.
-      Incoming profile and text-note events are deduped, buffered, and saved in small batches.
+      Every event goes to the device's event store (`RelayEventIngester`); notes
+      and reposts are read from there. Profiles, contact lists, reactions, zaps
+      and activity are still saved to SwiftData (`RUserProfile`, `RContactList`, …),
+      deduped, buffered, and written in small batches.
 
  4. **Bootstrap Logic**
-    - Flushes buffered profiles and notes after the first EOSE (“End of Stored Events”) signal.
+    - Flushes buffered records after the first EOSE (“End of Stored Events”) signal.
     - After bootstrap, new events continue through the same bounded write buffer.
 
  5. **Integration**
-    - Conforms to `URLSessionWebSocketDelegate` to manage WebSocket lifecycle callbacks.
+    - Opens its socket through `RelayTransport` and handles that socket's lifecycle events.
     - Works together with `NostrData` to manage relay connections and persisted data.
 
  In short, `NostrRelay` handles the live connection to Nostr relays, syncing network events into SwiftData models for offline and real-time use.
@@ -77,11 +78,6 @@ private final class NostrEventIngestionGate {
   }
 }
 
-struct RelayPersistenceEvent: Sendable {
-  let encodedEvent: Data
-  let origin: PersistedTextNoteSummary.Origin
-}
-
 struct RelayFollowPersistenceEvent: Sendable {
   let eventID: String
   let followerPublicKey: String
@@ -101,28 +97,21 @@ struct RelayMuteListPage: Sendable {
 
 struct RelayPersistenceBatch: Sendable {
   let profileEvents: [Data]
-  let textNoteEvents: [RelayPersistenceEvent]
-  let repostEvents: [RelayPersistenceEvent]
   let reactionEvents: [Data]
   let zapReceipts: [ValidatedZapReceipt]
   let followEvents: [RelayFollowPersistenceEvent]
   let threadActivityEvents: [RelayActivityPersistenceEvent]
-  let profileFetchedTextNoteIDs: Set<String>
 
   var isEmpty: Bool {
     profileEvents.isEmpty
-      && textNoteEvents.isEmpty
-      && repostEvents.isEmpty
       && reactionEvents.isEmpty
       && zapReceipts.isEmpty
       && followEvents.isEmpty
       && threadActivityEvents.isEmpty
-      && profileFetchedTextNoteIDs.isEmpty
   }
 }
 
 struct RelayPersistenceResult: Sendable {
-  let textNoteSummaries: [PersistedTextNoteSummary]
   let activityItems: [ActivityItem]
   let didPersistProfiles: Bool
   let errorDescription: String?
@@ -172,7 +161,6 @@ actor RelayPersistenceActor {
   func ingest(_ batch: RelayPersistenceBatch) -> RelayPersistenceResult {
     guard !batch.isEmpty else {
       return RelayPersistenceResult(
-        textNoteSummaries: [],
         activityItems: [],
         didPersistProfiles: false,
         errorDescription: nil
@@ -181,7 +169,6 @@ actor RelayPersistenceActor {
 
     let decoder = JSONDecoder()
     var profileCache: [String: RUserProfile] = [:]
-    var textNoteSummaries: [PersistedTextNoteSummary] = []
     var activityItems: [ActivityItem] = []
     var didPersistProfiles = false
     var insertedReactionCount = 0
@@ -194,34 +181,6 @@ actor RelayPersistenceActor {
       didPersistProfiles = upsertProfileEvent(event, profileCache: &profileCache)
         || didPersistProfiles
     }
-
-    for pendingEvent in batch.textNoteEvents {
-      guard let event = try? decoder.decode(Event.self, from: pendingEvent.encodedEvent) else {
-        continue
-      }
-      if let summary = insertTextNoteEvent(
-        event,
-        origin: pendingEvent.origin,
-        profileCache: &profileCache
-      ) {
-        textNoteSummaries.append(summary)
-      }
-    }
-
-    for pendingEvent in batch.repostEvents {
-      guard let event = try? decoder.decode(Event.self, from: pendingEvent.encodedEvent) else {
-        continue
-      }
-      if let summary = insertRepostEvent(
-        event,
-        origin: pendingEvent.origin,
-        profileCache: &profileCache
-      ) {
-        textNoteSummaries.append(summary)
-      }
-    }
-
-    markProfileFetchedTextNotes(batch.profileFetchedTextNoteIDs)
 
     for data in batch.reactionEvents {
       guard let event = try? decoder.decode(Event.self, from: data),
@@ -318,7 +277,6 @@ actor RelayPersistenceActor {
         threadActivityInsertionsSincePrune = 0
       }
       return RelayPersistenceResult(
-        textNoteSummaries: textNoteSummaries,
         activityItems: activityItems,
         didPersistProfiles: didPersistProfiles,
         errorDescription: nil
@@ -326,7 +284,6 @@ actor RelayPersistenceActor {
     } catch {
       modelContext.rollback()
       return RelayPersistenceResult(
-        textNoteSummaries: [],
         activityItems: [],
         didPersistProfiles: false,
         errorDescription: error.localizedDescription
@@ -385,142 +342,6 @@ actor RelayPersistenceActor {
     }
     profile.createdAt = eventDate
     return metadataChanged
-  }
-
-  private func insertTextNoteEvent(
-    _ event: Event,
-    origin: PersistedTextNoteSummary.Origin,
-    profileCache: inout [String: RUserProfile]
-  ) -> PersistedTextNoteSummary? {
-    guard TextNoteFeedPolicy.accepts(content: event.content) else { return nil }
-    if let existing = textNote(eventID: event.id) {
-      existing.backfillEventTags(from: event)
-      return nil
-    }
-
-    let textNote = RTextNote.create(with: event)
-    textNote.userProfile = existingProfileForPublicKey(
-      event.publicKey,
-      profileCache: &profileCache
-    )
-    modelContext.insert(textNote)
-    return PersistedTextNoteSummary(
-      eventId: textNote.eventId,
-      publicKey: textNote.publicKey,
-      content: textNote.content,
-      createdAt: textNote.createdAt,
-      replyEventId: textNote.replyEventId.isEmpty ? nil : textNote.replyEventId,
-      hashtags: textNote.taggedHashtags,
-      isSensitiveContent: textNote.isSensitiveContent,
-      sensitiveContentReason: textNote.sensitiveContentReason,
-      origin: origin,
-      eventTags: textNote.eventTags
-    )
-  }
-
-  private func insertRepostEvent(
-    _ event: Event,
-    origin: PersistedTextNoteSummary.Origin,
-    profileCache: inout [String: RUserProfile]
-  ) -> PersistedTextNoteSummary? {
-    let targetTextNote: RTextNote?
-    if let embeddedEvent = RRepost.embeddedTextNoteEvent(from: event) {
-      guard TextNoteFeedPolicy.accepts(content: embeddedEvent.content) else { return nil }
-      targetTextNote = upsertEmbeddedTextNoteEvent(embeddedEvent, profileCache: &profileCache)
-    } else if let targetEventID = RRepost.targetEventID(from: event) {
-      targetTextNote = textNote(eventID: targetEventID)
-    } else {
-      targetTextNote = nil
-    }
-
-    if let targetTextNote,
-      !TextNoteFeedPolicy.accepts(content: targetTextNote.content)
-    {
-      return nil
-    }
-
-    let repost: RRepost
-    if let existing = storedRepost(eventID: event.id) {
-      guard existing.targetTextNote == nil, let targetTextNote else { return nil }
-      existing.targetTextNote = targetTextNote
-      existing.targetPublicKey = targetTextNote.publicKey
-      repost = existing
-    } else {
-      guard let created = RRepost.create(with: event, targetTextNote: targetTextNote) else {
-        return nil
-      }
-      repost = created
-      modelContext.insert(repost)
-    }
-
-    repost.userProfile = existingProfileForPublicKey(
-      event.publicKey,
-      profileCache: &profileCache
-    )
-
-    guard let targetTextNote else {
-      guard let reference = RRepost.originalReference(from: event) else { return nil }
-      return PersistedTextNoteSummary(
-        id: repost.eventId,
-        eventId: reference.id,
-        publicKey: reference.publicKey ?? repost.targetPublicKey,
-        content: "",
-        createdAt: repost.createdAt,
-        eventCreatedAt: repost.createdAt,
-        origin: origin,
-        repost: FeedRepost(repost: repost),
-        unresolvedRepostReference: reference
-      )
-    }
-
-    return PersistedTextNoteSummary(
-      id: repost.eventId,
-      eventId: targetTextNote.eventId,
-      publicKey: targetTextNote.publicKey,
-      content: targetTextNote.content,
-      createdAt: repost.createdAt,
-      eventCreatedAt: targetTextNote.createdAt,
-      hashtags: targetTextNote.taggedHashtags,
-      isSensitiveContent: targetTextNote.isSensitiveContent,
-      sensitiveContentReason: targetTextNote.sensitiveContentReason,
-      origin: origin,
-      repost: FeedRepost(repost: repost)
-    )
-  }
-
-  private func storedRepost(eventID: String) -> RRepost? {
-    let targetEventID = eventID
-    var descriptor = FetchDescriptor<RRepost>(
-      predicate: #Predicate { $0.eventId == targetEventID }
-    )
-    descriptor.fetchLimit = 1
-    return try? modelContext.fetch(descriptor).first
-  }
-
-  private func upsertEmbeddedTextNoteEvent(
-    _ event: Event,
-    profileCache: inout [String: RUserProfile]
-  ) -> RTextNote {
-    if let existing = textNote(eventID: event.id) {
-      existing.backfillEventTags(from: event)
-      return existing
-    }
-
-    let textNote = RTextNote.create(with: event)
-    textNote.userProfile = existingProfileForPublicKey(
-      event.publicKey,
-      profileCache: &profileCache
-    )
-    modelContext.insert(textNote)
-    return textNote
-  }
-
-  private func markProfileFetchedTextNotes(_ eventIDs: Set<String>) {
-    guard !eventIDs.isEmpty else { return }
-    let fetchDate = Date()
-    for eventID in eventIDs {
-      textNote(eventID: eventID)?.lastProfileFetchDate = fetchDate
-    }
   }
 
   private func insertReactionEvent(_ event: Event) -> RReaction? {
@@ -631,24 +452,7 @@ actor RelayPersistenceActor {
     return activityItem
   }
 
-  private func textNote(eventID: String) -> RTextNote? {
-    let targetEventID = eventID
-    var descriptor = FetchDescriptor<RTextNote>(
-      predicate: #Predicate { $0.eventId == targetEventID }
-    )
-    descriptor.fetchLimit = 1
-    return try? modelContext.fetch(descriptor).first
-  }
-
   private func exists<Model: PersistentModel>(_ type: Model.Type, eventID: String) -> Bool {
-    if type == RRepost.self {
-      let targetEventID = eventID
-      var descriptor = FetchDescriptor<RRepost>(
-        predicate: #Predicate { $0.eventId == targetEventID }
-      )
-      descriptor.fetchLimit = 1
-      return ((try? modelContext.fetch(descriptor)) ?? []).isEmpty == false
-    }
     if type == RReaction.self {
       let targetEventID = eventID
       var descriptor = FetchDescriptor<RReaction>(
@@ -787,6 +591,12 @@ actor RelayPersistenceActor {
   }
 }
 
+/// One relay's answer to a lookup by id, and how the relay ended it.
+struct RelayEventLookupPage {
+  let items: [FeedItem]
+  let outcome: SourceOutcome
+}
+
 /// How many times, and how soon, a relay that dropped is asked to reconnect.
 ///
 /// Opening the socket proves nothing: some relays accept the upgrade and then
@@ -829,7 +639,6 @@ final class NostrRelay: NSObject, @unchecked Sendable {
   private static let rawFeedEventKinds = [1, 6]
   private static let reactionHistoryWindow: TimeInterval = -6 * 60 * 60
   private static let reactionSubscriptionLimit = 500
-  private static let maxBufferedTextNotes = 120
   private static let maxBufferedProfiles = 180
   private static let maxBufferedReactions = 200
   private static let maxPendingZapReceipts = 200
@@ -867,7 +676,6 @@ final class NostrRelay: NSObject, @unchecked Sendable {
   let modelContainer: ModelContainer
   private let persistenceActor: RelayPersistenceActor
   private let homeLiveAdmission: (String, Int64, FeedItem?) -> HomeLiveAdmissionResult
-  var onTextNotesPersisted: (([PersistedTextNoteSummary]) -> Void)?
   var onActivityItemsPersisted: (([ActivityItem]) -> Void)?
   var onProfilesPersisted: (() -> Void)?
   /// Reports every followers page with all followers found so far in the
@@ -875,8 +683,13 @@ final class NostrRelay: NSObject, @unchecked Sendable {
   var onFollowersPage:
     ((_ ownerPublicKey: String, _ refreshID: UUID, _ publicKeys: Set<String>, _ isFinished: Bool) -> Void)?
 
-  var webSocketTask: URLSessionWebSocketTask?
-  private var webSocketSession: URLSession?
+  /// The socket this relay owns. Events from any other socket, such as one
+  /// retired by a reconnect, are ignored.
+  var connection: (any RelayConnection)?
+  /// Frames are decoded and their events verified here, off the main thread.
+  private lazy var decodingQueue = DispatchQueue(
+    label: "nostr.relay.decode.\(urlString)", qos: .userInitiated
+  )
   var connected = false
   var isConnecting = false
   var shouldReconnect = false
@@ -915,11 +728,9 @@ final class NostrRelay: NSObject, @unchecked Sendable {
   private var muteListSubs: [MuteListSub] = []
   private var repostLookupSubs: [RepostLookupSub] = []
   private var repostLookupQueue: [String] = []
-  private var pendingRepostLookupsByTargetID: [String: [PendingRepostEvent]] = [:]
+  private var pendingRepostLookupsByTargetID: [String: [Event]] = [:]
   private var activeRepostLookupTargetIDs = Set<String>()
   private var textNoteFeedScope: TextNoteFeedScope = .global
-  private var pendingTextNoteEvents: [PendingTextNoteEvent] = []
-  private var pendingRepostEvents: [PendingRepostEvent] = []
   private var pendingProfileEvents: [Event] = []
   private var pendingReactionEvents: [Event] = []
   private var pendingZapReceipts: [ValidatedZapReceipt] = []
@@ -928,7 +739,6 @@ final class NostrRelay: NSObject, @unchecked Sendable {
   private var zapReceiptEventIDs = Set<String>()
   private var pendingFollowNotificationEvents: [RelayFollowPersistenceEvent] = []
   private var pendingThreadActivityEvents: [PendingThreadActivityEvent] = []
-  private var profileFetchedTextNoteIDs = Set<String>()
   private var flushWorkItem: DispatchWorkItem?
   private var profileRefreshWorkItem: DispatchWorkItem?
   private var persistenceTask: Task<Void, Never>?
@@ -991,29 +801,58 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     pingTimer?.invalidate()
     pingTimer = nil
 
-    // Retire any previous attempt before installing the new connection. A URLSession
-    // retains its delegate until invalidated, so keeping these sessions around lets
-    // stale callbacks reopen subscriptions and schedule parallel reconnect loops.
-    let previousTask = webSocketTask
-    let previousSession = webSocketSession
-    webSocketTask = nil
-    webSocketSession = nil
-    previousTask?.cancel(with: .goingAway, reason: nil)
-    previousSession?.invalidateAndCancel()
+    // Retire any previous attempt before installing the new connection. A closed
+    // socket reports nothing more, so stale callbacks cannot reopen
+    // subscriptions or schedule parallel reconnect loops.
+    let previousConnection = connection
+    connection = nil
+    previousConnection?.close()
 
     shouldReconnect = true
     isConnecting = true
     connectionID = UUID().uuidString
-    let activeConnectionID = connectionID
     logRelay("CONNECT")
 
-    let request = URLRequest.nostrRelayWebSocket(url)
-    let session = URLSession(configuration: .default, delegate: self, delegateQueue: .main)
-    let task = session.webSocketTask(with: request)
-    webSocketSession = session
-    webSocketTask = task
-    task.resume()
-    receiveMessage(from: task, connectionID: activeConnectionID)
+    connection = RelayTransport.shared.open(url, on: decodingQueue) { [weak self] socket, event in
+      self?.receive(event, from: socket)
+    }
+  }
+
+  /// Runs on `decodingQueue`. A text frame is decoded and, when it carries an
+  /// event, its id and signature are verified here; an event that does not
+  /// verify is dropped before any feed, lookup or page sees it. The result is
+  /// then handled on the main queue, waiting for it, so frames stay in order
+  /// (an event before its EOSE) and a busy main thread still slows the relay
+  /// down.
+  private func receive(_ event: RelaySocketEvent, from socket: any RelayConnection) {
+    guard case .frame(let frame) = event else {
+      DispatchQueue.main.sync { self.handleSocketEvent(event, from: socket) }
+      return
+    }
+    var message: RelayMessage?
+    if case .text(let text) = frame {
+      message = try? RelayMessage(text: text)
+    }
+    if case .event(_, let nostrEvent)? = message {
+      if !NostrEventVerifier.shared.isValid(nostrEvent) {
+        message = nil
+      } else if nostrEvent.kind.integerValue == 6 {
+        // A repost's embedded note is verified here as well, so the main
+        // thread finds its signature already checked.
+        _ = RRepost.embeddedTextNoteEvent(from: nostrEvent)
+      }
+    }
+    DispatchQueue.main.sync { self.handleDecodedFrame(message, from: socket) }
+  }
+
+  /// A frame from the socket, already decoded and verified off the main
+  /// thread; nil when it was not a message or its event did not verify.
+  func handleDecodedFrame(_ message: RelayMessage?, from socket: any RelayConnection) {
+    guard owns(socket) else { return }
+    reconnectBackoff.recordHealthyConnection()
+    if let message {
+      parse(message)
+    }
   }
 
   func needsProfileSub(for nextAuthors: Set<String>) -> Bool {
@@ -1053,13 +892,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
       ])
       if let profileSub {
         if let cm = try? ClientMessage.subscribe(profileSub).string() {
-          self.webSocketTask?.send(
-            .string(cm),
-            completionHandler: { error in
-              if let error = error {
-                print(error)
-              }
-            })
+          send(cm)
         }
       }
     }
@@ -1068,13 +901,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
   func unsubscribeProfiles() {
     if let profileSub = profileSub, connected {
       if let cm = try? ClientMessage.unsubscribe(profileSub.id).string() {
-        self.webSocketTask?.send(
-          .string(cm),
-          completionHandler: { error in
-            if let error {
-              print(error)
-            }
-          })
+        send(cm)
       }
     }
     self.profileSub = nil
@@ -1130,57 +957,10 @@ final class NostrRelay: NSObject, @unchecked Sendable {
   func unsubscribeTextNotes() {
     if let textNoteSub = textNoteSub, connected {
       if let cm = try? ClientMessage.unsubscribe(textNoteSub.id).string() {
-        self.webSocketTask?.send(
-          .string(cm),
-          completionHandler: { error in
-            if let error {
-              print(error)
-            }
-          })
+        send(cm)
       }
     }
     self.textNoteSub = nil
-  }
-
-  func subscribeOlderTextNotes(
-    until date: Date,
-    limit: Int,
-    scope: TextNoteFeedScope = .global,
-    completion: @escaping ([PersistedTextNoteSummary]) -> Void
-  ) {
-    let until = Timestamp(date: date)
-    let subscriptionID = UUID().uuidString
-    let standardFilters = standardTextNoteFilters(
-      scope: scope,
-      since: nil,
-      until: until,
-      limit: limit
-    )
-    let rawFilters =
-      standardFilters == nil
-      ? rawTextNoteFilters(scope: scope, since: nil, until: until, limit: limit)
-      : nil
-
-    guard standardFilters?.isEmpty == false || rawFilters?.isEmpty == false else {
-      completion([])
-      return
-    }
-
-    let subscription = Subscription(filters: standardFilters ?? [], id: subscriptionID)
-
-    let pageSub = TextNotePageSub(
-      subscription: subscription,
-      rawFilters: rawFilters,
-      scope: scope,
-      includeReplies: false,
-      purpose: .older,
-      receivedEvents: [],
-      summaryCompletion: completion,
-      feedItemCompletion: nil
-    )
-    textNotePageSubs.append(pageSub)
-    sendTextNotePageSubscribe(pageSub)
-    scheduleOlderTextNotePageTimeout(subscriptionID: subscription.id)
   }
 
   func subscribeOlderFeedItems(
@@ -1217,8 +997,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
       includeReplies: includeReplies,
       purpose: .older,
       receivedEvents: [],
-      summaryCompletion: nil,
-      feedItemCompletion: completion
+      completion: completion
     )
     textNotePageSubs.append(pageSub)
     logRelay(
@@ -1259,8 +1038,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
       includeReplies: includeReplies,
       purpose: .latest,
       receivedEvents: [],
-      summaryCompletion: nil,
-      feedItemCompletion: completion
+      completion: completion
     )
     textNotePageSubs.append(pageSub)
     logRelay(
@@ -1304,24 +1082,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     logRelay(
       "PAGE-END purpose=\(sub.purpose.logValue) reason=\(reason) sub=\(subscriptionID) scope=\(sub.scope.debugDescription) receivedEvents=\(sortedEvents.count) feedItems=\(feedItems.count)"
     )
-    let summaries = feedItems
-      .map {
-        PersistedTextNoteSummary(
-          id: $0.id,
-          eventId: $0.eventId,
-          publicKey: $0.pubkey,
-          content: $0.content,
-          createdAt: $0.createdAt,
-          eventCreatedAt: $0.eventCreatedAt,
-          hashtags: $0.hashtags,
-          isSensitiveContent: $0.isSensitiveContent,
-          sensitiveContentReason: $0.sensitiveContentReason,
-          repost: $0.repost
-        )
-      }
-
-    sub.summaryCompletion?(summaries)
-    sub.feedItemCompletion?(
+    sub.completion(
       FeedPage(
         items: feedItems,
         cursor: cursor,
@@ -1336,8 +1097,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
 
     for sub in subs {
       unsubscribe(subscriptionID: sub.subscription.id)
-      sub.summaryCompletion?([])
-      sub.feedItemCompletion?(FeedPage(items: [], cursor: nil, exhausted: true))
+      sub.completion(FeedPage(items: [], cursor: nil, exhausted: true))
     }
   }
 
@@ -1661,15 +1421,14 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     let includeReplies: Bool
     let purpose: TextNotePagePurpose
     var receivedEvents: [Event]
-    let summaryCompletion: (([PersistedTextNoteSummary]) -> Void)?
-    let feedItemCompletion: ((FeedPage<FeedItem>) -> Void)?
+    let completion: (FeedPage<FeedItem>) -> Void
   }
 
   private struct EventLookupSub {
     let subscription: Subscription
     let eventID: String
     var receivedEvents: [Event]
-    let completion: ([FeedItem]) -> Void
+    let completion: (RelayEventLookupPage) -> Void
   }
 
   private struct ThreadPageSub {
@@ -1972,9 +1731,11 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     var receivedEvents: [Event]
   }
 
+  /// Asks this relay for one note by id. The page says how the relay ended:
+  /// EOSE, the watchdog, or a dropped connection.
   func subscribeTextNoteEvent(
     eventID: String,
-    completion: @escaping ([FeedItem]) -> Void
+    completion: @escaping (RelayEventLookupPage) -> Void
   ) {
     let subscription = Subscription(
       filters: [
@@ -2001,11 +1762,11 @@ final class NostrRelay: NSObject, @unchecked Sendable {
   private func scheduleEventLookupTimeout(subscriptionID: String) {
     DispatchQueue.main.asyncAfter(deadline: .now() + Self.eventLookupSubscriptionTimeout) {
       [weak self] in
-      self?.completeEventLookup(withId: subscriptionID)
+      self?.completeEventLookup(withId: subscriptionID, outcome: .timedOut)
     }
   }
 
-  private func completeEventLookup(withId subscriptionID: String) {
+  private func completeEventLookup(withId subscriptionID: String, outcome: SourceOutcome) {
     guard let index = eventLookupSubs.firstIndex(where: { $0.subscription.id == subscriptionID })
     else {
       return
@@ -2015,7 +1776,12 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     unsubscribe(subscriptionID: sub.subscription.id)
     flushPendingEvents()
 
-    sub.completion(Self.lookedUpItems(sub.receivedEvents, eventID: sub.eventID))
+    sub.completion(
+      RelayEventLookupPage(
+        items: Self.lookedUpItems(sub.receivedEvents, eventID: sub.eventID),
+        outcome: outcome
+      )
+    )
   }
 
   /// The note asked for by id. A lookup names one event, so it is returned
@@ -2033,20 +1799,15 @@ final class NostrRelay: NSObject, @unchecked Sendable {
 
     for sub in subs {
       unsubscribe(subscriptionID: sub.subscription.id)
-      sub.completion([])
+      sub.completion(RelayEventLookupPage(items: [], outcome: .cancelled))
     }
   }
 
-  private func enqueueRepostOriginalLookup(
-    repostEvent event: Event,
-    origin: PersistedTextNoteSummary.Origin
-  ) {
-    guard let targetEventID = RRepost.targetEventID(from: event) else { return }
-
+  private func enqueueRepostOriginalLookup(repostEvent event: Event, targetEventID: String) {
     var pendingEvents = pendingRepostLookupsByTargetID[targetEventID] ?? []
-    guard !pendingEvents.contains(where: { $0.event.id == event.id }) else { return }
+    guard !pendingEvents.contains(where: { $0.id == event.id }) else { return }
 
-    pendingEvents.append(PendingRepostEvent(event: event, origin: origin))
+    pendingEvents.append(event)
     pendingRepostLookupsByTargetID[targetEventID] = pendingEvents
 
     if !activeRepostLookupTargetIDs.contains(targetEventID)
@@ -2122,20 +1883,8 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     unsubscribe(subscriptionID: sub.subscription.id)
     flushPendingEvents()
 
-    let originalEvent = sub.receivedEvents.first {
-      $0.id == sub.targetEventID && !$0.content.isEmpty && $0.kind == .textNote
-    }
-    let pendingReposts = pendingRepostLookupsByTargetID.removeValue(forKey: sub.targetEventID) ?? []
-
-    if originalEvent != nil {
-      for pendingRepost in pendingReposts
-      where NostrEventIngestionGate.shared.hasClaimed(pendingRepost.event.id)
-        || NostrEventIngestionGate.shared.claim(pendingRepost.event.id)
-      {
-        enqueueRepostEvent(pendingRepost.event, origin: pendingRepost.origin)
-      }
-      flushPendingEvents()
-    }
+    // A note the relay sent reached the event store when it was parsed.
+    pendingRepostLookupsByTargetID.removeValue(forKey: sub.targetEventID)
 
     drainRepostLookupQueue()
   }
@@ -2223,13 +1972,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
       return
     }
 
-    self.webSocketTask?.send(
-      .string(cm),
-      completionHandler: { error in
-        if let error {
-          print(error)
-        }
-      })
+    send(cm)
   }
 
   private func sendTextNotePageSubscribe(_ pageSub: TextNotePageSub) {
@@ -2271,13 +2014,15 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     }
 
     let message = "[\"REQ\",\(idJSON),\(filtersJSON.joined(separator: ","))]"
-    self.webSocketTask?.send(
-      .string(message),
-      completionHandler: { error in
-        if let error {
-          print(error)
-        }
-      })
+    send(message)
+  }
+
+  private func send(_ message: String) {
+    connection?.send(message) { error in
+      if let error {
+        print(error)
+      }
+    }
   }
 
   private func encodedJSONString<T: Encodable>(_ value: T) throws -> String {
@@ -2377,13 +2122,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
       return
     }
 
-    self.webSocketTask?.send(
-      .string(cm),
-      completionHandler: { error in
-        if let error {
-          print(error)
-        }
-      })
+    send(cm)
   }
 
   func subscribeReactions() {
@@ -2398,13 +2137,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
 
     if let reactionSub, connected {
       if let cm = try? ClientMessage.subscribe(reactionSub).string() {
-        self.webSocketTask?.send(
-          .string(cm),
-          completionHandler: { error in
-            if let error {
-              print(error)
-            }
-          })
+        send(cm)
       }
     }
   }
@@ -2412,13 +2145,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
   func unsubscribeReactions() {
     if let reactionSub = reactionSub, connected {
       if let cm = try? ClientMessage.unsubscribe(reactionSub.id).string() {
-        self.webSocketTask?.send(
-          .string(cm),
-          completionHandler: { error in
-            if let error {
-              print(error)
-            }
-          })
+        send(cm)
       }
     }
     self.reactionSub = nil
@@ -2470,16 +2197,6 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     var latestEventTimestamp: Timestamp?
     var oldestEventTimestamp: Timestamp?
     var newPublicKeysInPage = 0
-  }
-
-  private struct PendingTextNoteEvent {
-    let event: Event
-    let origin: PersistedTextNoteSummary.Origin
-  }
-
-  private struct PendingRepostEvent {
-    let event: Event
-    let origin: PersistedTextNoteSummary.Origin
   }
 
   private struct PendingThreadActivityEvent {
@@ -2609,13 +2326,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
       let sub = self.contactListSubs[indexOf]
       if connected {
         if let cm = try? ClientMessage.unsubscribe(sub.subscription.id).string() {
-          self.webSocketTask?.send(
-            .string(cm),
-            completionHandler: { error in
-              if let error {
-                print(error)
-              }
-            })
+          send(cm)
         }
       }
       self.contactListSubs.remove(at: indexOf)
@@ -2626,13 +2337,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     if connected {
       for sub in self.contactListSubs {
         if let cm = try? ClientMessage.unsubscribe(sub.subscription.id).string() {
-          self.webSocketTask?.send(
-            .string(cm),
-            completionHandler: { error in
-              if let error {
-                print(error)
-              }
-            })
+          send(cm)
         }
       }
     }
@@ -2716,11 +2421,12 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     muteListSubs.removeAll()
 
     pendingTextNotePages.forEach {
-      $0.summaryCompletion?([])
-      $0.feedItemCompletion?(FeedPage(items: [], cursor: nil, exhausted: true))
+      $0.completion(FeedPage(items: [], cursor: nil, exhausted: true))
     }
     pendingActivityPages.forEach { $0.completion([]) }
-    pendingEventLookups.forEach { $0.completion([]) }
+    pendingEventLookups.forEach {
+      $0.completion(RelayEventLookupPage(items: [], outcome: .failed))
+    }
     pendingThreadPages.forEach { $0.completion([]) }
     pendingThreadLookups.forEach { $0.completion([]) }
     pendingProfileSearches.forEach { $0.completion([]) }
@@ -2740,15 +2446,12 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     profileRefreshWorkItem?.cancel()
     profileRefreshWorkItem = nil
     pendingProfileEvents.removeAll()
-    pendingTextNoteEvents.removeAll()
-    pendingRepostEvents.removeAll()
     pendingReactionEvents.removeAll()
     pendingZapReceipts.removeAll()
     pendingZapReceiptValidation.removeAll()
     activeZapReceiptValidationIDs.removeAll()
     pendingFollowNotificationEvents.removeAll()
     pendingThreadActivityEvents.removeAll()
-    profileFetchedTextNoteIDs.removeAll()
     profileSub = nil
     textNoteSub = nil
     reactionSub = nil
@@ -2764,16 +2467,19 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     pingTimer?.invalidate()
     pingTimer = nil
 
-    // Invalidate the generation before cancelling. didClose/receive completions may
-    // still arrive, but they can no longer mutate the next connection's state.
+    // A closed socket reports nothing more, so its late callbacks cannot mutate
+    // the next connection's state.
     connectionID = UUID().uuidString
-    let task = webSocketTask
-    let session = webSocketSession
-    webSocketTask = nil
-    webSocketSession = nil
-    task?.cancel(with: .goingAway, reason: nil)
-    session?.invalidateAndCancel()
+    let previousConnection = connection
+    connection = nil
+    previousConnection?.close()
     connected = false
+  }
+
+  /// The device's network came back: the next failure starts the retry
+  /// delays over. A relay that had run out of retries may try again.
+  func resetReconnectBackoff() {
+    reconnectBackoff.reset()
   }
 
   private func retryConnect() {
@@ -2796,42 +2502,57 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     }
   }
 
-  private func owns(_ task: URLSessionWebSocketTask, connectionID: String) -> Bool {
-    webSocketTask === task && self.connectionID == connectionID
+  private func owns(_ socket: any RelayConnection) -> Bool {
+    connection === socket
   }
 
-  private func receiveMessage(from task: URLSessionWebSocketTask, connectionID: String) {
-    task.receive(completionHandler: { [weak self, weak task] result in
-      guard let self, let task else { return }
-      DispatchQueue.main.async {
-        guard self.owns(task, connectionID: connectionID) else { return }
+  /// Every lifecycle event of this relay's socket arrives here, on the main
+  /// queue; frames arrive decoded through `handleDecodedFrame`. Events from a
+  /// socket the relay no longer owns are ignored: a retired connection must not
+  /// change the state of the next one.
+  func handleSocketEvent(_ event: RelaySocketEvent, from socket: any RelayConnection) {
+    guard owns(socket) else { return }
 
-        switch result {
-        case .success(let message):
-          self.reconnectBackoff.recordHealthyConnection()
-          if case .string(let messageString) = message,
-            let relayMessage = try? RelayMessage(text: messageString)
-          {
-            self.parse(relayMessage)
-          }
-          self.receiveMessage(from: task, connectionID: connectionID)
-        case .failure(let error):
-          self.handleConnectionFailure(
-            task: task,
-            connectionID: connectionID,
-            message: "receive=\(error)"
-          )
-        }
+    switch event {
+    case .opened:
+      connected = true
+      isConnecting = false
+      shouldReconnect = true
+      reconnectWorkItem?.cancel()
+      reconnectWorkItem = nil
+      authors.removeAll()  // TODO:
+      startPing(for: socket)
+      subscribe()
+      logRelay("OPEN")
+    case .frame(let frame):
+      reconnectBackoff.recordHealthyConnection()
+      if case .text(let messageString) = frame,
+        let relayMessage = try? RelayMessage(text: messageString)
+      {
+        parse(relayMessage)
       }
-    })
+    case .receiveFailed(let error):
+      handleConnectionFailure(socket: socket, message: "receive=\(error)")
+    case .closed(let closeCode, _):
+      pingTimer?.invalidate()
+      pingTimer = nil
+      connected = false
+      isConnecting = false
+      connection = nil
+      socket.close()
+      logRelay("CLOSE code=\(closeCode)")
+      if shouldReconnect && closeCode != .normalClosure && closeCode != .goingAway {
+        retryConnect()
+      }
+    case .failed:
+      // A connection that ends also fails its pending receive, which is
+      // handled above.
+      break
+    }
   }
 
-  private func handleConnectionFailure(
-    task: URLSessionWebSocketTask,
-    connectionID: String,
-    message: String
-  ) {
-    guard owns(task, connectionID: connectionID) else { return }
+  private func handleConnectionFailure(socket: any RelayConnection, message: String) {
+    guard owns(socket) else { return }
 
     logRelay("ERROR \(message)")
     pingTimer?.invalidate()
@@ -2839,35 +2560,31 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     connected = false
     isConnecting = false
 
-    let session = webSocketSession
-    webSocketTask = nil
-    webSocketSession = nil
-    task.cancel(with: .goingAway, reason: nil)
-    session?.invalidateAndCancel()
+    connection = nil
+    socket.close()
     retryConnect()
   }
 
-  private func startPing(for task: URLSessionWebSocketTask, connectionID: String) {
+  private func startPing(for socket: any RelayConnection) {
     pingTimer?.invalidate()
     pingTimer = Timer.scheduledTimer(withTimeInterval: 30.0, repeats: true) {
-      [weak self, weak task] _ in
-      guard let self, let task, self.owns(task, connectionID: connectionID) else { return }
-      task.sendPing(pongReceiveHandler: { [weak self, weak task] error in
-        guard let self, let task else { return }
+      [weak self, weak socket] _ in
+      guard let self, let socket, self.owns(socket) else { return }
+      socket.sendPing { [weak self, weak socket] error in
+        guard let self, let socket else { return }
         DispatchQueue.main.async {
           guard let error else {
-            if self.owns(task, connectionID: connectionID) {
+            if self.owns(socket) {
               self.reconnectBackoff.recordHealthyConnection()
             }
             return
           }
           self.handleConnectionFailure(
-            task: task,
-            connectionID: connectionID,
+            socket: socket,
             message: "ping=\(error.localizedDescription)"
           )
         }
-      })
+      }
     }
   }
 
@@ -2878,30 +2595,6 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     }
 
     scheduleFlush(immediate: pendingProfileEvents.count >= Self.writeBatchSize)
-  }
-
-  private func enqueueTextNoteEvent(
-    _ event: Event,
-    origin: PersistedTextNoteSummary.Origin
-  ) {
-    pendingTextNoteEvents.append(PendingTextNoteEvent(event: event, origin: origin))
-    if pendingTextNoteEvents.count > Self.maxBufferedTextNotes {
-      pendingTextNoteEvents.removeFirst(pendingTextNoteEvents.count - Self.maxBufferedTextNotes)
-    }
-
-    scheduleFlush(immediate: pendingTextNoteEvents.count >= Self.writeBatchSize)
-  }
-
-  private func enqueueRepostEvent(
-    _ event: Event,
-    origin: PersistedTextNoteSummary.Origin
-  ) {
-    pendingRepostEvents.append(PendingRepostEvent(event: event, origin: origin))
-    if pendingRepostEvents.count > Self.maxBufferedTextNotes {
-      pendingRepostEvents.removeFirst(pendingRepostEvents.count - Self.maxBufferedTextNotes)
-    }
-
-    scheduleFlush(immediate: pendingRepostEvents.count >= Self.writeBatchSize)
   }
 
   private func enqueueReactionEvent(_ event: Event) {
@@ -3073,26 +2766,20 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     flushWorkItem = nil
 
     let profileEvents = pendingProfileEvents
-    let textNoteEvents = pendingTextNoteEvents
-    let repostEvents = pendingRepostEvents
     let reactionEvents = pendingReactionEvents
     let zapReceipts = pendingZapReceipts
     let followNotificationEvents = pendingFollowNotificationEvents
     let threadActivityEvents = pendingThreadActivityEvents
-    let profileFetchedTextNoteIDs = self.profileFetchedTextNoteIDs
     pendingProfileEvents.removeAll()
-    pendingTextNoteEvents.removeAll()
-    pendingRepostEvents.removeAll()
     pendingReactionEvents.removeAll()
     pendingZapReceipts.removeAll()
     pendingFollowNotificationEvents.removeAll()
     pendingThreadActivityEvents.removeAll()
-    self.profileFetchedTextNoteIDs.removeAll()
 
-    guard !profileEvents.isEmpty || !textNoteEvents.isEmpty || !repostEvents.isEmpty
+    guard !profileEvents.isEmpty
       || !reactionEvents.isEmpty || !followNotificationEvents.isEmpty
       || !zapReceipts.isEmpty
-      || !threadActivityEvents.isEmpty || !profileFetchedTextNoteIDs.isEmpty
+      || !threadActivityEvents.isEmpty
     else {
       return
     }
@@ -3100,14 +2787,6 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     let encoder = JSONEncoder()
     let batch = RelayPersistenceBatch(
       profileEvents: profileEvents.compactMap { try? encoder.encode($0) },
-      textNoteEvents: textNoteEvents.compactMap { pendingEvent in
-        guard let data = try? encoder.encode(pendingEvent.event) else { return nil }
-        return RelayPersistenceEvent(encodedEvent: data, origin: pendingEvent.origin)
-      },
-      repostEvents: repostEvents.compactMap { pendingEvent in
-        guard let data = try? encoder.encode(pendingEvent.event) else { return nil }
-        return RelayPersistenceEvent(encodedEvent: data, origin: pendingEvent.origin)
-      },
       reactionEvents: reactionEvents.compactMap { try? encoder.encode($0) },
       zapReceipts: zapReceipts,
       followEvents: followNotificationEvents,
@@ -3117,8 +2796,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
           encodedEvent: data,
           targetPublicKey: pendingEvent.targetPublicKey
         )
-      },
-      profileFetchedTextNoteIDs: profileFetchedTextNoteIDs
+      }
     )
 
     guard !batch.isEmpty else { return }
@@ -3146,18 +2824,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
       onProfilesPersisted?()
       retryPendingZapReceiptValidation()
     }
-    onTextNotesPersisted?(result.textNoteSummaries)
     onActivityItemsPersisted?(result.activityItems)
-  }
-
-  private func textNote(eventID: String, in context: ModelContext) -> RTextNote? {
-    let targetEventID = eventID
-    var descriptor = FetchDescriptor<RTextNote>(
-      predicate: #Predicate { $0.eventId == targetEventID }
-    )
-    descriptor.fetchLimit = 1
-
-    return try? context.fetch(descriptor).first
   }
 
   private func profileForPublicKey(
@@ -3251,14 +2918,14 @@ final class NostrRelay: NSObject, @unchecked Sendable {
       textNotePageSubs[pageIndex].receivedEvents.append(event)
     }
 
-    let shouldPersistEvent =
+    let isFeedRequestEvent =
       pageScope.map { scope in
         feedItem.map { scope.matches($0) } ?? scope.isGlobal
       } == true
       || (isFeedLiveEvent && (feedItem.map { textNoteFeedScope.matches($0) } ?? textNoteFeedScope.isGlobal))
       || scopeAllowsLookup
 
-    guard shouldPersistEvent else { return }
+    guard isFeedRequestEvent else { return }
 
     if isFeedLiveEvent {
       advanceHomeLiveCursor(to: Int64(event.createdAt.timestamp))
@@ -3282,30 +2949,25 @@ final class NostrRelay: NSObject, @unchecked Sendable {
       }
     }
 
-    let origin = originForRepost(isFeedLiveEvent: isFeedLiveEvent)
+    guard NostrEventIngestionGate.shared.claim(event.id) else { return }
 
-    if feedItem != nil
-      || RRepost.targetEventID(from: event).map(hasCachedTextNote(eventID:)) == true
-    {
-      guard NostrEventIngestionGate.shared.claim(event.id) else { return }
-      enqueueRepostEvent(event, origin: origin)
-    } else {
-      enqueueRepostOriginalLookup(repostEvent: event, origin: origin)
+    // The repost itself is already on its way to the event store. A repost
+    // that names its note without the author's key cannot become a reference
+    // row, so its note is looked up on this relay, unless the store has it;
+    // the store is asked off the main thread.
+    guard feedItem == nil, let targetEventID = RRepost.targetEventID(from: event) else { return }
+    Task { @MainActor [weak self] in
+      guard await NostrEventStore.shared.hasEvent(id: targetEventID, kind: 1) == false else { return }
+      self?.enqueueRepostOriginalLookup(repostEvent: event, targetEventID: targetEventID)
     }
-  }
-
-  private func originForRepost(isFeedLiveEvent: Bool) -> PersistedTextNoteSummary.Origin {
-    isFeedLiveEvent && bootstrapedTextNotes ? .liveRelay : .historicalRelay
-  }
-
-  private func hasCachedTextNote(eventID: String) -> Bool {
-    let context = ModelContext(modelContainer)
-    return textNote(eventID: eventID, in: context) != nil
   }
 
   func parse(_ message: RelayMessage) {
     switch message {
     case .event(let id, let event):
+      // Every event also goes to the device's event store, written in
+      // batches off the main thread. Events reach `parse` already verified.
+      RelayEventIngester.shared.submit(event)
       if event.kind == .textNote,
         !TextNoteFeedPolicy.accepts(content: event.content)
       {
@@ -3355,7 +3017,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
 
       switch event.kind {
       case .setMetadata:
-        guard (try? NostrEventFactory.validateEventSignature(event)) != nil else { return }
+        // Verified with every other event before parsing (`receive`).
         guard NostrEventIngestionGate.shared.claim(event.id) else { return }
         enqueueProfileEvent(event)
 
@@ -3408,18 +3070,14 @@ final class NostrRelay: NSObject, @unchecked Sendable {
           textNotePageSubs[pageIndex].receivedEvents.append(event)
         }
 
-        if isProfileFetchEvent {
-          profileFetchedTextNoteIDs.insert(event.id)
-        }
-
-        let shouldPersistEvent =
+        let isFeedRequestEvent =
           isProfileFetchEvent
           || isEventLookupEvent
           || isRepostLookupEvent
           || pageScope?.matches(event) == true
           || (isFeedLiveEvent && textNoteFeedScope.matches(event))
 
-        guard shouldPersistEvent else { return }
+        guard isFeedRequestEvent else { return }
         guard !event.content.isEmpty else { return }
 
         if isFeedLiveEvent {
@@ -3446,11 +3104,8 @@ final class NostrRelay: NSObject, @unchecked Sendable {
           }
         }
 
-        guard NostrEventIngestionGate.shared.claim(event.id) else { return }
-
-        let origin: PersistedTextNoteSummary.Origin =
-          isFeedLiveEvent && bootstrapedTextNotes ? .liveRelay : .historicalRelay
-        enqueueTextNoteEvent(event, origin: origin)
+        // The note is already on its way to the event store (`parse`).
+        _ = NostrEventIngestionGate.shared.claim(event.id)
       case .recommentServer:
         ()
       case .custom(let kind):
@@ -3605,7 +3260,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
 
           // MARK: - Handle event lookup EOSE
           if self.eventLookupSubs.contains(where: { $0.subscription.id == subscriptionId }) {
-            self.completeEventLookup(withId: subscriptionId)
+            self.completeEventLookup(withId: subscriptionId, outcome: .answered)
           }
 
           // MARK: - Handle thread pages and focused-event lookups
@@ -3666,44 +3321,6 @@ final class NostrRelay: NSObject, @unchecked Sendable {
 
         }
       }
-    }
-  }
-}
-
-extension NostrRelay: URLSessionWebSocketDelegate {
-  func urlSession(
-    _ session: URLSession, webSocketTask: URLSessionWebSocketTask,
-    didOpenWithProtocol protocol: String?
-  ) {
-    guard self.webSocketTask === webSocketTask else { return }
-
-    connected = true
-    isConnecting = false
-    shouldReconnect = true
-    reconnectWorkItem?.cancel()
-    reconnectWorkItem = nil
-    authors.removeAll()  // TODO:
-    startPing(for: webSocketTask, connectionID: connectionID)
-    subscribe()
-    logRelay("OPEN")
-  }
-
-  func urlSession(
-    _ session: URLSession, webSocketTask: URLSessionWebSocketTask,
-    didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?
-  ) {
-    guard self.webSocketTask === webSocketTask else { return }
-
-    pingTimer?.invalidate()
-    pingTimer = nil
-    connected = false
-    isConnecting = false
-    self.webSocketTask = nil
-    self.webSocketSession = nil
-    session.finishTasksAndInvalidate()
-    logRelay("CLOSE code=\(closeCode)")
-    if shouldReconnect && closeCode != .normalClosure && closeCode != .goingAway {
-      retryConnect()
     }
   }
 }

@@ -997,6 +997,12 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
       return item
     }
 
+    // Any event the app has seen and verified, from the feed or elsewhere.
+    if let item = NostrEventStore.shared.eventNow(id: eventID).flatMap(ThreadItem.init(event:)) {
+      return item
+    }
+
+    // A note cached before the event store existed.
     guard target.focused.nostrKind == 1 else { return nil }
     let context = ModelContext(nostrData.modelContainer)
     var descriptor = FetchDescriptor<RTextNote>(
@@ -1025,6 +1031,19 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
       )
       noteDescriptor.fetchLimit = max(1, limit)
       items.append(contentsOf: ((try? context.fetch(noteDescriptor)) ?? []).map(ThreadItem.init))
+    }
+
+    // Replies the app received anywhere (feed, profiles, other threads), by
+    // the same tag a relay would be asked for.
+    if let query = try? ThreadProtocolStrategies.strategy(for: target)
+      .replyQuery(for: target, cursor: nil, limit: max(1, limit))
+    {
+      let stored = NostrEventStore.shared.eventsNow(matching: StoreFilter(
+        kinds: [query.eventKind],
+        tags: [query.indexedTag: [query.indexedValue]],
+        limit: query.limit
+      ))
+      items.append(contentsOf: stored.compactMap(ThreadItem.init(event:)))
     }
 
     return Array(
@@ -1083,6 +1102,30 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
       }
     }
 
+    // Direct replies the event store holds; the same reply from both stores
+    // counts once.
+    if !noteParentIDs.isEmpty {
+      let storedReplies = NostrEventStore.shared.eventsNow(matching: StoreFilter(
+        kinds: [1],
+        tags: ["e": Array(noteParentIDs)],
+        limit: Self.maximumSummarizedReplies
+      ))
+      for note in storedReplies {
+        let parentID = RTextNote.replyTargets(from: note).reply
+        guard noteParentIDs.contains(parentID) else { continue }
+        stored.append(
+          ThreadStoredReply(
+            parentKey: "e:\(parentID)",
+            reply: ThreadReplyStub(
+              id: note.id,
+              publicKey: note.publicKey,
+              createdAt: Date(timeIntervalSince1970: TimeInterval(note.createdAt.timestamp))
+            )
+          )
+        )
+      }
+    }
+
     return Self.replySummaries(for: replies, stored: stored)
   }
 
@@ -1106,9 +1149,7 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
   @MainActor func persistPublishedEvent(_ event: Event) -> ThreadItem? {
     guard let item = ThreadItem(event: event) else { return nil }
     persist([item])
-    if event.kind.integerValue == 1 {
-      _ = nostrData.persistPublishedTextNote(event)
-    }
+    nostrData.storeAcceptedEvent(event)
     return item
   }
 
@@ -1322,6 +1363,18 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
 
     try? context.save()
     nostrData.nostrRelays.forEach { $0.subscribeProfiles() }
+
+    // Pages from relays outside the shared connections (author outbox, relay
+    // hints) reach the event store here.
+    let decoder = JSONDecoder()
+    let events = items.compactMap { item in
+      item.rawEventJSON.flatMap { try? decoder.decode(Event.self, from: Data($0.utf8)) }
+    }
+    if !events.isEmpty {
+      Task.detached(priority: .utility) {
+        _ = try? await NostrEventStore.shared.insert(events)
+      }
+    }
   }
 
   private func aggregateRelayEvents(

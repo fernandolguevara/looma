@@ -350,6 +350,10 @@ These are ownership budgets, not arbitrary timers. Each owner must expose its cu
 - Decode avatars to their rendered pixel size.
 - Allow a larger screen-sized decode only after opening fullscreen.
 - Configure an explicit Kingfisher memory cost limit and expiration.
+  *(Done in `ImageCachePolicy`: memory 32 MB, 100 images and 5 minutes for
+  Kingfisher and SDWebImage; disk 300 MB for still images and 150 MB for
+  animated ones, both expiring after 7 days. Images never go in the event
+  store, which keeps only the events that name them.)*
 - Configure equivalent SDWebImage thumbnail contexts for animated media.
 - Keep disk caching, but never retain both full original and downsampled images in memory for feed display.
 - Cancel decode/download when a card disappears.
@@ -363,6 +367,8 @@ func removeAll()
 ```
 
 Configure both `countLimit` and `totalCostLimit`. Cost should approximate content bytes plus parsed attributed-content overhead. `NSCache` remains opportunistic; the explicit purge is for lifecycle and memory-warning handling.
+
+Rows the feed's collection view prefetches (`UICollectionViewDataSourcePrefetching`, Home and profiles) are parsed into this cache off the main thread (`EventRenderCache.prerender`), so their cells read the cache during layout instead of parsing markdown, mentions and inline images on the main thread. Prefetching covers only the next few rows, well under the 64-entry limit, and adds no relay, media or persistence work.
 
 ## 6. Feed Session Freshness
 

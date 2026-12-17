@@ -1089,7 +1089,7 @@ struct NewEventView: View {
     ) {
         var completedCount = 0
         var failedCount = 0
-        var didPersistAcceptedEvent = false
+        var didStoreAcceptedEvent = false
         var didCompleteComposer = false
         var firstFailureMessage: String?
 
@@ -1111,10 +1111,9 @@ struct NewEventView: View {
                         print(
                             "[Post] ACCEPT event=\(postEvent.event.id.prefix(8)) relay=\(relayUrl.absoluteString)"
                         )
-                        if !didPersistAcceptedEvent {
-                            didPersistAcceptedEvent = NostrData.shared.persistPublishedTextNote(
-                                postEvent.event
-                            )
+                        if !didStoreAcceptedEvent {
+                            NostrData.shared.storeAcceptedEvent(postEvent.event)
+                            didStoreAcceptedEvent = true
                         }
 
                         if !didCompleteComposer {
@@ -2594,16 +2593,39 @@ struct HashtagSuggestion: Identifiable, Equatable {
 enum HashtagCompletion {
     static let suggestionLimit = 8
 
-    /// How many of the most recent cached notes use each hashtag.
-    static func cachedCounts(in modelContext: ModelContext, noteLimit: Int = 1_000) -> [String: Int] {
-        var descriptor = FetchDescriptor<RTextNote>(
-            sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
-        )
-        descriptor.fetchLimit = noteLimit
+    /// How many of the most recent cached notes use each hashtag: the newest
+    /// `noteLimit` notes in the event store, read from its tag index, and when
+    /// the store holds fewer, older notes only SwiftData holds.
+    static func cachedCounts(
+        in modelContext: ModelContext,
+        noteLimit: Int = 1_000,
+        store: NostrEventStore = .shared
+    ) -> [String: Int] {
+        var hashtagsByNote: [String: Set<String>] = [:]
+        for (eventID, value) in store.recentTagValuesNow(name: "t", kinds: [1], limit: noteLimit) {
+            let hashtag = String(value.drop(while: { $0 == "#" }))
+            guard !hashtag.isEmpty else { continue }
+            hashtagsByNote[eventID, default: []].insert(hashtag)
+        }
+
+        let storedNoteIDs = store.recentEventSummariesNow(kinds: [1], limit: noteLimit).map(\.id)
+        if storedNoteIDs.count < noteLimit {
+            var descriptor = FetchDescriptor<RTextNote>(
+                sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
+            )
+            descriptor.fetchLimit = noteLimit
+            let storedIDs = Set(storedNoteIDs)
+            let legacyNotes = ((try? modelContext.fetch(descriptor)) ?? [])
+                .filter { !storedIDs.contains($0.eventId) }
+                .prefix(noteLimit - storedNoteIDs.count)
+            for note in legacyNotes {
+                hashtagsByNote[note.eventId, default: []].formUnion(note.taggedHashtags)
+            }
+        }
 
         var counts: [String: Int] = [:]
-        for note in (try? modelContext.fetch(descriptor)) ?? [] {
-            for hashtag in Set(note.taggedHashtags) where (2...32).contains(hashtag.count) {
+        for hashtags in hashtagsByNote.values {
+            for hashtag in hashtags where (2...32).contains(hashtag.count) {
                 counts[hashtag, default: 0] += 1
             }
         }

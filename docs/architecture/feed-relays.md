@@ -9,6 +9,12 @@
   wrap is retried at most once when that version changes, so newly supported
   messages can be recovered after an upgrade without repeatedly decrypting a
   permanently invalid wrap on every relay delivery.
+- Gift wraps (kind 1059) received from relays, live delivery or the official
+  inbox are kept in the event store; an official page only once it passed its
+  sender check. The decrypted messages are never stored there; they stay in
+  `RDirectMessage`. Each inbox sync first opens, without any relay, the stored
+  wraps addressed to the key that have no receipt or may be retried under a
+  newer opener version (`MessagingInboxSync.openStoredGiftWraps`).
 - Each relay owns its completion state and cursor for a subscription.
 - A page is complete only after the query's explicit completion condition,
   normally EOSE for every participating relay or a documented relay failure.
@@ -32,16 +38,99 @@
   NIP-65 write relays only when External Relay Reads allows it (setting off,
   a stored account's own profile, or approval on that profile screen). Crew
   routing is exempt, as described under Circle of Trust and relay privacy.
+- Notes and reposts are stored only in the event store. SwiftData's
+  `RTextNote` and `RRepost` rows are no longer written; the rows cached before
+  the store existed are read as older history until local-relay stage 7
+  removes them. Wipe Local Data also empties the event store: the relays stay
+  disconnected until it is empty, and ids seen before can be stored again.
 - A bare kind `6` repost is retained as a typed unresolved row instead of being
-  discarded when its original note is absent. Resolution is visibility-driven:
+  discarded when its original note is absent. A repost whose `e` tag has no
+  author (`p` tag) cannot become a reference row; its note is looked up on the
+  relay that sent it, unless the store already holds it (asked off the main
+  thread). Resolution is visibility-driven:
   cache and configured relays are tried first; with External Relay Reads
   protection disabled the row continues automatically through its relay hint
   and the author's NIP-65 write relays, while enabled protection presents the
   same authenticated external-relay action used by quoted notes. Resolving the
-  original replaces the row in place and never creates a second feed item.
+  original replaces the row in place and never creates a second feed item
+  (`NostrData.announceResolvedRepost`); nothing is written for it.
+- Every relay socket is opened by `RelayTransport`: the long-lived feed
+  connection, one-shot queries, publishing and messages. It is the only code
+  that creates WebSocket tasks, all on one `URLSession`. Each caller still
+  gets its own socket, and the session allows
+  `RelayTransport.maximumSocketsPerRelay` sockets per relay so callers are not
+  queued behind each other. A socket reports its events on the caller's queue,
+  one at a time, and asks for the next frame only after the caller handled the
+  previous one. After `close()` it reports nothing more, so a retired socket
+  cannot change the state of the connection that replaced it.
+- A shared relay connection decodes each frame and verifies each event's id
+  and signature on its own queue, off the main thread, before `parse` sees
+  it. An event that does not verify is dropped, so no feed, lookup, thread
+  page, profile or activity row shows it. Frames are then handled on the main
+  queue in order (an event before its EOSE), and the next frame is read only
+  after that, which keeps a busy main thread from buffering frames.
+  `NostrEventVerifier` remembers verified pairs of id and signature, because
+  the same event arrives from several relays; a remembered pair still has its
+  id recomputed, so a changed copy is rejected.
+- Every event a shared relay connection receives is also submitted to
+  `RelayEventIngester`, which writes it to the event store in batches (200
+  events or 0.3 s) off the main thread. Batches are written in order, one
+  after another; the store skips ids it already holds and keeps only events
+  that verify. A repost's embedded note is stored with it when its
+  signature verifies.
+- A repost's embedded note is used only when its id and signature verify
+  (`RRepost.embeddedTextNoteEvent`); the relay connection checks it off the
+  main thread with the repost. Otherwise the repost stays a reference and the
+  note is read from the store or looked up, wherever the row comes from.
+- A cached feed page (`HomeFeedController.cachedItems`) reads verified notes
+  and reposts from the event store (`FeedStoreReader`), narrowed in SQL by
+  author, reposted author (`p` tag) and hashtag, and merges them by id with
+  SwiftData rows from the same span of time; the store's copy wins and both
+  are judged by the same scope rules. When the store fills the page,
+  SwiftData is read only between the page's oldest row and its cutoff, so a
+  row only SwiftData holds is never skipped; otherwise SwiftData also
+  supplies history from before the store existed.
+- New feed rows come from the store, not from SwiftData: the controller
+  observes what each ingester write added. An event newer than the top row
+  joins the new-posts counter when the live subscription delivered it (it is
+  waiting in `HomeLiveEventAdmission`) or it was published on this device;
+  events from older pages and lookups are only read by later pages. An empty
+  feed reloads its cached page when a row it shows is stored. A repost row
+  shown as a reference is completed in place when its card finds the note
+  (`NostrData.observeResolvedReposts`), whichever source the row came from.
+- Repost and reply counts, and whether the selected key reposted or answered,
+  come from the event store (`EventEngagementReader`) on Home cards and
+  thread cards, merged with older rows only SwiftData holds. A repost counts
+  for the note its first `e` tag names, a reply for the note it answers
+  directly. A card reads again only when the store adds a repost or reply
+  that points at it, and reads asynchronously.
+- The main thread reads the event store through its own read-only
+  connection; every other thread reads through the pool. A synchronous read
+  on the main thread (a cached page, a lookup) therefore never waits for a
+  reader connection that ingestion or a lookup at lower priority holds, the
+  priority inversion the Thread Performance Checker reported.
+- The app's own events reach the store only once a relay accepted them
+  (`NostrData.storeAcceptedEvent`). A repost or reaction shows before any
+  relay answers, but if every relay refuses it, nothing of it stays in the
+  store.
+- Every other read of stored notes and reposts asks the event store first
+  and SwiftData only for history from before the store existed: note lookups
+  (quotes, a repost's original, whether a repost's note is already on the
+  device), a thread's focused note and reply summaries, the key's own notes
+  for notifications, recent notes for profile search, hashtag suggestions
+  (read from the store's tag index) and the keys protected from profile cache
+  pruning. Reads that need only ids, keys or tags
+  (`recentEventSummariesNow`, `recentTagValuesNow`, `hasEvent`) never
+  decode the stored events.
+- Hashtags (`t` tags) are stored lowercased and matched without case.
+- The event store keeps other people's events for 30 days
+  (`NostrEventStore.retention`). Pruning runs at most once a day when the app
+  becomes active, never removes events by a stored key, gift wraps whose `p`
+  tag is a stored key (they are signed by throwaway keys, so the author rule
+  cannot keep them), replaceable or addressable events (only their newest
+  version is kept anyway), or deletion records.
 - Every relay socket is opened with `URLRequest.nostrRelayWebSocket`, which
-  turns off permessage-deflate: the long-lived feed connection, one-shot
-  queries, publishing and messages. URLSession's compression fails on the
+  turns off permessage-deflate. URLSession's compression fails on the
   second compressed frame from common relays (strfry), so a socket that kept it
   delivered one live event and then failed and reconnected in a loop: the
   new-posts counter showed one post and the feed stopped receiving any.
@@ -59,13 +148,24 @@
   confirming kind-3 event ID is version metadata, not storage identity, because
   one contact-list event can include multiple accounts stored on the same device.
 - The new-posts counter promises posts that are already cached. Tapping it
-  merges those cached posts with the latest relay page, so they show even when
-  the relays answer slowly or not at all. A refresh that returns nothing while
+  waits until the ingester has written everything the relays delivered, then
+  merges those posts with the latest relay page, so they show even when the
+  relays answer slowly or not at all. A refresh that returns nothing while
   posts were promised keeps the counter and reports the failure.
 - A relay's retry budget refills only after its connection has carried traffic
   (a received frame or an answered ping). A socket that opens and then fails on
   the first frame does not refill it, so a relay that cannot be used runs out
-  of retries instead of cycling connect, open and fail forever.
+  of retries instead of cycling connect, open and fail forever. The device's
+  network coming back (`NetworkPathMonitor`) is the exception: relays that are
+  not connected get their retries back and connect at once
+  (`NostrData.networkPathDidReturn`), so a relay that gave up during a long
+  time offline is not left disconnected.
+- While the device has no network, a strip at the top of the app says "No
+  Internet Connection" (`ConnectivityNoticeBar`); when the network returns it
+  says "Back Online" for two seconds and goes away. It takes its own space,
+  so it never covers a control, and VoiceOver announces each change. It is
+  about the device's connection, not the app's own network switch. Stored
+  posts, profiles and threads keep showing from the device while offline.
 - Asking the relays to connect (`bootstrapConfiguredRelays`) never cancels a
   retry that is already scheduled; the scheduled attempt is the next connection.
   While a relay waits out its backoff it is not a participant of new requests.
@@ -141,7 +241,9 @@
   counts as no retry and shows no progress.
 - Progress counts lists, not batches: a fresh list counts as checked at once,
   and a requested list counts when every relay planned for it has answered or
-  failed. Requests stay batched. **Recalculate Now** bypasses both deadlines and requests every
+  failed. Requests stay batched. A pass is a `CrewGraphRefreshJob`; Settings
+  shows its `JobState` (step, lists read, relays not answering) and nothing
+  that its events did not report. **Recalculate Now** bypasses both deadlines and requests every
   direct follow's list even if fresh, then ranks once after the pass.
   Advance **Last calculated** only when saving a new calculation.
 - Preserve usable lists on incomplete reads. Retry outstanding work with
@@ -221,12 +323,21 @@ protection is enabled.
 - Kind `3` is the complete contact list. Follow and unfollow mutations must
   start from the complete newest list; they must never publish a cache or UI
   prefix as the replacement event.
-- Before a follow or unfollow, every active relay is asked for the account's
-  kind `3` (`FollowListReadDecision`). When all answer, the change builds on
-  the newest list. When only some answer, a relay that did not may hold a newer
-  list from another app, so the person is asked (`Follow Anyway?`, with how
-  many relays did not answer) before the change builds on the newest list the
-  others returned. When none answer, nothing is published.
+- Follow and unfollow changes are queued per account and published together
+  (`NIP02FollowListCoordinator.mutate`): a change made while another is
+  publishing joins the next publish instead of failing. Each publish is a
+  three-way merge. The queued changes are deltas on the list the device knew
+  when they were made, applied to the newest list the relays return now
+  (`NIP02.followList(preserving:applying:)`): a key the person changed takes
+  the change, every other key keeps the newest version whichever app wrote
+  it, and a key changed twice before publishing keeps the last change.
+- Before each publish, every active relay is asked for the account's kind `3`
+  (`FollowListReadDecision`). When all answer, the changes build on the newest
+  list. When only some answer, a relay that did not may hold a newer list
+  from another app, so each change the person has not confirmed is returned
+  for confirmation (`Follow Anyway?`, with how many relays did not answer);
+  only confirmed changes build on the newest list the others returned. When
+  none answer, nothing is published.
 - Persisting a display subset must not destroy the complete protocol value.
 
 ## Contact profile metadata
@@ -234,6 +345,14 @@ protection is enabled.
 - Following and follower screens are keyed by the complete persisted public-key
   lists. A bounded `RUserProfile` relationship is a presentation cache, not the
   source of membership.
+- A profile the event store holds (its newest kind `0`) is shown without the
+  network: profile hydration and a lookup of one key read the store first
+  (`NostrData.loadStoredProfiles`) and ask the relays only for keys it does
+  not hold. Opening a profile, searching for a key, and the explicit refresh
+  of the keys stored on this device still ask the relays for a newer version
+  after showing the stored one (`ProfileLookupFreshness`). A stored kind `0`
+  is written to the profile cache only when it is newer or different
+  (`RUserProfile.apply`).
 - Missing kind `0` metadata is hydrated for the visible page and the next one
   (prefetched so names are ready when rows scroll in), in serial bounded
   batches. Increasing the visible page may schedule more batches, but

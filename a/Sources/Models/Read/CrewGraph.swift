@@ -61,20 +61,41 @@ struct CrewSnapshot: Codable, Equatable, Sendable {
   }
 }
 
+/// What a refresh of some authors' follow lists reports while it runs.
+enum CrewListRefreshEvent: Sendable, Equatable {
+  /// This many of the authors have settled: every relay planned for them
+  /// answered or failed.
+  case settled(Int)
+  /// A relay ended its follow-list query.
+  case relay(URL, SourceOutcome)
+}
+
+/// What a pass over the Crew graph reports while it runs.
+enum CrewGraphProgress: Sendable, Equatable {
+  /// This many of the request's follow lists are checked: fresh, or settled
+  /// on every relay planned for them.
+  case checked(Int)
+  /// A relay ended its follow-list query.
+  case relay(URL, SourceOutcome)
+  /// Every list is read; the shared follows are being counted.
+  case ranking
+}
+
 /// All contexts are created and consumed on this actor. Each batch releases
 /// its contact lists before the next one starts, including during scoring.
 actor CrewGraphStore {
   static let batchSize = 80
   /// Lists for these authors, from these discovery relays, into this store.
-  /// The last argument reports how many of the authors have settled so far.
+  /// The last argument receives how many authors have settled and how each
+  /// relay ended.
   typealias Refresh = @Sendable (
-    [String], [URL], ModelContainer, @escaping @Sendable (Int) async -> Void
+    [String], [URL], ModelContainer, @escaping @Sendable (CrewListRefreshEvent) async -> Void
   ) async throws -> Set<String>
   private let container: ModelContainer
   private let refresh: Refresh
 
   init(container: ModelContainer, refresh: @escaping Refresh = {
-    try await CrewGraphStore.refreshLists(authors: $0, discovery: $1, container: $2, onSettled: $3)
+    try await CrewGraphStore.refreshLists(authors: $0, discovery: $1, container: $2, onEvent: $3)
   }) {
     self.container = container
     self.refresh = refresh
@@ -138,7 +159,7 @@ actor CrewGraphStore {
     _ request: CrewRequest, previous: CrewSnapshot?, force: Bool,
     validateOnly: Bool = false,
     now: @Sendable () -> Date = { Date() },
-    progress: @escaping @Sendable (Int) async -> Void
+    progress: @escaping @Sendable (CrewGraphProgress) async -> Void
   ) async throws -> CrewSnapshot? {
     let keys = request.following.sorted()
     guard !keys.isEmpty else { return nil }
@@ -174,10 +195,15 @@ actor CrewGraphStore {
       // Lists still fresh count as checked at once; each stale one counts
       // when every relay planned for it has answered or failed.
       let checkedBefore = start + authors.count - (fetches ? stale.count : 0)
-      await progress(checkedBefore)
+      await progress(.checked(checkedBefore))
       if fetches, !stale.isEmpty {
-        let completed = try await refresh(stale, urls, container) { settled in
-          await progress(checkedBefore + min(settled, stale.count))
+        let completed = try await refresh(stale, urls, container) { event in
+          switch event {
+          case .settled(let settled):
+            await progress(.checked(checkedBefore + min(settled, stale.count)))
+          case .relay(let relayURL, let outcome):
+            await progress(.relay(relayURL, outcome))
+          }
         }
         try Task.checkCancellation()
         refreshed += completed.count
@@ -189,7 +215,7 @@ actor CrewGraphStore {
           sources[list.publicKey] = source(list)
         }
       }
-      await progress(start + authors.count)
+      await progress(.checked(start + authors.count))
     }
 
     try Task.checkCancellation()
@@ -214,6 +240,7 @@ actor CrewGraphStore {
         entries: [], calculatedAt: nil, sources: [:], pending: pending
       )
     } else {
+      await progress(.ranking)
       var ranking = CircleOfTrustPolicy.Ranking(owner: request.owner, following: request.following)
       for start in starts {
         try Task.checkCancellation()
@@ -262,7 +289,7 @@ actor CrewGraphStore {
 
   static func refreshLists(
     authors: [String], discovery: [URL], container: ModelContainer,
-    onSettled: @escaping @Sendable (Int) async -> Void = { _ in }
+    onEvent: @escaping @Sendable (CrewListRefreshEvent) async -> Void = { _ in }
   ) async throws -> Set<String> {
     let discovered = await AuthorOutboxFeed.prepareRelayListsIfNeeded(
       authors: authors, discoveryRelayURLs: discovery, modelContainer: container
@@ -280,7 +307,11 @@ actor CrewGraphStore {
     ) {
       queries.append(.init(relayURL: group.relayURL, authors: group.authors))
     }
-    let result = await NIP02FollowListBatchFetcher.fetch(queries: queries, onSettled: onSettled)
+    let result = await NIP02FollowListBatchFetcher.fetch(
+      queries: queries,
+      onSettled: { await onEvent(.settled($0)) },
+      onRelay: { await onEvent(.relay($0, $1)) }
+    )
     try Task.checkCancellation()
     // Confirmed: every planned relay answered and the author's relays are known.
     let completed = result.completedPublicKeys.intersection(discovered)
@@ -320,6 +351,63 @@ actor CrewGraphStore {
   }
 }
 
+/// One pass over an account's Crew graph. It runs through `JobRunner`, so
+/// what Settings shows while it runs comes from the events it reports.
+struct CrewGraphRefreshJob: Job {
+  enum Step: String {
+    /// Reading the follow lists of everyone the account follows.
+    case readingFollowLists = "crew.reading-follow-lists"
+    /// Counting shared follows.
+    case ranking = "crew.ranking"
+  }
+
+  let request: CrewRequest
+  let previous: CrewSnapshot?
+  let force: Bool
+  let validateOnly: Bool
+  let store: CrewGraphStore
+  let now: @Sendable () -> Date
+
+  var key: JobKey { JobKey("crew-graph:\(request.owner)") }
+
+  func run(_ context: JobContext) async -> Result<CrewSnapshot?, Error> {
+    let total = request.following.count
+    context.report(.stepStarted(Step.readingFollowLists.rawValue))
+    context.report(.progress(done: 0, total: total))
+    do {
+      let snapshot = try await store.resolve(
+        request, previous: previous, force: force, validateOnly: validateOnly, now: now
+      ) { progress in
+        await Self.report(progress, total: total, to: context)
+      }
+      if snapshot?.schedule?.failed == true {
+        context.report(.finished(.failed))
+      } else if snapshot?.pending.isEmpty == false {
+        context.report(.finished(.incomplete))
+      } else {
+        context.report(.finished(.complete))
+      }
+      return .success(snapshot)
+    } catch {
+      context.report(.finished(Task.isCancelled ? .cancelled : .failed))
+      return .failure(error)
+    }
+  }
+
+  private static func report(_ progress: CrewGraphProgress, total: Int, to context: JobContext) {
+    switch progress {
+    case .checked(let checked):
+      context.report(.progress(done: checked, total: total))
+    case .relay(let relayURL, let outcome):
+      context.report(.source(relayURL.absoluteString, outcome))
+    case .ranking:
+      // Every list has been read by the time ranking starts.
+      context.report(.stepStarted(Step.ranking.rawValue))
+      context.report(.progress(done: total, total: total))
+    }
+  }
+}
+
 /// A single job per container, independent of the settings sheet's lifetime.
 @MainActor @Observable
 final class CrewGraphCoordinator {
@@ -327,9 +415,14 @@ final class CrewGraphCoordinator {
   private var cached: CrewSnapshot?
   var snapshot: CrewSnapshot? { cached?.calculatedAt == nil ? nil : cached }
   var isBusy: Bool { job != nil }
-  private(set) var progress: Int?
+  /// The running pass that shows progress: due or requested work only.
+  /// Validating a changed source is local and silent, so it has none.
+  private(set) var activity: JobState?
+  /// Follow lists checked so far by the visible pass.
+  var progress: Int? { activity?.done }
   private(set) var failed = false
   private let store: CrewGraphStore
+  private let runner = JobRunner()
   private(set) var job: Task<Void, Never>?
   @ObservationIgnored private var wake: Task<Void, Never>?
   private let now: @Sendable () -> Date
@@ -356,7 +449,7 @@ final class CrewGraphCoordinator {
     job?.cancel()
     wake?.cancel()
     job = nil
-    progress = nil
+    activity = nil
     failed = false
     needsValidation = false
     if next?.sameGraph(as: request) != true { cached = nil }
@@ -407,13 +500,15 @@ final class CrewGraphCoordinator {
         // source is local and silent, as the feed contract requires.
         let scheduled = force || cached?.schedule == nil || (request.online && due)
         if scheduled || validate {
-          if scheduled { progress = 0 }
-          let updated = try await store.resolve(
-            request, previous: cached, force: force, validateOnly: !scheduled, now: now
-          ) { [weak self] checked in
-            await self?.recordProgress(checked)
+          let pass = CrewGraphRefreshJob(
+            request: request, previous: cached, force: force,
+            validateOnly: !scheduled, store: store, now: now
+          )
+          let result = await runner.run(pass) { [weak self] state in
+            if scheduled { self?.activity = state }
           }
           try Task.checkCancellation()
+          let updated = try result.get()
           if updated != cached { cached = updated }
         }
         failed = cached?.schedule?.failed ?? false
@@ -422,7 +517,7 @@ final class CrewGraphCoordinator {
         failed = true
       }
       job = nil
-      progress = nil
+      activity = nil
       if needsValidation {
         needsValidation = false
         start(validate: true)
@@ -438,10 +533,6 @@ final class CrewGraphCoordinator {
       do { try await Task.sleep(for: .seconds(delay)) } catch { return }
       self?.start()
     }
-  }
-
-  private func recordProgress(_ checked: Int) {
-    if !Task.isCancelled, progress != nil { progress = checked }
   }
 }
 

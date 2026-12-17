@@ -24,6 +24,9 @@ identity, kind, tags and ordering guarantees established by lower layers.
 | State | Owner | Consumers |
 | --- | --- | --- |
 | Relay subscriptions, EOSE and cursors | `NostrData` and relay query helpers | Feed/profile/thread loaders |
+| Signed events kept on the device: one copy per id, verified, newest replaceable and addressable version, NIP-09 deletions applied, single-letter tags indexed, other people's events kept 30 days, gift wraps to the device's keys kept | `NostrEventStore` (SQLite through GRDB), filled by `RelayEventIngester` from every shared relay connection, the direct-message inbox and lookups | Quote, reply-parent and repost lookups; thread replies and focused events; feeds and profiles; opening stored gift wraps |
+| Relay WebSockets: creation, callbacks and lifetime | `RelayTransport` (one `URLSession`; one `RelaySocket` per caller) | `NostrRelay`, one-shot queries, publishing, messaging |
+| Shared runs of app work: one run per key, cancellation when the last caller leaves, progress state built from reported events | `JobRunner`, `JobState`; `EventReferenceLookupJob`, `CrewGraphRefreshJob` | Quote, reply-parent and repost cards; Circle of Trust status in Feed Settings |
 | Published relay lists and contact lists | Published-list policies | Feed scope, follow UI, outbox planning |
 | Event kind, tags and thread references | Read/write domain models | Persistence and rendering |
 | Feed loading and refresh state | `HomeFeedController` | `HomeView` and feed collection view |
@@ -36,7 +39,7 @@ identity, kind, tags and ordering guarantees established by lower layers.
 | Parsed event embeds | `EventContentParser` | Event renderers |
 | Search video notes, cursors and session like counts | `VideoFeedController` per source, kept by `VideoFeedStore` | Search grid and reel |
 | Typed people search: ranking, relay (NIP-50) and NIP-05 lookups | `ProfileSearchController` (`.search` and `.completion` options) | Search, the share sheet, composer @mentions, watcher people |
-| Hashtag completion while typing `#` | `HashtagCompletion` (hashtags of cached notes, then Welcome's starter topics) | Composer, watcher filters |
+| Hashtag completion while typing `#` | `HashtagCompletion` (hashtags of the newest stored notes, from the event store's tag index, then older SwiftData notes; then Welcome's starter topics) | Composer, watcher filters |
 
 Views must not own a competing copy of these values or infer missing protocol
 state from timing, visible rows or cached UI state.
@@ -51,8 +54,11 @@ state from timing, visible rows or cached UI state.
 - [Moderation operations](docs/moderation-operations.md)
 - [Signing authorization](docs/architecture/signing-authorization.md)
 
-Proposed, not implemented: [Intents, jobs, protocol modules and transports](docs/implementation-plans/local-relay.md).
+Proposed, stages 1 (transports) and 2 (jobs) in progress: [Intents, jobs, protocol modules and transports](docs/implementation-plans/local-relay.md).
 
 Architectural decisions that need historical rationale belong in
-`docs/architecture/decisions/`. Tests remain the executable form of every
-important invariant.
+`docs/architecture/decisions/`:
+
+- [0001. Event store engine: SQLite through GRDB](docs/architecture/decisions/0001-event-store-engine.md)
+
+Tests remain the executable form of every important invariant.

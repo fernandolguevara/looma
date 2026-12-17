@@ -2,6 +2,7 @@
 
 import Combine
 import Foundation
+import NostrKit
 import SwiftData
 
 enum FeedOlderPageState: Equatable {
@@ -193,8 +194,12 @@ final class HomeFeedController: ObservableObject {
   private var olderCursor: FeedCursor?
   private var olderBuffer: [FeedItem] = []
   private var olderBufferSource = "none"
-  private var observerID: UUID?
+  private var storeObserverID: UUID?
+  private var resolvedRepostObserverID: UUID?
   private var homeLiveObserverID: UUID?
+  /// Where feed rows are read and where new ones are announced.
+  private let store: NostrEventStore
+  private let ingester: RelayEventIngester
   /// The committed scope whose rows `visibleItems` holds.
   private(set) var scope: FeedScope = .global
   /// Whether this feed may read relays outside the selected account's
@@ -230,6 +235,11 @@ final class HomeFeedController: ObservableObject {
   private let maximumAutomaticBoundaryAdvances = 1
   static let maximumCrewGapPages = 8
   private let debugLoggingEnabled = true
+
+  init(store: NostrEventStore = .shared, ingester: RelayEventIngester = .shared) {
+    self.store = store
+    self.ingester = ingester
+  }
 
   var oldestVisible: Date? {
     visibleItems.last?.createdAt
@@ -304,10 +314,11 @@ final class HomeFeedController: ObservableObject {
 
     self.modelContainer = modelContainer
     self.nostrData = nostrData
-    observerID = nostrData.observePersistedTextNotes { [weak self] summaries in
-      Task { @MainActor in
-        self?.receivePersistedTextNotes(summaries)
-      }
+    storeObserverID = ingester.observeStoredEvents { [weak self] events in
+      self?.receiveStoredEvents(events)
+    }
+    resolvedRepostObserverID = nostrData.observeResolvedReposts { [weak self] repostEventID, original in
+      self?.completeRepost(repostEventID, with: original)
     }
     homeLiveObserverID = nostrData.observeHomeLiveCollection { [weak self] snapshot in
       Task { @MainActor in
@@ -519,7 +530,8 @@ final class HomeFeedController: ObservableObject {
       scope: target,
       through: Date().addingTimeInterval(TextNoteFeedPolicy.maximumFutureSkew),
       limit: initialPageSize,
-      fetchLimit: Self.fetchLimit(forPageSize: initialPageSize, scope: target)
+      fetchLimit: Self.fetchLimit(forPageSize: initialPageSize, scope: target),
+      store: store
     )
   }
 
@@ -673,52 +685,43 @@ final class HomeFeedController: ObservableObject {
     return false
   }
 
-  func receivePersistedTextNotes(_ summaries: [PersistedTextNoteSummary]) {
+  /// Feed events the event store has just added. A post newer than the top
+  /// of the feed joins the new-posts counter when it arrived on the live
+  /// subscription or was published here; any other new event (an older page,
+  /// a lookup) is already where the next page reads it. An empty feed reloads
+  /// its cached page once a row it would show is stored.
+  func receiveStoredEvents(_ events: [Event]) {
     let now = Date()
-    let matchingItems = summaries
-      .map { ($0, FeedItem(summary: $0)) }
-      .filter {
-        scope.accepts($0.1)
-          && scope.textNoteFeedScope.matches($0.1)
-          && TextNoteFeedPolicy.accepts(createdAt: $0.1.createdAt, now: now)
-      }
-    guard !matchingItems.isEmpty else { return }
-
-    var replacedExistingItem = false
-    for (_, item) in matchingItems {
-      if let index = visibleItems.firstIndex(where: { $0.id == item.id }),
-        visibleItems[index] != item
-      {
-        visibleItems[index] = item
-        replacedExistingItem = true
-      }
-      if let index = olderBuffer.firstIndex(where: { $0.id == item.id }),
-        olderBuffer[index] != item
-      {
-        olderBuffer[index] = item
-        replacedExistingItem = true
-      }
+    let feedEvents = events.filter {
+      let kind = $0.kind.integerValue
+      return (kind == 1 || kind == 6)
+        && TextNoteFeedPolicy.accepts(
+          createdAt: Date(timeIntervalSince1970: TimeInterval($0.createdAt.timestamp)),
+          now: now
+        )
     }
-    if replacedExistingItem {
-      saveCurrentPresentation()
-    }
+    guard !feedEvents.isEmpty else { return }
 
     if visibleItems.isEmpty {
-      guard isViewportActive else { return }
+      guard isViewportActive,
+        FeedStoreReader.items(from: feedEvents, store: store).contains(where: shows)
+      else {
+        return
+      }
       _ = restoreCachedPage()
       return
     }
 
-    for (summary, item) in matchingItems {
-      guard !visibleIds.contains(item.id),
-        !pendingNewerIds.contains(item.id)
-      else {
-        continue
-      }
-
-      guard item.createdAt > (newestVisible ?? .distantPast) else { continue }
-      guard summary.origin != .historicalRelay else { continue }
-      guard case .collecting = liveCollectionState else { continue }
+    guard case .collecting = liveCollectionState, let nostrData else { return }
+    let newestTimestamp = visibleItems.first?.createdAtTimestamp ?? 0
+    let newEvents = feedEvents.filter {
+      Int64($0.createdAt.timestamp) > newestTimestamp
+        && !visibleIds.contains($0.id)
+        && !pendingNewerIds.contains($0.id)
+        && nostrData.isLiveFeedEvent($0.id)
+    }
+    guard !newEvents.isEmpty else { return }
+    for item in FeedStoreReader.items(from: newEvents, store: store) where shows(item) {
       pendingNewerIds.insert(item.id)
     }
 
@@ -726,6 +729,34 @@ final class HomeFeedController: ObservableObject {
       pendingNewerIds = Set(pendingNewerIds.prefix(maximumPendingNewerNotes))
     }
     updatePendingNewerCount()
+  }
+
+  /// A repost shown as a reference whose note was just found: the row is
+  /// replaced in place, with the same id at the same position.
+  func completeRepost(_ repostEventID: String, with original: FeedItem) {
+    var changed = false
+    if let index = visibleItems.firstIndex(where: { $0.id == repostEventID }),
+      let completed = visibleItems[index].resolvingRepost(with: original),
+      shows(completed)
+    {
+      visibleItems[index] = completed
+      changed = true
+    }
+    if let index = olderBuffer.firstIndex(where: { $0.id == repostEventID }),
+      let completed = olderBuffer[index].resolvingRepost(with: original),
+      shows(completed)
+    {
+      olderBuffer[index] = completed
+      changed = true
+    }
+    if changed {
+      saveCurrentPresentation()
+    }
+  }
+
+  /// The rows this feed's scope shows.
+  private func shows(_ item: FeedItem) -> Bool {
+    scope.accepts(item) && scope.textNoteFeedScope.matches(item)
   }
 
   @discardableResult
@@ -749,6 +780,11 @@ final class HomeFeedController: ObservableObject {
       allowsExternalRelayReads: allowsExternalRelayReads
     )
 
+    // The posts the counter promised are on the device: once the store holds
+    // everything the relays delivered, they join the page, so they show even
+    // when the relays answer slowly or not at all.
+    await ingester.flushNow()
+
     guard generation == feedGeneration, requestedScope == scope else {
       return .unavailable
     }
@@ -757,8 +793,6 @@ final class HomeFeedController: ObservableObject {
       return .unavailable
     }
 
-    // The posts the counter promised are already cached: they join the page,
-    // so they show even when the relays answer slowly or not at all.
     let pageItems = Self.uniqued(page.items + cachedPendingNewerItems())
       .sorted(by: Self.sortNewestFirst)
     guard let committedItems = nostrData.completeHomeLatestRefresh(pageItems: pageItems) else {
@@ -1160,7 +1194,8 @@ final class HomeFeedController: ObservableObject {
         in: modelContainer, scope: gapScope,
         through: Date().addingTimeInterval(TextNoteFeedPolicy.maximumFutureSkew),
         limit: relayFetchPageSize * Self.maximumCrewGapPages,
-        fetchLimit: Self.fetchLimit(forPageSize: relayFetchPageSize * Self.maximumCrewGapPages, scope: gapScope)
+        fetchLimit: Self.fetchLimit(forPageSize: relayFetchPageSize * Self.maximumCrewGapPages, scope: gapScope),
+        store: store
       )
       applyCrewGap(stored, floor: floor, coveredThrough: nil)
     }
@@ -1311,15 +1346,24 @@ final class HomeFeedController: ObservableObject {
   /// same scope rules as every other cached row.
   private func cachedPendingNewerItems() -> [FeedItem] {
     guard let modelContainer, !pendingNewerIds.isEmpty else { return [] }
-    return Self.cachedItems(in: modelContainer, scope: scope, ids: pendingNewerIds)
+    return Self.cachedItems(in: modelContainer, scope: scope, ids: pendingNewerIds, store: store)
   }
 
   static func cachedItems(
     in modelContainer: ModelContainer,
     scope: FeedScope,
-    ids: Set<String>
+    ids: Set<String>,
+    store: NostrEventStore = .shared
   ) -> [FeedItem] {
     guard !ids.isEmpty else { return [] }
+    // The event store first; SwiftData only for ids the store does not hold.
+    let stored = FeedStoreReader.items(ids: ids, store: store)
+    let missingIDs = ids.subtracting(stored.map(\.id))
+    guard !missingIDs.isEmpty else {
+      return stored
+        .filter { scope.accepts($0) && scope.textNoteFeedScope.matches($0) }
+        .sorted(by: Self.sortNewestFirst)
+    }
     let context = ModelContext(modelContainer)
     let notes = (try? context.fetch(
       FetchDescriptor<RTextNote>(predicate: #Predicate { ids.contains($0.eventId) })
@@ -1328,7 +1372,9 @@ final class HomeFeedController: ObservableObject {
       FetchDescriptor<RRepost>(predicate: #Predicate { ids.contains($0.eventId) })
     )) ?? []
 
-    return (notes.map(FeedItem.init(textNote:)) + reposts.compactMap(FeedItem.init(repost:)))
+    return Self.uniqued(
+      stored + notes.map(FeedItem.init(textNote:)) + reposts.compactMap(FeedItem.init(repost:))
+    )
       .filter { ids.contains($0.id) }
       .filter { scope.accepts($0) && scope.textNoteFeedScope.matches($0) }
       .sorted(by: Self.sortNewestFirst)
@@ -1349,18 +1395,49 @@ final class HomeFeedController: ObservableObject {
       through: cutoff,
       limit: limit,
       fetchLimit: fetchLimit(forPageSize: limit),
-      excluding: excludingVisible ? visibleIds : []
+      excluding: excludingVisible ? visibleIds : [],
+      store: store
     )
   }
 
+  /// A cached page: verified rows from the event store, merged by id with
+  /// SwiftData rows from the same span of time and judged by the same scope
+  /// rules. When the store fills the page, SwiftData is read only between the
+  /// page's oldest row and the cutoff, so a row only SwiftData holds is never
+  /// skipped; when it cannot, SwiftData also supplies the older history from
+  /// before the store existed.
   static func cachedItems(
     in modelContainer: ModelContainer,
     scope: FeedScope,
     through cutoff: Date,
     limit: Int,
     fetchLimit: Int,
-    excluding excludedIDs: Set<String> = []
+    excluding excludedIDs: Set<String> = [],
+    store: NostrEventStore = .shared
   ) -> [FeedItem] {
+    func page(_ items: [FeedItem]) -> [FeedItem] {
+      // Merged by id before sorting, so the store's row wins over the
+      // SwiftData copy of the same event.
+      Self.uniqued(items).sorted(by: Self.sortNewestFirst)
+        .filter { scope.accepts($0) }
+        .filter { !excludedIDs.contains($0.id) }
+        .filter { scope.textNoteFeedScope.matches($0) }
+        .prefix(limit)
+        .map { $0 }
+    }
+
+    let stored = FeedStoreReader.items(
+      scope: scope,
+      through: cutoff,
+      limit: scope.includesReplies ? limit + excludedIDs.count : fetchLimit,
+      store: store
+    )
+    let storedPage = page(stored)
+    let floor: Date = storedPage.count >= limit
+      ? storedPage.last.map { Date(timeIntervalSince1970: TimeInterval($0.createdAtTimestamp)) }
+        ?? .distantPast
+      : .distantPast
+
     let context = ModelContext(modelContainer)
     let notes: [RTextNote]
     let reposts: [RRepost]
@@ -1369,7 +1446,7 @@ final class HomeFeedController: ObservableObject {
       let targetPublicKey = publicKey
       var noteDescriptor = FetchDescriptor<RTextNote>(
         predicate: #Predicate {
-          $0.createdAt <= cutoff && $0.publicKey == targetPublicKey
+          $0.createdAt <= cutoff && $0.createdAt >= floor && $0.publicKey == targetPublicKey
         },
         sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
       )
@@ -1377,7 +1454,7 @@ final class HomeFeedController: ObservableObject {
 
       var repostDescriptor = FetchDescriptor<RRepost>(
         predicate: #Predicate {
-          $0.createdAt <= cutoff && $0.publicKey == targetPublicKey
+          $0.createdAt <= cutoff && $0.createdAt >= floor && $0.publicKey == targetPublicKey
         },
         sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
       )
@@ -1387,13 +1464,13 @@ final class HomeFeedController: ObservableObject {
       reposts = (try? context.fetch(repostDescriptor)) ?? []
     } else {
       var noteDescriptor = FetchDescriptor<RTextNote>(
-        predicate: #Predicate { $0.createdAt <= cutoff },
+        predicate: #Predicate { $0.createdAt <= cutoff && $0.createdAt >= floor },
         sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
       )
       noteDescriptor.fetchLimit = fetchLimit
 
       var repostDescriptor = FetchDescriptor<RRepost>(
-        predicate: #Predicate { $0.createdAt <= cutoff },
+        predicate: #Predicate { $0.createdAt <= cutoff && $0.createdAt >= floor },
         sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
       )
       repostDescriptor.fetchLimit = fetchLimit
@@ -1402,14 +1479,9 @@ final class HomeFeedController: ObservableObject {
       reposts = (try? context.fetch(repostDescriptor)) ?? []
     }
 
-    return
-      (notes.map(FeedItem.init(textNote:)) + reposts.compactMap(FeedItem.init(repost:)))
-      .sorted(by: Self.sortNewestFirst)
-      .filter { scope.accepts($0) }
-      .filter { !excludedIDs.contains($0.id) }
-      .filter { scope.textNoteFeedScope.matches($0) }
-      .prefix(limit)
-      .map { $0 }
+    return page(
+      stored + notes.map(FeedItem.init(textNote:)) + reposts.compactMap(FeedItem.init(repost:))
+    )
   }
 
   static func initialPagePresentation(
@@ -1513,11 +1585,14 @@ final class HomeFeedController: ObservableObject {
 
   deinit {
     let nostrData = nostrData
-    let observerID = observerID
+    if let storeObserverID {
+      ingester.removeObserver(storeObserverID)
+    }
+    let resolvedRepostObserverID = resolvedRepostObserverID
     let homeLiveObserverID = homeLiveObserverID
     Task { @MainActor in
-      if let observerID {
-        nostrData?.removePersistedTextNoteObserver(observerID)
+      if let resolvedRepostObserverID {
+        nostrData?.removeResolvedRepostObserver(resolvedRepostObserverID)
       }
       if let homeLiveObserverID {
         nostrData?.removeHomeLiveCollectionObserver(homeLiveObserverID)

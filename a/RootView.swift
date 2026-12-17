@@ -86,6 +86,7 @@ struct RootView: View {
   )
   @StateObject private var directMessageOutbox: DirectMessageOutbox
   @ObservedObject private var storedRelays = NostrData.shared.storedRelays
+  @ObservedObject private var networkPathMonitor = NetworkPathMonitor.shared
   @EnvironmentObject var nostrData: NostrData
   @Environment(\.horizontalSizeClass) private var horizontalSizeClass
   @Environment(\.scenePhase) private var scenePhase
@@ -135,13 +136,18 @@ struct RootView: View {
       Group {
         appShell
           .safeAreaInset(edge: .top, spacing: 0) {
-            if !isLaunchCurtainPresented, appAccessState.allowsPrimaryChrome,
-              let notice = activeModerationNotice {
-              ModerationRestrictionNotice(
-                notice: notice,
-                onOpen: { openModerationNotice(notice) },
-                onDismiss: { moderation.acknowledgeNotice(notice.id) }
-              )
+            VStack(spacing: 0) {
+              if !isLaunchCurtainPresented {
+                ConnectivityNoticeBar(monitor: networkPathMonitor)
+              }
+              if !isLaunchCurtainPresented, appAccessState.allowsPrimaryChrome,
+                let notice = activeModerationNotice {
+                ModerationRestrictionNotice(
+                  notice: notice,
+                  onOpen: { openModerationNotice(notice) },
+                  onDismiss: { moderation.acknowledgeNotice(notice.id) }
+                )
+              }
             }
           }
 
@@ -260,7 +266,7 @@ struct RootView: View {
       }
     }
     .task(
-      id: "\(scenePhase == .active)|\(nostrData.isNetworkEnabled)|\(keyManager.storedKeys.joined(separator: ","))"
+      id: "\(scenePhase == .active)|\(nostrData.isNetworkEnabled)|\(networkPathMonitor.isConnected)|\(keyManager.storedKeys.joined(separator: ","))"
     ) {
       // At launch, on returning to the app, when the network comes back and
       // when a key is added: the sidebar lists every stored key, not only the
@@ -270,9 +276,20 @@ struct RootView: View {
         publicKeys: keyManager.storedPublicKeyHexes,
         nostrData: nostrData
       )
+      // At most once a day: other people's events older than 30 days leave
+      // the event store; every stored key's own events stay.
+      await NostrEventStore.shared.pruneIfDue(
+        keepingAuthors: Set(keyManager.storedPublicKeyHexes)
+      )
     }
     .onChange(of: storedRelays.activeRelayAddresses) { _, _ in
       activateMessagingInbox(forceRefresh: true)
+    }
+    .onChange(of: networkPathMonitor.isConnected) { _, isConnected in
+      // Relays that waited out their retries while the device was offline
+      // connect now instead of at their next retry, or never.
+      guard isConnected else { return }
+      nostrData.networkPathDidReturn()
     }
     .onChange(of: scenePhase) { _, phase in
       switch phase {

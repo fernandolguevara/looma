@@ -1,4 +1,5 @@
 import Foundation
+import GRDB
 import NostrKit
 import SwiftData
 import SwiftUI
@@ -7,6 +8,9 @@ import XCTest
 @testable import a
 
 final class HomeFeedBackpressureTests: XCTestCase {
+  /// Cache tests read SwiftData rows only, never the app's shared event store.
+  private let emptyStore = try! NostrEventStore(writer: DatabaseQueue())
+
   func testAuthorOutboxAppliesToCrewAlwaysAndToProfilesOnlyWhenExternalReadsAreAllowed() {
     let alice = String(repeating: "a", count: 64)
     let bob = String(repeating: "b", count: 64)
@@ -265,102 +269,6 @@ final class HomeFeedBackpressureTests: XCTestCase {
     XCTAssertEqual(restored.unresolvedRepostReference?.publicKey, originalAuthor)
   }
 
-  @MainActor
-  func testBareRepostPersistenceLinksResolvedOriginalInPlace() async throws {
-    let schema = Schema([
-      RTextNote.self, RRepost.self, RUserProfile.self, RContactList.self,
-      RFollowNotification.self, RReaction.self, RZapReceipt.self, RThreadEvent.self,
-    ])
-    let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
-    let container = try ModelContainer(for: schema, configurations: [configuration])
-    let persistence = RelayPersistenceActor(modelContainer: container)
-    let repostID = String(repeating: "6", count: 64)
-    let reposter = String(repeating: "a", count: 64)
-    let originalID = String(repeating: "b", count: 64)
-    let originalAuthor = String(repeating: "c", count: 64)
-
-    func eventData(
-      id: String,
-      publicKey: String,
-      kind: Int,
-      tags: [[String]],
-      content: String
-    ) throws -> Data {
-      let object: [String: Any] = [
-        "id": id,
-        "pubkey": publicKey,
-        "created_at": 1_700_000_000,
-        "kind": kind,
-        "tags": tags,
-        "content": content,
-        "sig": String(repeating: "0", count: 128),
-      ]
-      let encoded = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
-      let event = try JSONDecoder().decode(Event.self, from: encoded)
-      return try JSONEncoder().encode(event)
-    }
-
-    let repostData = try eventData(
-      id: repostID,
-      publicKey: reposter,
-      kind: 6,
-      tags: [["e", originalID], ["p", originalAuthor]],
-      content: ""
-    )
-    let shellResult = await persistence.ingest(
-      RelayPersistenceBatch(
-        profileEvents: [],
-        textNoteEvents: [],
-        repostEvents: [RelayPersistenceEvent(encodedEvent: repostData, origin: .liveRelay)],
-        reactionEvents: [],
-        zapReceipts: [],
-        followEvents: [],
-        threadActivityEvents: [],
-        profileFetchedTextNoteIDs: []
-      )
-    )
-
-    XCTAssertNil(shellResult.errorDescription)
-    XCTAssertEqual(shellResult.textNoteSummaries.first?.id, repostID)
-    XCTAssertEqual(shellResult.textNoteSummaries.first?.unresolvedRepostReference?.id, originalID)
-    var storedReposts = try ModelContext(container).fetch(FetchDescriptor<RRepost>())
-    XCTAssertEqual(storedReposts.count, 1)
-    XCTAssertNil(storedReposts.first?.targetTextNote)
-
-    let originalData = try eventData(
-      id: originalID,
-      publicKey: originalAuthor,
-      kind: 1,
-      tags: [],
-      content: "Resolved original"
-    )
-    let resolvedResult = await persistence.ingest(
-      RelayPersistenceBatch(
-        profileEvents: [],
-        textNoteEvents: [
-          RelayPersistenceEvent(encodedEvent: originalData, origin: .historicalRelay)
-        ],
-        repostEvents: [
-          RelayPersistenceEvent(encodedEvent: repostData, origin: .historicalRelay)
-        ],
-        reactionEvents: [],
-        zapReceipts: [],
-        followEvents: [],
-        threadActivityEvents: [],
-        profileFetchedTextNoteIDs: []
-      )
-    )
-
-    XCTAssertNil(resolvedResult.errorDescription)
-    let resolvedSummary = try XCTUnwrap(
-      resolvedResult.textNoteSummaries.first(where: { $0.id == repostID })
-    )
-    XCTAssertNil(resolvedSummary.unresolvedRepostReference)
-    XCTAssertEqual(resolvedSummary.content, "Resolved original")
-    storedReposts = try ModelContext(container).fetch(FetchDescriptor<RRepost>())
-    XCTAssertEqual(storedReposts.first?.targetTextNote?.eventId, originalID)
-  }
-
   func testProfileFeedFiltersExposeAllAndSeparateNotesRepliesRepostsAndMentions() {
     let post = item("post", at: 4)
     let reply = feedItem("reply", at: 3, replyTo: String(repeating: "a", count: 64))
@@ -413,8 +321,8 @@ final class HomeFeedBackpressureTests: XCTestCase {
     XCTAssertNotNil(FeedItem(networkEvent: quote))
   }
 
-  func testPersistedReplySummaryIsNotEligibleForFeed() {
-    let summary = PersistedTextNoteSummary(
+  func testCachedReplyIsNotEligibleForFeed() {
+    let note = RTextNote(
       eventId: String(repeating: "1", count: 64),
       publicKey: String(repeating: "a", count: 64),
       content: "A reply",
@@ -422,13 +330,13 @@ final class HomeFeedBackpressureTests: XCTestCase {
       replyEventId: String(repeating: "b", count: 64)
     )
 
-    let item = FeedItem(summary: summary)
+    let item = FeedItem(textNote: note)
     XCTAssertTrue(item.isReply)
     XCTAssertFalse(item.isEligibleForFeed)
   }
 
   @MainActor
-  func testStoredNotesKeepTheReplyContextOfTheirParent() throws {
+  func testCachedAndStoredNotesKeepTheReplyContextOfTheirParent() throws {
     let schema = Schema([RTextNote.self, RRepost.self, RUserProfile.self])
     let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
     let container = try ModelContainer(for: schema, configurations: [configuration])
@@ -449,9 +357,21 @@ final class HomeFeedBackpressureTests: XCTestCase {
       from: JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
     )
 
-    // Through the store and back: the answered note keeps its author and hint.
+    // A row SwiftData cached before the event store keeps the answered
+    // note's author and hint in its `e` tags.
+    let tagsJSON = String(
+      decoding: try JSONEncoder().encode([["e", parent, hint, "reply", parentAuthor]]),
+      as: UTF8.self
+    )
     let context = ModelContext(container)
-    context.insert(RTextNote.create(with: event))
+    context.insert(RTextNote(
+      eventId: event.id,
+      publicKey: event.publicKey,
+      content: event.content,
+      createdAt: Date(timeIntervalSince1970: 1_700_000_000),
+      replyEventId: parent,
+      eventTagsJSON: tagsJSON
+    ))
     try context.save()
     let eventID = event.id
     let stored = try XCTUnwrap(
@@ -465,20 +385,9 @@ final class HomeFeedBackpressureTests: XCTestCase {
     XCTAssertEqual(reference?.publicKey, parentAuthor)
     XCTAssertEqual(reference?.relayHints, [hint])
 
-    // A note stored before its tags were kept gets them when it arrives again.
-    let older = RTextNote(
-      eventId: "older",
-      publicKey: event.publicKey,
-      content: "Same",
-      createdAt: Date(),
-      replyEventId: parent
-    )
-    XCTAssertNil(ThreadReplyContext(feedItem: FeedItem(textNote: older))?.parentAuthorPublicKey)
-    older.backfillEventTags(from: event)
-    XCTAssertEqual(
-      ThreadReplyContext(feedItem: FeedItem(textNote: older))?.parentAuthorPublicKey,
-      parentAuthor
-    )
+    // The same note from the event store reads the context from its tags.
+    let fresh = ThreadReplyContext(feedItem: try XCTUnwrap(FeedItem(networkEvent: event, includeReplies: true)))
+    XCTAssertEqual(fresh?.parentAuthorPublicKey, parentAuthor)
   }
 
   @MainActor
@@ -515,7 +424,8 @@ final class HomeFeedBackpressureTests: XCTestCase {
       scope: .global,
       through: now,
       limit: 12,
-      fetchLimit: 96
+      fetchLimit: 96,
+      store: emptyStore
     )
 
     XCTAssertEqual(items.map(\.id), ["root"])
@@ -552,7 +462,8 @@ final class HomeFeedBackpressureTests: XCTestCase {
     let items = HomeFeedController.cachedItems(
       in: container,
       scope: .global,
-      ids: ["waiting", "waiting-reply", "missing"]
+      ids: ["waiting", "waiting-reply", "missing"],
+      store: emptyStore
     )
 
     XCTAssertEqual(items.map(\.id), ["waiting"])
@@ -592,14 +503,16 @@ final class HomeFeedBackpressureTests: XCTestCase {
       scope: .profile(pubkey: publicKey),
       through: Date().addingTimeInterval(1),
       limit: 12,
-      fetchLimit: 96
+      fetchLimit: 96,
+      store: emptyStore
     )
     let globalItems = HomeFeedController.cachedItems(
       in: container,
       scope: .global,
       through: Date().addingTimeInterval(1),
       limit: 12,
-      fetchLimit: 96
+      fetchLimit: 96,
+      store: emptyStore
     )
 
     XCTAssertEqual(profileItems.map(\.id), ["profile-reply"])
@@ -641,7 +554,8 @@ final class HomeFeedBackpressureTests: XCTestCase {
       scope: .profile(pubkey: targetPublicKey),
       through: now,
       limit: 12,
-      fetchLimit: 288
+      fetchLimit: 288,
+      store: emptyStore
     )
 
     XCTAssertEqual(items.map(\.id), ["target-note"])
@@ -679,7 +593,8 @@ final class HomeFeedBackpressureTests: XCTestCase {
       scope: .global,
       through: now,
       limit: 12,
-      fetchLimit: 96
+      fetchLimit: 96,
+      store: emptyStore
     )
 
     XCTAssertEqual(items.map(\.id), ["human-note"])
@@ -958,8 +873,6 @@ final class HomeFeedBackpressureTests: XCTestCase {
     let result = await persistence.ingest(
       RelayPersistenceBatch(
         profileEvents: [],
-        textNoteEvents: [],
-        repostEvents: [],
         reactionEvents: [],
         zapReceipts: [],
         followEvents: [
@@ -970,8 +883,7 @@ final class HomeFeedBackpressureTests: XCTestCase {
             createdAt: createdAt
           )
         ],
-        threadActivityEvents: [],
-        profileFetchedTextNoteIDs: []
+        threadActivityEvents: []
       )
     )
 
@@ -1001,8 +913,6 @@ final class HomeFeedBackpressureTests: XCTestCase {
     let newerResult = await persistence.ingest(
       RelayPersistenceBatch(
         profileEvents: [],
-        textNoteEvents: [],
-        repostEvents: [],
         reactionEvents: [],
         zapReceipts: [],
         followEvents: [
@@ -1019,8 +929,7 @@ final class HomeFeedBackpressureTests: XCTestCase {
             createdAt: newerDate
           )
         ],
-        threadActivityEvents: [],
-        profileFetchedTextNoteIDs: []
+        threadActivityEvents: []
       )
     )
 
@@ -1052,8 +961,6 @@ final class HomeFeedBackpressureTests: XCTestCase {
     let result = await persistence.ingest(
       RelayPersistenceBatch(
         profileEvents: [],
-        textNoteEvents: [],
-        repostEvents: [],
         reactionEvents: [],
         zapReceipts: [],
         followEvents: [firstTarget, secondTarget].map {
@@ -1064,8 +971,7 @@ final class HomeFeedBackpressureTests: XCTestCase {
             createdAt: Date(timeIntervalSince1970: 1_700_000_000)
           )
         },
-        threadActivityEvents: [],
-        profileFetchedTextNoteIDs: []
+        threadActivityEvents: []
       )
     )
 
@@ -1390,6 +1296,38 @@ final class HomeFeedBackpressureTests: XCTestCase {
     XCTAssertEqual(NIP02FollowListSnapshot.newest(in: [newer, first, tieWinner])?.eventID, newer.eventID)
   }
 
+  func testQueuedFollowChangesMergeOntoTheNewestList() {
+    let key = { (n: Int) in String(format: "%064x", n) }
+    // The newest list on the relays, written by another app: it dropped key 2
+    // and added key 5 since this device last saw the list.
+    let remote = [
+      EventTag(id: "p", otherInformation: key(1), "wss://relay.example", "alice"),
+      EventTag(id: "p", otherInformation: key(3), "", ""),
+      EventTag(id: "p", otherInformation: key(4), "", ""),
+      EventTag(id: "p", otherInformation: key(5), "", ""),
+    ]
+    // Changes made here meanwhile: follow 6, unfollow 4, follow 7 then
+    // unfollow it again, follow 1 (already followed), and a key that is not one.
+    let draft = NIP02.followList(
+      preserving: remote,
+      applying: [
+        (key(6), true),
+        (key(4), false),
+        (key(7), true),
+        (key(7), false),
+        (key(1), true),
+        ("not-a-key", true),
+      ]
+    )
+
+    XCTAssertEqual(NIP02.publicKeys(from: draft.tags), [key(1), key(3), key(5), key(6)])
+    XCTAssertEqual(
+      draft.tags.first?.otherInformation,
+      [key(1), "wss://relay.example", "alice"],
+      "A contact the changes keep has its relay hint and petname"
+    )
+  }
+
   func testNIP02MutationPreservesCompleteListOrderAndMetadataBeyondProfileCache() throws {
     let existingKeys = (1...365).map { String(format: "%064x", $0) }
     var tags = existingKeys.map { EventTag(id: "p", otherInformation: $0, "", "") }
@@ -1504,9 +1442,11 @@ final class HomeFeedBackpressureTests: XCTestCase {
     )
     var completionCount = 0
 
-    relay.subscribeTextNoteEvent(eventID: String(repeating: "a", count: 64)) { items in
+    relay.subscribeTextNoteEvent(eventID: String(repeating: "a", count: 64)) { page in
       completionCount += 1
-      XCTAssertTrue(items.isEmpty)
+      XCTAssertTrue(page.items.isEmpty)
+      // A dropped connection never claims the note does not exist.
+      XCTAssertEqual(page.outcome, .failed)
     }
 
     relay.disconnect()
@@ -1516,7 +1456,7 @@ final class HomeFeedBackpressureTests: XCTestCase {
   }
 
   @MainActor
-  func testStaleWebSocketCallbacksCannotReplaceCurrentConnectionState() throws {
+  func testStaleSocketEventsCannotReplaceCurrentConnectionState() throws {
     let schema = Schema([RTextNote.self, RRepost.self, RUserProfile.self])
     let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
     let container = try ModelContainer(for: schema, configurations: [configuration])
@@ -1530,36 +1470,35 @@ final class HomeFeedBackpressureTests: XCTestCase {
         admission.admit(eventID: eventID, createdAt: createdAt, item: item)
       }
     )
-    let session = URLSession(configuration: .ephemeral)
-    let currentTask = session.webSocketTask(
-      with: try XCTUnwrap(URL(string: "wss://current.example.com"))
-    )
-    let staleTask = session.webSocketTask(
-      with: try XCTUnwrap(URL(string: "wss://stale.example.com"))
-    )
+    let current = RecordingRelayConnection(url: try XCTUnwrap(URL(string: "wss://current.example.com")))
+    let stale = RecordingRelayConnection(url: try XCTUnwrap(URL(string: "wss://stale.example.com")))
 
-    relay.webSocketTask = currentTask
+    relay.connection = current
     relay.connected = false
     relay.isConnecting = true
     relay.shouldReconnect = true
 
-    relay.urlSession(session, webSocketTask: staleTask, didOpenWithProtocol: nil)
+    relay.handleSocketEvent(.opened, from: stale)
     XCTAssertFalse(relay.connected)
     XCTAssertTrue(relay.isConnecting)
-    XCTAssertTrue(relay.webSocketTask === currentTask)
+    XCTAssertTrue(relay.connection === current)
+    XCTAssertTrue(current.sentMessages.isEmpty)
 
-    relay.urlSession(
-      session,
-      webSocketTask: staleTask,
-      didCloseWith: .abnormalClosure,
-      reason: nil
-    )
+    relay.handleSocketEvent(.closed(code: .abnormalClosure, reason: nil), from: stale)
     XCTAssertFalse(relay.connected)
     XCTAssertTrue(relay.isConnecting)
-    XCTAssertTrue(relay.webSocketTask === currentTask)
+    XCTAssertTrue(relay.connection === current)
+
+    relay.handleSocketEvent(.receiveFailed(URLError(.networkConnectionLost)), from: stale)
+    XCTAssertFalse(relay.connected)
+    XCTAssertTrue(relay.isConnecting)
+    XCTAssertTrue(relay.connection === current)
+    XCTAssertFalse(current.isClosed)
+    XCTAssertFalse(relay.isAwaitingReconnect)
 
     relay.disconnect()
-    session.invalidateAndCancel()
+    XCTAssertTrue(current.isClosed)
+    XCTAssertNil(relay.connection)
   }
 
   func testCapacitySaturatesOnceAndDropsHomeOnlyOverflow() {
@@ -1950,6 +1889,19 @@ final class HomeFeedBackpressureTests: XCTestCase {
 
   private func item(_ id: String, at timestamp: Int64) -> FeedItem {
     feedItem(id, at: timestamp)
+  }
+
+  func testAdmissionKnowsWhichLiveEventsWaitBehindTheCounter() {
+    let admission = HomeLiveEventAdmission()
+    _ = admission.reset(collecting: true)
+    _ = admission.admit(eventID: "live", createdAt: 100, item: nil)
+
+    XCTAssertTrue(admission.isPending("live"))
+    XCTAssertFalse(admission.isPending("from-a-page"))
+
+    _ = admission.beginRefresh()
+    _ = admission.completeRefresh(pageItems: [feedItem("live", at: 100)], newestCursor: 100)
+    XCTAssertFalse(admission.isPending("live"), "Shown by the refresh, no longer waiting")
   }
 
   private func feedItem(

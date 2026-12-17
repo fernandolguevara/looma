@@ -833,6 +833,10 @@ struct FeedEventView: View, Equatable {
       guard newValue else { return }
       pendingReactionEventID = nil
     }
+    .onChange(of: isReposted) { _, newValue in
+      guard newValue else { return }
+      pendingRepostEventID = nil
+    }
     .onChange(of: event.id) { _, _ in
       isPublishingFollow = false
       followStateOverride = nil
@@ -863,6 +867,7 @@ struct FeedEventView: View, Equatable {
           reference: parent,
           sourceEventID: event.id,
           missingTitle: "Replied note not found.",
+          unloadableTitle: "Couldn’t load the replied note.",
           unavailableTitle: "Replied note unavailable.",
           loadingTitle: "Loading replied note",
           accessibilityNoun: "replied note",
@@ -1117,11 +1122,12 @@ struct FeedEventView: View, Equatable {
         reference: reference,
         sourceEventID: repostEventID,
         missingTitle: "Reposted note not found.",
+        unloadableTitle: "Couldn’t load the reposted note.",
         unavailableTitle: "Reposted note unavailable.",
         loadingTitle: "Loading reposted note",
         accessibilityNoun: "reposted note",
         onResolvedTextNote: { item in
-          _ = nostrData.resolvePersistedRepost(eventID: repostEventID, with: item)
+          nostrData.announceResolvedRepost(eventID: repostEventID, with: item)
         }
       )
     } else {
@@ -1847,19 +1853,6 @@ struct FeedEventView: View, Equatable {
         isPublishingRepost = true
       }
       UIImpactFeedbackGenerator(style: .light).impactOccurred()
-      if event.kind == 1 {
-        _ = nostrData.persistPublishedRepost(
-          repostEvent.event,
-          originalEventID: event.id,
-          originalPublicKey: event.pubkey,
-          originalContent: event.content,
-          originalCreatedAt: event.createdAt,
-          originalIsSensitiveContent: event.isSensitiveContent,
-          originalSensitiveContentReason: event.sensitiveContentReason
-        )
-      } else {
-        _ = nostrData.persistPublishedGenericRepost(repostEvent.event)
-      }
       publishRepost(repostEvent, to: relayUrls)
     } catch {
       EfimerousManager.shared.showMessage("Could not create repost")
@@ -1880,21 +1873,18 @@ struct FeedEventView: View, Equatable {
           }
 
           guard completedCount == relayUrls.count else { return }
-          finishRepostPublishing(relayCount: relayUrls.count, failedCount: failedCount)
+          finishRepostPublishing(repostEvent.event, relayCount: relayUrls.count, failedCount: failedCount)
         }
       }
     }
   }
 
-  private func finishRepostPublishing(relayCount: Int, failedCount: Int) {
+  private func finishRepostPublishing(_ published: Event, relayCount: Int, failedCount: Int) {
     withAnimation(.spring(response: 0.18, dampingFraction: 0.78)) {
       isPublishingRepost = false
     }
 
     guard failedCount < relayCount else {
-      if let pendingRepostEventID {
-        removeCachedRepost(eventID: pendingRepostEventID)
-      }
       withAnimation(.easeOut(duration: 0.15)) {
         pendingRepostEventID = nil
       }
@@ -1902,22 +1892,9 @@ struct FeedEventView: View, Equatable {
       return
     }
 
-    pendingRepostEventID = nil
-  }
-
-  private func removeCachedRepost(eventID: String) {
-    let targetEventID = eventID
-    var descriptor = FetchDescriptor<RRepost>(
-      predicate: #Predicate { $0.eventId == targetEventID }
-    )
-    descriptor.fetchLimit = 1
-
-    guard let repost = try? modelContext.fetch(descriptor).first else {
-      return
-    }
-
-    modelContext.delete(repost)
-    try? modelContext.save()
+    // The repost stays shown as pending until the event store has it and
+    // the card reads it back (`isReposted`).
+    nostrData.storeAcceptedEvent(published)
   }
 
   private func publishReaction(_ reactionEvent: PostEventContent, to relayUrls: [URL]) {
@@ -1934,13 +1911,13 @@ struct FeedEventView: View, Equatable {
           }
 
           guard completedCount == relayUrls.count else { return }
-          finishReactionPublishing(relayCount: relayUrls.count, failedCount: failedCount)
+          finishReactionPublishing(reactionEvent.event, relayCount: relayUrls.count, failedCount: failedCount)
         }
       }
     }
   }
 
-  private func finishReactionPublishing(relayCount: Int, failedCount: Int) {
+  private func finishReactionPublishing(_ published: Event, relayCount: Int, failedCount: Int) {
     withAnimation(.spring(response: 0.18, dampingFraction: 0.78)) {
       isPublishingReaction = false
     }
@@ -1956,6 +1933,7 @@ struct FeedEventView: View, Equatable {
       return
     }
 
+    nostrData.storeAcceptedEvent(published)
   }
 
   private func cacheReactionEvent(_ event: Event) {
@@ -2369,8 +2347,6 @@ struct EventView: View {
   @EnvironmentObject var coordinator: Coordinator
   @EnvironmentObject var contentSafety: ContentSafetyStore
   @EnvironmentObject private var mediaPresenter: EventMediaPresenter
-  @EnvironmentObject private var eventPresenter: FeedEventPresenter
-  @Environment(\.modelContext) private var modelContext
 
   // LAUNCH OBJECTS TO OBSERVE
   let event: EventViewModel
@@ -2380,22 +2356,12 @@ struct EventView: View {
   private let onComment: (() -> Void)?
   private let layout: EventViewLayout
   private let presentation: EventPresentationModel
-  @Query private var reactions: [RReaction]
-  @Query private var zapReceipts: [RZapReceipt]
-  @Query private var reposts: [RRepost]
-  @Query private var comments: [RTextNote]
-  @Query private var cachedThreadReplies: [RThreadEvent]
   @Query private var userProfiles: [RUserProfile]
   @Query private var reposterProfiles: [RUserProfile]
   @Query private var mentionedProfiles: [RUserProfile]
 
   // EVENT ACTIONS DIALOG
   @State private var isPublishingReport = false
-  @State private var isPublishingReaction = false
-  @State private var isPublishingRepost = false
-  @State private var pendingReactionEventID: String?
-  @State private var pendingRepostEventID: String?
-  @State private var likePopID = UUID()
 
   // IMAGE BLUR AND FULLSCREEN MODE TOGGLES
 
@@ -2444,48 +2410,6 @@ struct EventView: View {
     self.layout = layout
     self.presentation = EventRenderCache.shared.rendered(for: event)
 
-    let reactedEventID = event.id
-    var descriptor = FetchDescriptor<RReaction>(
-      predicate: #Predicate { $0.reactedEventId == reactedEventID },
-      sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
-    )
-    descriptor.fetchLimit = 100
-    _reactions = Query(descriptor)
-
-    let zappedEventID = event.id
-    var zapDescriptor = FetchDescriptor<RZapReceipt>(
-      predicate: #Predicate { $0.targetEventId == zappedEventID },
-      sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
-    )
-    zapDescriptor.fetchLimit = 200
-    _zapReceipts = Query(zapDescriptor)
-
-    let repostedEventID = event.id
-    var repostDescriptor = FetchDescriptor<RRepost>(
-      predicate: #Predicate { $0.targetEventId == repostedEventID },
-      sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
-    )
-    repostDescriptor.fetchLimit = 100
-    _reposts = Query(repostDescriptor)
-
-    let commentedEventID = event.id
-    var commentsDescriptor = FetchDescriptor<RTextNote>(
-      predicate: #Predicate { note in
-        note.eventId != commentedEventID
-          && note.replyEventId == commentedEventID
-      },
-      sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
-    )
-    commentsDescriptor.fetchLimit = 120
-    _comments = Query(commentsDescriptor)
-
-    let parentKey = event.threadTarget.focused.canonicalKey
-    var threadRepliesDescriptor = FetchDescriptor<RThreadEvent>(
-      predicate: #Predicate { $0.parentKey == parentKey },
-      sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
-    )
-    threadRepliesDescriptor.fetchLimit = 120
-    _cachedThreadReplies = Query(threadRepliesDescriptor)
 
     let profilePublicKey = event.pubkey
     var profileDescriptor = FetchDescriptor<RUserProfile>(
@@ -2533,9 +2457,6 @@ struct EventView: View {
     .onAppear {
       resetBlurState()
     }
-    .task(id: event.id) {
-      nostrData.requestZapReceipts(forEventID: event.id)
-    }
     .task(id: authorNIP05VerificationTaskID) {
       await verifyAuthorNIP05IfNeeded()
     }
@@ -2554,10 +2475,6 @@ struct EventView: View {
     }
     .onChange(of: coordinator.blurredImages) { _, _ in
       resetBlurState()
-    }
-    .onChange(of: isLiked) { _, newValue in
-      guard newValue else { return }
-      pendingReactionEventID = nil
     }
     .onChange(of: event.id) { _, _ in
       hasRevealedContentWarning = false
@@ -2591,7 +2508,13 @@ struct EventView: View {
       }
 
       mediaContent
-      eventFooter
+      EventActionBar(
+        event: event,
+        authorDisplayName: displayName,
+        authorAvatarURL: profileAvatarURL,
+        onComment: onComment,
+        onInteractionRequiresKey: onInteractionRequiresKey
+      )
     case .sensitiveUnavailable:
       sensitiveContentUnavailableView
     }
@@ -2748,230 +2671,6 @@ struct EventView: View {
 
   private var selectedPublicKeyHex: String? {
     keyManager.selectedPublicKeyHex
-  }
-
-  private var isLiked: Bool {
-    guard let selectedPublicKeyHex else { return false }
-    return reactions.contains {
-      $0.reactedEventId == event.id
-        && $0.reactorPublicKey == selectedPublicKeyHex
-        && $0.isLike
-    }
-  }
-
-  private var isVisuallyLiked: Bool {
-    isLiked || pendingReactionEventID != nil
-  }
-
-  private var isReposted: Bool {
-    guard let selectedPublicKeyHex else { return false }
-    return reposts.contains {
-      $0.targetEventId == event.id && $0.publicKey == selectedPublicKeyHex
-    }
-  }
-
-  private var isVisuallyReposted: Bool {
-    isReposted || pendingRepostEventID != nil
-  }
-
-  private var isCommentedByCurrentUser: Bool {
-    guard let selectedPublicKeyHex else { return false }
-    let key = selectedPublicKeyHex.lowercased()
-    if comments.contains(where: { $0.publicKey.lowercased() == key }) {
-      return true
-    }
-    return cachedThreadReplies.contains {
-      $0.threadItem()?.publicKey.lowercased() == key
-    }
-  }
-
-  private var isZappedByCurrentUser: Bool {
-    guard let selectedPublicKeyHex else { return false }
-    let key = selectedPublicKeyHex.lowercased()
-    return zapReceipts.contains {
-      !$0.isAnonymous && $0.senderPublicKey.lowercased() == key
-    }
-  }
-
-  private var likeCount: Int {
-    var likerPublicKeys = Set<String>()
-
-    for reaction in reactions where reaction.isLike {
-      likerPublicKeys.insert(reaction.reactorPublicKey)
-    }
-
-    if let selectedPublicKeyHex, pendingReactionEventID != nil {
-      likerPublicKeys.insert(selectedPublicKeyHex)
-    }
-
-    return likerPublicKeys.count
-  }
-
-  private var commentCount: Int {
-    var commentIDs = Set(comments.map(\.eventId))
-    commentIDs.formUnion(cachedThreadReplies.map(\.eventId))
-    return commentIDs.count
-  }
-
-  private var repostCount: Int {
-    var keys = Set(reposts.map(\.publicKey))
-    if let selectedPublicKeyHex, pendingRepostEventID != nil {
-      keys.insert(selectedPublicKeyHex)
-    }
-    return keys.count
-  }
-
-  private var zapCount: Int {
-    zapReceipts.count
-  }
-
-  private var zapAmountSatoshis: Int {
-    let millisatoshis = zapReceipts.reduce(Int64(0)) { partialResult, receipt in
-      let sum = partialResult.addingReportingOverflow(receipt.amountMillisatoshis)
-      return sum.overflow ? Int64.max : sum.partialValue
-    }
-    return Int(min(max(0, millisatoshis / 1_000), Int64(Int.max)))
-  }
-
-  private var zapSenders: [ZapSenderSummary] {
-    let totals = ZapSenderAggregation.grouped(receipts: Array(zapReceipts))
-    let keys = Set(totals.filter { !$0.isAnonymous }.map(\.publicKey))
-    guard !keys.isEmpty else {
-      return ZapSenderSummary.make(totals: totals, profiles: [:])
-    }
-
-    let descriptor = FetchDescriptor<RUserProfile>(
-      predicate: #Predicate { keys.contains($0.publicKey) }
-    )
-    let fetched = (try? modelContext.fetch(descriptor)) ?? []
-    let profiles = Dictionary(fetched.map { ($0.publicKey, $0) }, uniquingKeysWith: { first, _ in first })
-    return ZapSenderSummary.make(totals: totals, profiles: profiles)
-  }
-
-  private func openZappersSheet() {
-    eventPresenter.sheet = .zappers(eventID: event.id, senders: zapSenders)
-  }
-
-  @ViewBuilder
-  private var eventFooter: some View {
-    VStack(alignment: .leading, spacing: 8) {
-      HStack(spacing: EventActionMetrics.rowSpacing) {
-        reactionControl
-        commentControl
-        repostControl
-        if zapCount > 0 {
-          zapReceiptIndicator
-        }
-        shareControl
-        Spacer(minLength: 0)
-      }
-
-      if !zapSenders.isEmpty {
-        Button(action: openZappersSheet) {
-          ZapSenderStack(senders: zapSenders)
-        }
-        .buttonStyle(.plain)
-        .accessibilityHint("Shows everyone who zapped this post")
-      }
-    }
-    .padding(.top, 6)
-  }
-
-  @ViewBuilder
-  private var reactionControl: some View {
-    Button {
-      publishLike()
-    } label: {
-      LikeControlLabel(
-        isLiked: isVisuallyLiked,
-        isPublishing: isPublishingReaction,
-        popID: likePopID,
-        count: likeCount
-      )
-    }
-    .buttonStyle(ReactionButtonStyle())
-    .disabled(isPublishingReaction)
-    .accessibilityLabel(isVisuallyLiked ? "Liked" : "Like")
-    .accessibilityValue("\(likeCount) likes")
-  }
-
-  @ViewBuilder
-  private var commentControl: some View {
-    Button {
-      if let onComment {
-        onComment()
-      } else {
-        navigation.push(.thread(target: event.threadTarget))
-      }
-    } label: {
-      EventCountIconLabel(
-        systemImage: "bubble.left",
-        activeSystemImage: "bubble.left",
-        count: commentCount,
-        isActive: false,
-        activeColor: .primary
-      )
-    }
-    .buttonStyle(.plain)
-    .accessibilityLabel(isCommentedByCurrentUser ? "Commented" : "Comments")
-    .accessibilityValue("\(commentCount) comments")
-    .accessibilityHint(onComment == nil ? "Opens the thread" : "Writes a reply")
-  }
-
-  @ViewBuilder
-  private var repostControl: some View {
-    Menu {
-      Button {
-        publishRepost()
-      } label: {
-        Label("Repost", systemImage: "arrow.2.squarepath")
-      }
-      .disabled(isReposted)
-
-      Button {
-        openQuoteComposer()
-      } label: {
-        Label("Quote", systemImage: "square.and.pencil")
-      }
-    } label: {
-      EventCountIconLabel(
-        systemImage: "arrow.2.squarepath",
-        activeSystemImage: "arrow.2.squarepath",
-        count: repostCount,
-        isActive: false,
-        activeColor: .primary,
-        showsCheck: isVisuallyReposted
-      )
-    }
-    .buttonStyle(.plain)
-    .disabled(isPublishingRepost)
-    .accessibilityLabel(isVisuallyReposted ? "Reposted" : "Repost")
-    .accessibilityValue("\(repostCount) reposts")
-  }
-
-  private var zapReceiptIndicator: some View {
-    Button(action: openZappersSheet) {
-      EventCountIconLabel(
-        systemImage: "bolt",
-        activeSystemImage: "bolt.fill",
-        count: zapAmountSatoshis,
-        isActive: isZappedByCurrentUser,
-        activeColor: .orange
-      )
-    }
-    .buttonStyle(.plain)
-    .accessibilityLabel("Zaps received")
-    .accessibilityValue("\(zapAmountSatoshis) satoshis in \(zapCount) zaps")
-    .accessibilityHint("Shows everyone who zapped this post")
-  }
-
-  @ViewBuilder
-  private var shareControl: some View {
-    Button(action: openShareSheet) {
-      EventShareIconLabel()
-    }
-    .buttonStyle(.plain)
-    .accessibilityLabel("Share")
   }
 
   @ViewBuilder
@@ -3169,44 +2868,6 @@ struct EventView: View {
     EfimerousManager.shared.showMessage("Copied")
   }
 
-  private func openShareSheet() {
-    guard keyManager.selectedPrivateKeyHex != nil else {
-      requestKey()
-      return
-    }
-
-    eventPresenter.sheet = .share(
-      event: event,
-      authorDisplayName: displayName,
-      authorAvatarURL: profileAvatarURL
-    )
-  }
-
-  private func requestKey() {
-    keyManager.requestSigningKey {
-      if let onInteractionRequiresKey {
-        onInteractionRequiresKey()
-      } else {
-        eventPresenter.sheet = .keyGenerator
-      }
-    }
-  }
-
-  private func openQuoteComposer() {
-    guard keyManager.selectedPrivateKeyHex != nil else {
-      requestKey()
-      return
-    }
-
-    eventPresenter.sheet = .quote(
-      QuoteComposerContext(
-        event: event,
-        authorDisplayName: displayName,
-        authorAvatarURL: profileAvatarURL
-      )
-    )
-  }
-
   private var reportMenu: some View {
     Menu {
       if ModerationConfiguration.current.isConfigured {
@@ -3258,211 +2919,6 @@ struct EventView: View {
     } label: {
       Label("Report", systemImage: "exclamationmark.bubble")
     }
-  }
-
-  private func publishLike() {
-    guard !isPublishingReaction else { return }
-    guard !isLiked else { return }
-
-    guard keyManager.selectedPrivateKeyHex != nil else {
-      requestKey()
-      return
-    }
-
-    Task { @MainActor in
-      guard let privateKeyHex = await keyManager.authorizedPrivateKey(for: .like) else {
-        return
-      }
-      publishLike(privateKeyHex: privateKeyHex)
-    }
-  }
-
-  private func publishLike(privateKeyHex: String) {
-    let relayUrls = selectedRelayURLs()
-    guard !relayUrls.isEmpty else {
-      EfimerousManager.shared.showMessage("Select at least one relay")
-      return
-    }
-
-    do {
-      let draft = NIP25.reaction(
-        eventID: event.id,
-        publicKey: event.pubkey,
-        content: "+",
-        eventKind: event.kind,
-        relayHint: event.threadTarget.focused.primaryRelayHint,
-        address: eventAddress
-      )
-      let reactionEvent = try PostEventContent(privateKeyHex: privateKeyHex, draft: draft)
-
-      likePopID = UUID()
-      withAnimation(.spring(response: 0.16, dampingFraction: 0.62)) {
-        pendingReactionEventID = reactionEvent.event.id
-        isPublishingReaction = true
-      }
-      UIImpactFeedbackGenerator(style: .light).impactOccurred()
-      cacheReactionEvent(reactionEvent.event)
-      publishReaction(reactionEvent, to: relayUrls)
-    } catch {
-      EfimerousManager.shared.showMessage("Could not create reaction")
-    }
-  }
-
-  private func publishRepost() {
-    guard !isPublishingRepost else { return }
-    guard !isReposted else { return }
-
-    guard keyManager.selectedPrivateKeyHex != nil else {
-      requestKey()
-      return
-    }
-
-    Task { @MainActor in
-      guard let privateKeyHex = await keyManager.authorizedPrivateKey(for: .repost) else {
-        return
-      }
-      publishRepost(privateKeyHex: privateKeyHex)
-    }
-  }
-
-  private func publishRepost(privateKeyHex: String) {
-    let relayUrls = selectedRelayURLs()
-    guard !relayUrls.isEmpty else {
-      EfimerousManager.shared.showMessage("Select at least one relay")
-      return
-    }
-
-    do {
-      let draft = NIP18.repost(
-        eventID: event.id,
-        publicKey: event.pubkey,
-        eventKind: event.kind,
-        relayHint: event.threadTarget.focused.primaryRelayHint
-      )
-      let repostEvent = try PostEventContent(privateKeyHex: privateKeyHex, draft: draft)
-
-      withAnimation(.spring(response: 0.16, dampingFraction: 0.7)) {
-        pendingRepostEventID = repostEvent.event.id
-        isPublishingRepost = true
-      }
-      UIImpactFeedbackGenerator(style: .light).impactOccurred()
-      if event.kind == 1 {
-        _ = nostrData.persistPublishedRepost(
-          repostEvent.event,
-          originalEventID: event.id,
-          originalPublicKey: event.pubkey,
-          originalContent: event.content,
-          originalCreatedAt: event.createdAt,
-          originalIsSensitiveContent: event.isSensitiveContent,
-          originalSensitiveContentReason: event.sensitiveContentReason
-        )
-      } else {
-        _ = nostrData.persistPublishedGenericRepost(repostEvent.event)
-      }
-      publishRepost(repostEvent, to: relayUrls)
-    } catch {
-      EfimerousManager.shared.showMessage("Could not create repost")
-    }
-  }
-
-  private func publishRepost(_ repostEvent: PostEventContent, to relayUrls: [URL]) {
-    var completedCount = 0
-    var failedCount = 0
-
-    for relayUrl in relayUrls {
-      repostEvent.sendToNostr(relayUrl: relayUrl, contentSafety: contentSafety) { result in
-        DispatchQueue.main.async {
-          completedCount += 1
-
-          if case .failure = result {
-            failedCount += 1
-          }
-
-          guard completedCount == relayUrls.count else { return }
-          finishRepostPublishing(relayCount: relayUrls.count, failedCount: failedCount)
-        }
-      }
-    }
-  }
-
-  private func finishRepostPublishing(relayCount: Int, failedCount: Int) {
-    withAnimation(.spring(response: 0.18, dampingFraction: 0.78)) {
-      isPublishingRepost = false
-    }
-
-    guard failedCount < relayCount else {
-      if let pendingRepostEventID {
-        removeCachedRepost(eventID: pendingRepostEventID)
-      }
-      withAnimation(.easeOut(duration: 0.15)) {
-        pendingRepostEventID = nil
-      }
-      EfimerousManager.shared.showMessage("Could not send repost")
-      return
-    }
-
-    pendingRepostEventID = nil
-  }
-
-  private func removeCachedRepost(eventID: String) {
-    let targetEventID = eventID
-    var descriptor = FetchDescriptor<RRepost>(
-      predicate: #Predicate { $0.eventId == targetEventID }
-    )
-    descriptor.fetchLimit = 1
-
-    guard let repost = try? modelContext.fetch(descriptor).first else {
-      return
-    }
-
-    modelContext.delete(repost)
-    try? modelContext.save()
-  }
-
-  private func publishReaction(_ reactionEvent: PostEventContent, to relayUrls: [URL]) {
-    var completedCount = 0
-    var failedCount = 0
-
-    for relayUrl in relayUrls {
-      reactionEvent.sendToNostr(relayUrl: relayUrl, contentSafety: contentSafety) { result in
-        DispatchQueue.main.async {
-          completedCount += 1
-
-          if case .failure = result {
-            failedCount += 1
-          }
-
-          guard completedCount == relayUrls.count else { return }
-          finishReactionPublishing(relayCount: relayUrls.count, failedCount: failedCount)
-        }
-      }
-    }
-  }
-
-  private func finishReactionPublishing(relayCount: Int, failedCount: Int) {
-    withAnimation(.spring(response: 0.18, dampingFraction: 0.78)) {
-      isPublishingReaction = false
-    }
-
-    guard failedCount < relayCount else {
-      if let pendingReactionEventID {
-        removeCachedReaction(eventID: pendingReactionEventID)
-      }
-      withAnimation(.easeOut(duration: 0.15)) {
-        pendingReactionEventID = nil
-      }
-      EfimerousManager.shared.showMessage("Could not send reaction")
-      return
-    }
-
-  }
-
-  private func cacheReactionEvent(_ event: Event) {
-    _ = nostrData.persistPublishedReaction(event)
-  }
-
-  private func removeCachedReaction(eventID: String) {
-    nostrData.removePublishedReaction(eventID: eventID)
   }
 
   private func publishReport(type: NIP56.ReportType, note: String = "") {
@@ -3539,13 +2995,6 @@ struct EventView: View {
 
   private func selectedRelayURLs() -> [URL] {
     return nostrData.storedRelays.activeRelayAddresses.compactMap { URL(string: $0) }
-  }
-
-  private var eventAddress: String? {
-    guard case .address(let coordinate, _, _, _, _) = event.threadTarget.focused else {
-      return nil
-    }
-    return coordinate
   }
 
   private func finishReportPublishing(_ result: SafetyReportPublicationResult) {
@@ -3735,6 +3184,575 @@ struct EventView: View {
     }
   }
 
+}
+
+/// A post's actions (like, comment, repost or quote, zaps received, share)
+/// with everything they need: the counts and the viewer's own state, read from
+/// SwiftData and the event store, and the publishing of a like or a repost.
+/// A thread post and a feed reply's parent use it, and so does a quoted note's
+/// card, whose actions act on the quoted note.
+struct EventActionBar: View {
+  @EnvironmentObject private var nostrData: NostrData
+  @EnvironmentObject private var navigation: AppNavigation
+  @EnvironmentObject private var keyManager: KeyManager
+  @EnvironmentObject private var contentSafety: ContentSafetyStore
+  @EnvironmentObject private var eventPresenter: FeedEventPresenter
+  @Environment(\.modelContext) private var modelContext
+
+  let event: EventViewModel
+  /// For the share sheet and the quote composer.
+  private let authorDisplayName: String
+  private let authorAvatarURL: URL?
+  /// What the comment button does instead of opening the note's thread.
+  private let onComment: (() -> Void)?
+  private let onInteractionRequiresKey: (() -> Void)?
+
+  @Query private var reactions: [RReaction]
+  @Query private var zapReceipts: [RZapReceipt]
+  @Query private var reposts: [RRepost]
+  @Query private var comments: [RTextNote]
+  @Query private var cachedThreadReplies: [RThreadEvent]
+  /// Reposts and replies from the event store; the queries above only add
+  /// older rows SwiftData still holds.
+  @StateObject private var storedEngagement = StoredEngagementModel()
+
+  @State private var isPublishingReaction = false
+  @State private var isPublishingRepost = false
+  @State private var pendingReactionEventID: String?
+  @State private var pendingRepostEventID: String?
+  @State private var likePopID = UUID()
+
+  init(
+    event: EventViewModel,
+    authorDisplayName: String,
+    authorAvatarURL: URL?,
+    onComment: (() -> Void)? = nil,
+    onInteractionRequiresKey: (() -> Void)? = nil
+  ) {
+    self.event = event
+    self.authorDisplayName = authorDisplayName
+    self.authorAvatarURL = authorAvatarURL
+    self.onComment = onComment
+    self.onInteractionRequiresKey = onInteractionRequiresKey
+
+    let reactedEventID = event.id
+    var descriptor = FetchDescriptor<RReaction>(
+      predicate: #Predicate { $0.reactedEventId == reactedEventID },
+      sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
+    )
+    descriptor.fetchLimit = 100
+    _reactions = Query(descriptor)
+
+    let zappedEventID = event.id
+    var zapDescriptor = FetchDescriptor<RZapReceipt>(
+      predicate: #Predicate { $0.targetEventId == zappedEventID },
+      sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
+    )
+    zapDescriptor.fetchLimit = 200
+    _zapReceipts = Query(zapDescriptor)
+
+    let repostedEventID = event.id
+    var repostDescriptor = FetchDescriptor<RRepost>(
+      predicate: #Predicate { $0.targetEventId == repostedEventID },
+      sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
+    )
+    repostDescriptor.fetchLimit = 100
+    _reposts = Query(repostDescriptor)
+
+    let commentedEventID = event.id
+    var commentsDescriptor = FetchDescriptor<RTextNote>(
+      predicate: #Predicate { note in
+        note.eventId != commentedEventID
+          && note.replyEventId == commentedEventID
+      },
+      sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
+    )
+    commentsDescriptor.fetchLimit = 120
+    _comments = Query(commentsDescriptor)
+
+    let parentKey = event.threadTarget.focused.canonicalKey
+    var threadRepliesDescriptor = FetchDescriptor<RThreadEvent>(
+      predicate: #Predicate { $0.parentKey == parentKey },
+      sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
+    )
+    threadRepliesDescriptor.fetchLimit = 120
+    _cachedThreadReplies = Query(threadRepliesDescriptor)
+  }
+
+  var body: some View {
+    eventFooter
+      .task(id: event.id) {
+        storedEngagement.track(event.id)
+        nostrData.requestZapReceipts(forEventID: event.id)
+      }
+      .onChange(of: isLiked) { _, newValue in
+        guard newValue else { return }
+        pendingReactionEventID = nil
+      }
+      .onChange(of: isReposted) { _, newValue in
+        guard newValue else { return }
+        pendingRepostEventID = nil
+      }
+  }
+
+  private var selectedPublicKeyHex: String? {
+    keyManager.selectedPublicKeyHex
+  }
+
+  private var isLiked: Bool {
+    guard let selectedPublicKeyHex else { return false }
+    return reactions.contains {
+      $0.reactedEventId == event.id
+        && $0.reactorPublicKey == selectedPublicKeyHex
+        && $0.isLike
+    }
+  }
+
+  private var isVisuallyLiked: Bool {
+    isLiked || pendingReactionEventID != nil
+  }
+
+  private var isReposted: Bool {
+    guard let selectedPublicKeyHex else { return false }
+    return reposts.contains {
+      $0.targetEventId == event.id && $0.publicKey == selectedPublicKeyHex
+    } || storedEngagement.engagement.reposterPublicKeys(of: event.id)
+      .contains(selectedPublicKeyHex.lowercased())
+  }
+
+  private var isVisuallyReposted: Bool {
+    isReposted || pendingRepostEventID != nil
+  }
+
+  private var isCommentedByCurrentUser: Bool {
+    guard let selectedPublicKeyHex else { return false }
+    let key = selectedPublicKeyHex.lowercased()
+    if comments.contains(where: { $0.publicKey.lowercased() == key })
+      || storedEngagement.engagement.hasReply(to: event.id, by: key)
+    {
+      return true
+    }
+    return cachedThreadReplies.contains {
+      $0.threadItem()?.publicKey.lowercased() == key
+    }
+  }
+
+  private var isZappedByCurrentUser: Bool {
+    guard let selectedPublicKeyHex else { return false }
+    let key = selectedPublicKeyHex.lowercased()
+    return zapReceipts.contains {
+      !$0.isAnonymous && $0.senderPublicKey.lowercased() == key
+    }
+  }
+
+  private var likeCount: Int {
+    var likerPublicKeys = Set<String>()
+
+    for reaction in reactions where reaction.isLike {
+      likerPublicKeys.insert(reaction.reactorPublicKey)
+    }
+
+    if let selectedPublicKeyHex, pendingReactionEventID != nil {
+      likerPublicKeys.insert(selectedPublicKeyHex)
+    }
+
+    return likerPublicKeys.count
+  }
+
+  private var commentCount: Int {
+    var commentIDs = Set(comments.map(\.eventId))
+    commentIDs.formUnion(cachedThreadReplies.map(\.eventId))
+    commentIDs.formUnion(storedEngagement.engagement.replyIDs(to: event.id))
+    return commentIDs.count
+  }
+
+  private var repostCount: Int {
+    var keys = Set(reposts.map { $0.publicKey.lowercased() })
+    keys.formUnion(storedEngagement.engagement.reposterPublicKeys(of: event.id))
+    if let selectedPublicKeyHex, pendingRepostEventID != nil {
+      keys.insert(selectedPublicKeyHex.lowercased())
+    }
+    return keys.count
+  }
+
+  private var zapCount: Int {
+    zapReceipts.count
+  }
+
+  private var zapAmountSatoshis: Int {
+    let millisatoshis = zapReceipts.reduce(Int64(0)) { partialResult, receipt in
+      let sum = partialResult.addingReportingOverflow(receipt.amountMillisatoshis)
+      return sum.overflow ? Int64.max : sum.partialValue
+    }
+    return Int(min(max(0, millisatoshis / 1_000), Int64(Int.max)))
+  }
+
+  private var zapSenders: [ZapSenderSummary] {
+    let totals = ZapSenderAggregation.grouped(receipts: Array(zapReceipts))
+    let keys = Set(totals.filter { !$0.isAnonymous }.map(\.publicKey))
+    guard !keys.isEmpty else {
+      return ZapSenderSummary.make(totals: totals, profiles: [:])
+    }
+
+    let descriptor = FetchDescriptor<RUserProfile>(
+      predicate: #Predicate { keys.contains($0.publicKey) }
+    )
+    let fetched = (try? modelContext.fetch(descriptor)) ?? []
+    let profiles = Dictionary(fetched.map { ($0.publicKey, $0) }, uniquingKeysWith: { first, _ in first })
+    return ZapSenderSummary.make(totals: totals, profiles: profiles)
+  }
+
+  private func openZappersSheet() {
+    eventPresenter.sheet = .zappers(eventID: event.id, senders: zapSenders)
+  }
+
+  @ViewBuilder
+  private var eventFooter: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      HStack(spacing: EventActionMetrics.rowSpacing) {
+        reactionControl
+        commentControl
+        repostControl
+        if zapCount > 0 {
+          zapReceiptIndicator
+        }
+        shareControl
+        Spacer(minLength: 0)
+      }
+
+      if !zapSenders.isEmpty {
+        Button(action: openZappersSheet) {
+          ZapSenderStack(senders: zapSenders)
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint("Shows everyone who zapped this post")
+      }
+    }
+    .padding(.top, 6)
+  }
+
+  @ViewBuilder
+  private var reactionControl: some View {
+    Button {
+      publishLike()
+    } label: {
+      LikeControlLabel(
+        isLiked: isVisuallyLiked,
+        isPublishing: isPublishingReaction,
+        popID: likePopID,
+        count: likeCount
+      )
+    }
+    .buttonStyle(ReactionButtonStyle())
+    .disabled(isPublishingReaction)
+    .accessibilityLabel(isVisuallyLiked ? "Liked" : "Like")
+    .accessibilityValue("\(likeCount) likes")
+  }
+
+  @ViewBuilder
+  private var commentControl: some View {
+    Button {
+      if let onComment {
+        onComment()
+      } else {
+        navigation.push(.thread(target: event.threadTarget))
+      }
+    } label: {
+      EventCountIconLabel(
+        systemImage: "bubble.left",
+        activeSystemImage: "bubble.left",
+        count: commentCount,
+        isActive: false,
+        activeColor: .primary
+      )
+    }
+    .buttonStyle(.plain)
+    .accessibilityLabel(isCommentedByCurrentUser ? "Commented" : "Comments")
+    .accessibilityValue("\(commentCount) comments")
+    .accessibilityHint(onComment == nil ? "Opens the thread" : "Writes a reply")
+  }
+
+  @ViewBuilder
+  private var repostControl: some View {
+    Menu {
+      Button {
+        publishRepost()
+      } label: {
+        Label("Repost", systemImage: "arrow.2.squarepath")
+      }
+      .disabled(isReposted)
+
+      Button {
+        openQuoteComposer()
+      } label: {
+        Label("Quote", systemImage: "square.and.pencil")
+      }
+    } label: {
+      EventCountIconLabel(
+        systemImage: "arrow.2.squarepath",
+        activeSystemImage: "arrow.2.squarepath",
+        count: repostCount,
+        isActive: false,
+        activeColor: .primary,
+        showsCheck: isVisuallyReposted
+      )
+    }
+    .buttonStyle(.plain)
+    .disabled(isPublishingRepost)
+    .accessibilityLabel(isVisuallyReposted ? "Reposted" : "Repost")
+    .accessibilityValue("\(repostCount) reposts")
+  }
+
+  private var zapReceiptIndicator: some View {
+    Button(action: openZappersSheet) {
+      EventCountIconLabel(
+        systemImage: "bolt",
+        activeSystemImage: "bolt.fill",
+        count: zapAmountSatoshis,
+        isActive: isZappedByCurrentUser,
+        activeColor: .orange
+      )
+    }
+    .buttonStyle(.plain)
+    .accessibilityLabel("Zaps received")
+    .accessibilityValue("\(zapAmountSatoshis) satoshis in \(zapCount) zaps")
+    .accessibilityHint("Shows everyone who zapped this post")
+  }
+
+  @ViewBuilder
+  private var shareControl: some View {
+    Button(action: openShareSheet) {
+      EventShareIconLabel()
+    }
+    .buttonStyle(.plain)
+    .accessibilityLabel("Share")
+  }
+
+  private func openShareSheet() {
+    guard keyManager.selectedPrivateKeyHex != nil else {
+      requestKey()
+      return
+    }
+
+    eventPresenter.sheet = .share(
+      event: event,
+      authorDisplayName: authorDisplayName,
+      authorAvatarURL: authorAvatarURL
+    )
+  }
+
+  private func requestKey() {
+    keyManager.requestSigningKey {
+      if let onInteractionRequiresKey {
+        onInteractionRequiresKey()
+      } else {
+        eventPresenter.sheet = .keyGenerator
+      }
+    }
+  }
+
+  private func openQuoteComposer() {
+    guard keyManager.selectedPrivateKeyHex != nil else {
+      requestKey()
+      return
+    }
+
+    eventPresenter.sheet = .quote(
+      QuoteComposerContext(
+        event: event,
+        authorDisplayName: authorDisplayName,
+        authorAvatarURL: authorAvatarURL
+      )
+    )
+  }
+
+  private func publishLike() {
+    guard !isPublishingReaction else { return }
+    guard !isLiked else { return }
+
+    guard keyManager.selectedPrivateKeyHex != nil else {
+      requestKey()
+      return
+    }
+
+    Task { @MainActor in
+      guard let privateKeyHex = await keyManager.authorizedPrivateKey(for: .like) else {
+        return
+      }
+      publishLike(privateKeyHex: privateKeyHex)
+    }
+  }
+
+  private func publishLike(privateKeyHex: String) {
+    let relayUrls = selectedRelayURLs()
+    guard !relayUrls.isEmpty else {
+      EfimerousManager.shared.showMessage("Select at least one relay")
+      return
+    }
+
+    do {
+      let draft = NIP25.reaction(
+        eventID: event.id,
+        publicKey: event.pubkey,
+        content: "+",
+        eventKind: event.kind,
+        relayHint: event.threadTarget.focused.primaryRelayHint,
+        address: eventAddress
+      )
+      let reactionEvent = try PostEventContent(privateKeyHex: privateKeyHex, draft: draft)
+
+      likePopID = UUID()
+      withAnimation(.spring(response: 0.16, dampingFraction: 0.62)) {
+        pendingReactionEventID = reactionEvent.event.id
+        isPublishingReaction = true
+      }
+      UIImpactFeedbackGenerator(style: .light).impactOccurred()
+      cacheReactionEvent(reactionEvent.event)
+      publishReaction(reactionEvent, to: relayUrls)
+    } catch {
+      EfimerousManager.shared.showMessage("Could not create reaction")
+    }
+  }
+
+  private func publishRepost() {
+    guard !isPublishingRepost else { return }
+    guard !isReposted else { return }
+
+    guard keyManager.selectedPrivateKeyHex != nil else {
+      requestKey()
+      return
+    }
+
+    Task { @MainActor in
+      guard let privateKeyHex = await keyManager.authorizedPrivateKey(for: .repost) else {
+        return
+      }
+      publishRepost(privateKeyHex: privateKeyHex)
+    }
+  }
+
+  private func publishRepost(privateKeyHex: String) {
+    let relayUrls = selectedRelayURLs()
+    guard !relayUrls.isEmpty else {
+      EfimerousManager.shared.showMessage("Select at least one relay")
+      return
+    }
+
+    do {
+      let draft = NIP18.repost(
+        eventID: event.id,
+        publicKey: event.pubkey,
+        eventKind: event.kind,
+        relayHint: event.threadTarget.focused.primaryRelayHint
+      )
+      let repostEvent = try PostEventContent(privateKeyHex: privateKeyHex, draft: draft)
+
+      withAnimation(.spring(response: 0.16, dampingFraction: 0.7)) {
+        pendingRepostEventID = repostEvent.event.id
+        isPublishingRepost = true
+      }
+      UIImpactFeedbackGenerator(style: .light).impactOccurred()
+      publishRepost(repostEvent, to: relayUrls)
+    } catch {
+      EfimerousManager.shared.showMessage("Could not create repost")
+    }
+  }
+
+  private func publishRepost(_ repostEvent: PostEventContent, to relayUrls: [URL]) {
+    var completedCount = 0
+    var failedCount = 0
+
+    for relayUrl in relayUrls {
+      repostEvent.sendToNostr(relayUrl: relayUrl, contentSafety: contentSafety) { result in
+        DispatchQueue.main.async {
+          completedCount += 1
+
+          if case .failure = result {
+            failedCount += 1
+          }
+
+          guard completedCount == relayUrls.count else { return }
+          finishRepostPublishing(repostEvent.event, relayCount: relayUrls.count, failedCount: failedCount)
+        }
+      }
+    }
+  }
+
+  private func finishRepostPublishing(_ published: Event, relayCount: Int, failedCount: Int) {
+    withAnimation(.spring(response: 0.18, dampingFraction: 0.78)) {
+      isPublishingRepost = false
+    }
+
+    guard failedCount < relayCount else {
+      withAnimation(.easeOut(duration: 0.15)) {
+        pendingRepostEventID = nil
+      }
+      EfimerousManager.shared.showMessage("Could not send repost")
+      return
+    }
+
+    // The repost stays shown as pending until the event store has it and
+    // the card reads it back (`isReposted`).
+    nostrData.storeAcceptedEvent(published)
+  }
+
+  private func publishReaction(_ reactionEvent: PostEventContent, to relayUrls: [URL]) {
+    var completedCount = 0
+    var failedCount = 0
+
+    for relayUrl in relayUrls {
+      reactionEvent.sendToNostr(relayUrl: relayUrl, contentSafety: contentSafety) { result in
+        DispatchQueue.main.async {
+          completedCount += 1
+
+          if case .failure = result {
+            failedCount += 1
+          }
+
+          guard completedCount == relayUrls.count else { return }
+          finishReactionPublishing(reactionEvent.event, relayCount: relayUrls.count, failedCount: failedCount)
+        }
+      }
+    }
+  }
+
+  private func finishReactionPublishing(_ published: Event, relayCount: Int, failedCount: Int) {
+    withAnimation(.spring(response: 0.18, dampingFraction: 0.78)) {
+      isPublishingReaction = false
+    }
+
+    guard failedCount < relayCount else {
+      if let pendingReactionEventID {
+        removeCachedReaction(eventID: pendingReactionEventID)
+      }
+      withAnimation(.easeOut(duration: 0.15)) {
+        pendingReactionEventID = nil
+      }
+      EfimerousManager.shared.showMessage("Could not send reaction")
+      return
+    }
+
+    nostrData.storeAcceptedEvent(published)
+  }
+
+  private func cacheReactionEvent(_ event: Event) {
+    _ = nostrData.persistPublishedReaction(event)
+  }
+
+  private func removeCachedReaction(eventID: String) {
+    nostrData.removePublishedReaction(eventID: eventID)
+  }
+
+  private func selectedRelayURLs() -> [URL] {
+    nostrData.storedRelays.activeRelayAddresses.compactMap { URL(string: $0) }
+  }
+
+  private var eventAddress: String? {
+    guard case .address(let coordinate, _, _, _, _) = event.threadTarget.focused else {
+      return nil
+    }
+    return coordinate
+  }
 }
 
 /// Who zapped a note, in one line: the avatars of the biggest zappers and the
@@ -5124,7 +5142,9 @@ private struct EventEmbeddedReferences: View {
     ForEach(presentation.referenceEmbeds, id: \.self) { embed in
       switch embed {
       case .event(let reference):
-        EventReferencePreview(reference: reference, sourceEventID: sourceEventID)
+        EventReferencePreview(
+          reference: reference, sourceEventID: sourceEventID, showsEventActions: true
+        )
       case .article(let reference):
         ArticleReferencePreview(reference: reference)
       case .address(let reference):
@@ -5140,10 +5160,15 @@ struct EventReferencePreview: View {
   let reference: NostrEventReference
   let sourceEventID: String
   var missingTitle = "Mentioned note not found."
+  var unloadableTitle = "Couldn’t load the mentioned note."
   var unavailableTitle = "Mentioned note unavailable."
   var loadingTitle = "Loading mentioned note"
   var accessibilityNoun = "mentioned note"
   var role: Role = .quote
+  /// A note quoted in a post shows its own actions under it, like a feed
+  /// reply's parent; a card that only previews a note (in the composer, a
+  /// message, search, or a repost still loading) does not.
+  var showsEventActions = false
   var onResolvedTextNote: ((FeedItem) -> Void)? = nil
 
   enum Role {
@@ -5179,12 +5204,15 @@ private struct EventReferenceCard: View {
     case resolved(EventReferencePreviewModel)
     case resolvedLookupOnly(LookupOnlyPreviewModel)
     case externalRelayAuthorization([URL])
+    /// Every relay that was asked answered without it.
     case notFound
+    /// A relay did not answer, so it may exist: offered again with a retry.
+    case couldNotLoad
 
     var isResolved: Bool {
       switch self {
       case .resolved, .resolvedLookupOnly: true
-      case .loading, .externalRelayAuthorization, .notFound: false
+      case .loading, .externalRelayAuthorization, .notFound, .couldNotLoad: false
       }
     }
   }
@@ -5200,6 +5228,8 @@ private struct EventReferenceCard: View {
   @EnvironmentObject private var coordinator: Coordinator
 
   @State private var phase: Phase = .loading
+  /// Bumped by Try Again, which restarts the lookup.
+  @State private var attempt = 0
   @State private var profileRequest: ProfileSearchRequest?
   @State private var profileRequestID: UUID?
   @State private var externalRelayApprovalPublicKey: String?
@@ -5223,7 +5253,7 @@ private struct EventReferenceCard: View {
         replyParentContent
       }
     }
-    .task {
+    .task(id: attempt) {
       await resolveReference()
     }
     .onDisappear {
@@ -5286,6 +5316,18 @@ private struct EventReferenceCard: View {
         MentionedNoteSkeleton(accessibilityLabel: configuration.loadingTitle)
       case .notFound:
         statusLabel(configuration.missingTitle, systemImage: "doc")
+      case .couldNotLoad:
+        HStack(spacing: 12) {
+          statusLabel(
+            configuration.unloadableTitle,
+            systemImage: "exclamationmark.arrow.triangle.2.circlepath"
+          )
+          Button("Try Again") {
+            attempt += 1
+          }
+          .buttonStyle(.bordered)
+          .controlSize(.small)
+        }
       case .externalRelayAuthorization(let relayURLs):
         Button(action: authorizeExternalRelayRead) {
           ExternalRelayApprovalCard(
@@ -5333,9 +5375,8 @@ private struct EventReferenceCard: View {
   }
 
   private func resolvedPreview(_ preview: EventReferencePreviewModel) -> some View {
-    let quotedPresentation = EventRenderCache.shared.rendered(
-      for: EventViewModel(feedItem: preview.item)
-    )
+    let quotedEvent = EventViewModel(feedItem: preview.item)
+    let quotedPresentation = EventRenderCache.shared.rendered(for: quotedEvent)
     let excerpt = excerpt(from: quotedPresentation)
 
     return VStack(alignment: .leading, spacing: 8) {
@@ -5365,6 +5406,14 @@ private struct EventReferenceCard: View {
       .accessibilityLabel("Open \(configuration.accessibilityNoun) by \(displayName(for: preview))")
 
       EventInlineMedia(presentation: quotedPresentation)
+
+      if configuration.showsEventActions {
+        EventActionBar(
+          event: quotedEvent,
+          authorDisplayName: displayName(for: preview),
+          authorAvatarURL: preview.profile?.avatarURL ?? quotedEvent.profileAvatarURL
+        )
+      }
     }
   }
 
@@ -5446,84 +5495,42 @@ private struct EventReferenceCard: View {
       return
     }
 
-    // A reference that names a lookup-only kind goes straight to its own
-    // lookup. One that names no kind is a note until no note answers.
-    if let kind = reference.kind, LookupOnlyEventKind.contains(kind) {
-      await resolveLookupOnlyEvent()
-      return
-    }
-
-    let allowsExternalRelayReads = externalRelayReadsAreAllowed
-    guard let item = await nostrData.fetchTextNoteEvent(
-      reference: reference,
-      allowsExternalRelayReads: allowsExternalRelayReads
-    ),
-      !Task.isCancelled
-    else {
-      guard !Task.isCancelled else { return }
-      if !allowsExternalRelayReads, await requireExternalRelayAuthorizationIfNeeded() {
-        return
-      }
-      if reference.kind == nil {
-        await resolveLookupOnlyEvent()
-      } else {
-        phase = .notFound
-      }
-      return
-    }
-
-    phase = .resolved(
-      EventReferencePreviewModel(
-        item: item,
-        profile: profileSnapshot(for: item.pubkey)
+    let resolution = await JobRunner.shared.run(
+      EventReferenceLookupJob(
+        reference: reference,
+        allowsExternalRelayReads: externalRelayReadsAreAllowed,
+        nostrData: nostrData
       )
     )
-    configuration.onResolvedTextNote?(item)
-    requestQuotedAuthorProfileIfNeeded(for: item.pubkey)
-  }
-
-  @MainActor
-  private func resolveLookupOnlyEvent() async {
-    let allowsExternalRelayReads = externalRelayReadsAreAllowed
-    let event = await EmbeddedEventLookup.lookupOnlyEvent(
-      for: reference,
-      activeRelayURLs: nostrData.storedRelays.activeRelayAddresses.compactMap(URL.init(string:)),
-      modelContainer: nostrData.modelContainer,
-      allowsExternalRelayReads: allowsExternalRelayReads
-    )
     guard !Task.isCancelled else { return }
-    guard let event else {
-      if !allowsExternalRelayReads, await requireExternalRelayAuthorizationIfNeeded() {
-        return
-      }
-      phase = .notFound
-      return
-    }
 
-    phase = .resolvedLookupOnly(
-      LookupOnlyPreviewModel(event: event, profile: profileSnapshot(for: event.publicKey))
-    )
-    requestQuotedAuthorProfileIfNeeded(for: event.publicKey)
+    switch resolution {
+    case .note(let item):
+      phase = .resolved(
+        EventReferencePreviewModel(
+          item: item,
+          profile: profileSnapshot(for: item.pubkey)
+        )
+      )
+      configuration.onResolvedTextNote?(item)
+      requestQuotedAuthorProfileIfNeeded(for: item.pubkey)
+    case .lookupOnly(let event):
+      phase = .resolvedLookupOnly(
+        LookupOnlyPreviewModel(event: event, profile: profileSnapshot(for: event.publicKey))
+      )
+      requestQuotedAuthorProfileIfNeeded(for: event.publicKey)
+    case .needsExternalRelayApproval(let relayURLs):
+      phase = .externalRelayAuthorization(relayURLs)
+    case .notFound:
+      phase = .notFound
+    case .couldNotLoad:
+      phase = .couldNotLoad
+    }
   }
 
   private var externalRelayReadsAreAllowed: Bool {
     !keyManager.requiresAuthenticationForExternalRelayReads
       || externalRelayApprovalPublicKey == keyManager.selectedPublicKeyHex
-  }
-
-  @MainActor
-  private func requireExternalRelayAuthorizationIfNeeded() async -> Bool {
-    guard keyManager.requiresAuthenticationForExternalRelayReads else { return false }
-    let activeRelayURLs = nostrData.storedRelays.activeRelayAddresses.compactMap(URL.init(string:))
-    let plan = await EmbeddedEventLookup.relayReadPlan(
-      hints: reference.relayHints,
-      authorPublicKey: reference.publicKey,
-      activeRelayURLs: activeRelayURLs,
-      modelContainer: nostrData.modelContainer
-    )
-    guard !plan.externalRelayURLs.isEmpty else { return false }
-    phase = .externalRelayAuthorization(plan.externalRelayURLs)
-    return true
   }
 
   private func authorizeExternalRelayRead() {
@@ -5965,11 +5972,15 @@ private final class EventPresentationBox {
   }
 }
 
-final class EventRenderCache {
+/// Parsed text and media of events, keyed by event id. `NSCache` is safe from
+/// any thread and rendering reads only its arguments, so presentations can be
+/// prepared off the main thread before a cell asks for them.
+final class EventRenderCache: @unchecked Sendable {
   static let shared = EventRenderCache()
 
   private static let maximumCost = 12 * 1_024 * 1_024
   private let cache = NSCache<NSString, EventPresentationBox>()
+  private let prerenderQueue = DispatchQueue(label: "event.render.prerender", qos: .utility)
 
   private init() {
     cache.countLimit = 64
@@ -5978,6 +5989,19 @@ final class EventRenderCache {
 
   func removeAll() {
     cache.removeAllObjects()
+  }
+
+  /// Parses, off the main thread, the events a list is about to show, so their
+  /// cells read the cache instead of parsing during layout. Bounded by the
+  /// list's prefetch window, which stays well under the cache's count limit.
+  func prerender(_ events: [EventViewModel]) {
+    let inputs = events.map { (id: $0.id, content: $0.content, tags: $0.tags) }
+    guard !inputs.isEmpty else { return }
+    prerenderQueue.async {
+      for input in inputs {
+        _ = self.rendered(id: input.id, content: input.content, tags: input.tags)
+      }
+    }
   }
 
   func rendered(for textNote: RTextNote) -> EventPresentationModel {

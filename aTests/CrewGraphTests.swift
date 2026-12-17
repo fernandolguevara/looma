@@ -496,19 +496,65 @@ final class CrewGraphTests: XCTestCase {
     let keys = (1...100).map { String(format: "%04d", $0) }
     // The first ten are fresh and count as checked without a request.
     _ = try await relay.refresh(Array(keys.prefix(10)), in: container)
-    let store = CrewGraphStore(container: container) { authors, _, container, settled in
-      for index in authors.indices { await settled(index + 1) }
+    let store = CrewGraphStore(container: container) { authors, _, container, report in
+      for index in authors.indices { await report(.settled(index + 1)) }
       return try await relay.refresh(authors, in: container)
     }
     let request = CrewRequest(owner: "owner", following: Set(keys), relayAddresses: [], online: true)
     let log = ProgressLog()
-    _ = try await store.resolve(request, previous: nil, force: false, now: { now }) { checked in
-      await log.record(checked)
+    _ = try await store.resolve(request, previous: nil, force: false, now: { now }) { progress in
+      if case .checked(let checked) = progress { await log.record(checked) }
     }
     let values = await log.values
     XCTAssertEqual(values.first, 10)
     XCTAssertEqual(values, values.sorted())
     XCTAssertEqual(Set(values), Set(10...100))
     XCTAssertEqual(values.last, 100)
+  }
+
+  @MainActor
+  private final class ObservedPass {
+    var state: JobState?
+    var stepDuringRead: String?
+    var doneDuringRead: Int?
+    var unansweredDuringRead: Int?
+
+    func captureRead() {
+      stepDuringRead = state?.step
+      doneDuringRead = state?.done
+      unansweredDuringRead = state?.unansweredSourceCount
+    }
+  }
+
+  @MainActor
+  func testCrewPassReportsWhatItIsDoing() async throws {
+    let container = try crewContainer()
+    let relay = CrewRelayStub()
+    let now = await relay.date
+    await relay.reset(missing: ["0501"], date: now)
+    let observed = ObservedPass()
+    let store = CrewGraphStore(container: container) { authors, _, container, report in
+      await report(.relay(URL(string: "wss://slow.example.com")!, .timedOut))
+      await report(.settled(authors.count))
+      await MainActor.run { observed.captureRead() }
+      return try await relay.refresh(authors, in: container)
+    }
+    let request = CrewRequest(owner: "owner", following: ["0001", "0501"], relayAddresses: [], online: true)
+    let pass = CrewGraphRefreshJob(
+      request: request, previous: nil, force: false, validateOnly: false, store: store, now: { now }
+    )
+
+    let result = await JobRunner().run(pass) { observed.state = $0 }
+
+    XCTAssertNotNil(try result.get())
+    // While reading: the real count and the relay that did not answer.
+    XCTAssertEqual(observed.stepDuringRead, CrewGraphRefreshJob.Step.readingFollowLists.rawValue)
+    XCTAssertEqual(observed.doneDuringRead, 2)
+    XCTAssertEqual(observed.unansweredDuringRead, 1)
+    // Then ranking, and an incomplete pass because one list is still pending.
+    XCTAssertEqual(observed.state?.step, CrewGraphRefreshJob.Step.ranking.rawValue)
+    XCTAssertEqual(observed.state?.done, 2)
+    XCTAssertEqual(observed.state?.total, 2)
+    XCTAssertEqual(observed.state?.outcome, .incomplete)
   }
 }

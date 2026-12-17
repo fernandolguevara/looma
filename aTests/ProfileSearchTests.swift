@@ -434,41 +434,11 @@ final class ProfileSearchTests: XCTestCase {
     XCTAssertEqual(cancellationCount, 1)
   }
 
-  func testTextNotePersistenceWaitsForMetadataBeforeCreatingProfile() async throws {
-    let schema = Schema([RTextNote.self, RUserProfile.self])
+  func testMetadataCreatesTheProfileItNames() async throws {
+    let schema = Schema([RUserProfile.self])
     let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
     let container = try ModelContainer(for: schema, configurations: [configuration])
     let persistence = RelayPersistenceActor(modelContainer: container)
-
-    let note = try rawEvent(
-      id: "9",
-      publicKey: alicePublicKey,
-      createdAt: 90,
-      kind: 1,
-      content: "hello"
-    )
-    let noteBatch = RelayPersistenceBatch(
-      profileEvents: [],
-      textNoteEvents: [
-        RelayPersistenceEvent(
-          encodedEvent: try JSONEncoder().encode(note),
-          origin: .historicalRelay
-        )
-      ],
-      repostEvents: [],
-      reactionEvents: [],
-      zapReceipts: [],
-      followEvents: [],
-      threadActivityEvents: [],
-      profileFetchedTextNoteIDs: []
-    )
-
-    let noteResult = await persistence.ingest(noteBatch)
-    XCTAssertNil(noteResult.errorDescription)
-
-    var context = ModelContext(container)
-    XCTAssertEqual(try context.fetchCount(FetchDescriptor<RTextNote>()), 1)
-    XCTAssertEqual(try context.fetchCount(FetchDescriptor<RUserProfile>()), 0)
 
     let metadata = try metadataEvent(
       id: "a",
@@ -478,22 +448,50 @@ final class ProfileSearchTests: XCTestCase {
     )
     let metadataBatch = RelayPersistenceBatch(
       profileEvents: [try JSONEncoder().encode(metadata)],
-      textNoteEvents: [],
-      repostEvents: [],
       reactionEvents: [],
       zapReceipts: [],
       followEvents: [],
-      threadActivityEvents: [],
-      profileFetchedTextNoteIDs: []
+      threadActivityEvents: []
     )
 
     let metadataResult = await persistence.ingest(metadataBatch)
     XCTAssertNil(metadataResult.errorDescription)
 
-    context = ModelContext(container)
-    let profiles = try context.fetch(FetchDescriptor<RUserProfile>())
+    let profiles = try ModelContext(container).fetch(FetchDescriptor<RUserProfile>())
     XCTAssertEqual(profiles.count, 1)
     XCTAssertEqual(profiles.first?.name, "Alice")
+  }
+
+  func testStoredProfileEventsUpdateTheCacheOnlyWhenNewerOrDifferent() throws {
+    let schema = Schema([RUserProfile.self])
+    let container = try ModelContainer(
+      for: schema, configurations: [ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)]
+    )
+    let context = ModelContext(container)
+    let first = try metadataEvent(
+      id: "1", publicKey: alicePublicKey, createdAt: 100,
+      metadata: ["name": "Alice", "nip05": "alice@example.com"]
+    )
+    XCTAssertEqual(RUserProfile.apply([first], in: context), 1, "A missing profile is inserted")
+    XCTAssertEqual(RUserProfile.apply([first], in: context), 0, "The same event writes nothing")
+
+    let cached = try XCTUnwrap(context.fetch(FetchDescriptor<RUserProfile>()).first)
+    cached.nip05VerificationStatusRaw = NIP05VerificationStatus.verified.rawValue
+
+    let older = try metadataEvent(
+      id: "2", publicKey: alicePublicKey, createdAt: 90, metadata: ["name": "Old Alice"]
+    )
+    XCTAssertEqual(RUserProfile.apply([older], in: context), 0, "An older event changes nothing")
+    XCTAssertEqual(cached.name, "Alice")
+    XCTAssertEqual(cached.nip05VerificationStatus, .verified)
+
+    let newer = try metadataEvent(
+      id: "3", publicKey: alicePublicKey, createdAt: 110,
+      metadata: ["name": "Alice B", "nip05": "alice@other.example"]
+    )
+    XCTAssertEqual(RUserProfile.apply([newer], in: context), 1)
+    XCTAssertEqual(cached.name, "Alice B")
+    XCTAssertNotEqual(cached.nip05VerificationStatus, .verified, "A new identifier is verified again")
   }
 
   func testBannerIsReadFromProfileMetadataAndTrimmed() throws {
@@ -533,13 +531,10 @@ final class ProfileSearchTests: XCTestCase {
     func ingest(_ event: Event) async throws {
       let batch = RelayPersistenceBatch(
         profileEvents: [try JSONEncoder().encode(event)],
-        textNoteEvents: [],
-        repostEvents: [],
         reactionEvents: [],
         zapReceipts: [],
         followEvents: [],
-        threadActivityEvents: [],
-        profileFetchedTextNoteIDs: []
+        threadActivityEvents: []
       )
       let result = await persistence.ingest(batch)
       XCTAssertNil(result.errorDescription)

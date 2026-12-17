@@ -279,6 +279,14 @@ final class HomeLiveEventAdmission {
     return makeSnapshot()
   }
 
+  /// Whether the live subscription delivered this event and it is waiting
+  /// behind the new-posts counter.
+  func isPending(_ eventID: String) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return pendingEventIDs.contains(eventID)
+  }
+
   private func makeSnapshot() -> HomeLiveAdmissionSnapshot {
     HomeLiveAdmissionSnapshot(
       state: state,
@@ -337,7 +345,11 @@ class NostrData: ObservableObject {
   private var activityFetchDates: [String: Date] = [:]
   private var activeNIP05VerificationKeys = Set<String>()
   private let nip05VerificationGate = NIP05VerificationGate(limit: 3)
-  private var textNoteObservers: [UUID: ([PersistedTextNoteSummary]) -> Void] = [:]
+  private var resolvedRepostObservers: [UUID: @MainActor (String, FeedItem) -> Void] = [:]
+  /// Notes and reposts published from this device, oldest first and bounded:
+  /// Home counts them as new posts like those from the live subscription.
+  private var locallyPublishedFeedEventIDs: [String] = []
+  private let maximumLocallyPublishedFeedEvents = 50
   private var activityObservers: [UUID: ([ActivityItem]) -> Void] = [:]
   private var profileObservers: [UUID: () -> Void] = [:]
   private var homeLiveObservers: [UUID: (HomeLiveAdmissionSnapshot) -> Void] = [:]
@@ -356,8 +368,6 @@ class NostrData: ObservableObject {
   /// A visible unresolved repost can resolve from the note cache before its
   /// persistence batch has inserted the kind 6 shell. Hold that result briefly
   /// and link it as soon as the shell notification arrives.
-  private var pendingResolvedRepostOriginals: [String: FeedItem] = [:]
-  private let maximumPendingResolvedReposts = 100
   private var visibleZapReceiptEventIDs = Set<String>()
   private var retainedZapReceiptEventIDs: [String] = []
   private let contactListFetchCooldown: TimeInterval = 10
@@ -557,9 +567,6 @@ class NostrData: ObservableObject {
     )
     nostrRelay.setTextNoteFeedScope(textNoteFeedScope)
     nostrRelay.setZapReceiptEventIDs(currentZapReceiptEventIDs)
-    nostrRelay.onTextNotesPersisted = { [weak self] summaries in
-      self?.notifyPersistedTextNotes(summaries)
-    }
     nostrRelay.onActivityItemsPersisted = { [weak self] items in
       self?.notifyPersistedActivityItems(items)
     }
@@ -643,6 +650,17 @@ class NostrData: ObservableObject {
         relay.disconnect()
       }
     }
+  }
+
+  /// The device's network came back. Relays that are not connected, whether
+  /// waiting for their next retry or out of retries after a long time
+  /// offline, connect now with their retry budget refilled.
+  func networkPathDidReturn() {
+    guard isNetworkEnabled else { return }
+    for relay in nostrRelays where !relay.connected {
+      relay.resetReconnectBackoff()
+    }
+    reconnect()
   }
 
   func disconnectRelay(urlString: String) {
@@ -947,33 +965,50 @@ class NostrData: ObservableObject {
     return EmbeddedEventLookup.cachedLookupOnlyEvent(for: reference).map(CachedQuote.lookupOnly)
   }
 
-  /// A note by id: the cache, then this device's relays, then, like the
-  /// thread screen, the reference's relay hints and its author's write relays.
+  /// A note by id: the session cache, the device's event store, notes
+  /// SwiftData cached before the store existed, then this device's
+  /// relays, then, like the thread screen, the reference's relay hints and its
+  /// author's write relays. A note found on those external relays is written
+  /// to the event store.
+  ///
+  /// The note is not found only when every relay that was asked finished its
+  /// answer without it. Relays that are not connected are not asked; when none
+  /// can be asked, or one did not answer in time, it could not be loaded.
   @MainActor
-  func fetchTextNoteEvent(
+  func lookUpTextNote(
     reference: NostrEventReference,
     allowsExternalRelayReads: Bool
-  ) async -> FeedItem? {
-    if let item = rememberedTextNote(eventID: reference.id) { return item }
+  ) async -> LookupResult<FeedItem> {
+    if let item = rememberedTextNote(eventID: reference.id) { return .found(item) }
+    if let stored = try? await NostrEventStore.shared.event(id: reference.id),
+      stored.kind == .textNote,
+      let item = NostrRelay.lookedUpItems([stored], eventID: reference.id).first
+    {
+      rememberTextNote(item)
+      return .found(item)
+    }
+    // Notes cached before the event store existed.
     if let item = cachedTextNoteEvent(eventID: reference.id) {
       rememberTextNote(item)
-      return item
+      return .found(item)
     }
 
-    guard isNetworkEnabled else { return nil }
+    guard isNetworkEnabled else { return .couldNotLoad }
 
-    if let item = await fetchTextNoteEventFromConnectedRelays(eventID: reference.id) {
+    let connected = await lookUpTextNoteOnConnectedRelays(eventID: reference.id)
+    if let item = connected.items.first {
       rememberTextNote(item)
-      return item
+      return .found(item)
     }
-    guard !Task.isCancelled else { return nil }
-    guard allowsExternalRelayReads else { return nil }
+    guard !Task.isCancelled else { return .couldNotLoad }
 
     let hintRelayURLs = reference.relayHints.compactMap(PublishedRelayListPolicy.normalizedRelayURL)
-    guard reference.publicKey != nil || !hintRelayURLs.isEmpty else { return nil }
+    guard allowsExternalRelayReads, reference.publicKey != nil || !hintRelayURLs.isEmpty else {
+      return LookupResult(nil, sourceOutcomes: connected.sourceOutcomes)
+    }
 
     let activeRelayURLs = storedRelays.activeRelayAddresses.compactMap(URL.init(string:))
-    let event = await AuthorOutboxLookup.fetchEvent(
+    let external = await AuthorOutboxLookup.lookUpEvent(
       id: reference.id,
       authorPublicKey: reference.publicKey?.lowercased(),
       hintRelayURLs: hintRelayURLs,
@@ -981,46 +1016,56 @@ class NostrData: ObservableObject {
       excludingRelayURLs: activeRelayURLs,
       modelContainer: modelContainer
     )
-    guard let event, event.kind == .textNote,
+    let sourceOutcomes = connected.sourceOutcomes + external.sourceOutcomes
+    // An event with this id that is not a note means the note does not exist.
+    guard let event = external.event else {
+      return LookupResult(nil, sourceOutcomes: sourceOutcomes)
+    }
+    guard event.kind == .textNote,
       let item = NostrRelay.lookedUpItems([event], eventID: reference.id).first
     else {
-      return nil
+      return .notFound
     }
+    _ = try? await NostrEventStore.shared.insert([event])
     rememberTextNote(item)
-    return item
+    return .found(item)
   }
 
-  private func fetchTextNoteEventFromConnectedRelays(eventID: String) async -> FeedItem? {
+  /// Asks every connected relay for the note and collects how each one ended.
+  private func lookUpTextNoteOnConnectedRelays(
+    eventID: String
+  ) async -> (items: [FeedItem], sourceOutcomes: [SourceOutcome]) {
     bootstrapConfiguredRelays()
 
     let relays = nostrRelays.filter { $0.connected || $0.isConnecting }
-    guard !relays.isEmpty else { return nil }
+    guard !relays.isEmpty else { return ([], []) }
 
     return await withCheckedContinuation { continuation in
       let lock = NSLock()
-      var completedCount = 0
+      var sourceOutcomes: [SourceOutcome] = []
       var itemByID: [String: FeedItem] = [:]
 
-      func relayDidComplete(with items: [FeedItem]) {
+      func relayDidComplete(with page: RelayEventLookupPage) {
         lock.lock()
-        for item in items where item.id == eventID {
+        for item in page.items where item.id == eventID {
           itemByID[item.id] = item
         }
-        completedCount += 1
-        let shouldComplete = completedCount == relays.count
-        let item = itemByID[eventID]
+        sourceOutcomes.append(page.outcome)
+        let shouldComplete = sourceOutcomes.count == relays.count
+        let items = Array(itemByID.values)
+        let outcomes = sourceOutcomes
         lock.unlock()
 
         guard shouldComplete else { return }
 
         DispatchQueue.main.async {
-          continuation.resume(returning: item)
+          continuation.resume(returning: (items, outcomes))
         }
       }
 
       for relay in relays {
-        relay.subscribeTextNoteEvent(eventID: eventID) { items in
-          relayDidComplete(with: items)
+        relay.subscribeTextNoteEvent(eventID: eventID) { page in
+          relayDidComplete(with: page)
         }
       }
     }
@@ -1106,178 +1151,19 @@ class NostrData: ObservableObject {
     return FeedItem(textNote: textNote)
   }
 
-  /// Links a lazily resolved original note to an already persisted bare kind
-  /// 6 repost. The same summary identity replaces the visible placeholder in
-  /// place, so resolving the original never inserts a second feed row.
+  /// A repost row's card found its note: every feed showing the row
+  /// completes it in place, with the same id, so resolving never adds a
+  /// second row. Nothing is written; the note is already in the event store
+  /// or, for history from before the store existed, in SwiftData.
   @MainActor
-  @discardableResult
-  func resolvePersistedRepost(eventID repostEventID: String, with original: FeedItem) -> Bool {
+  func announceResolvedRepost(eventID repostEventID: String, with original: FeedItem) {
     guard original.repost == nil,
       TextNoteFeedPolicy.accepts(content: original.content)
     else {
-      return false
+      return
     }
-
-    let context = ModelContext(modelContainer)
-    let storedRepostEventID = repostEventID
-    var repostDescriptor = FetchDescriptor<RRepost>(
-      predicate: #Predicate { $0.eventId == storedRepostEventID }
-    )
-    repostDescriptor.fetchLimit = 1
-
-    do {
-      guard let repost = try context.fetch(repostDescriptor).first else {
-        pendingResolvedRepostOriginals[repostEventID] = original
-        while pendingResolvedRepostOriginals.count > maximumPendingResolvedReposts,
-          let excessKey = pendingResolvedRepostOriginals.keys.first
-        {
-          pendingResolvedRepostOriginals.removeValue(forKey: excessKey)
-        }
-        return true
-      }
-      guard repost.targetEventId == original.eventId else {
-        return false
-      }
-
-      let originalEventID = original.eventId
-      var noteDescriptor = FetchDescriptor<RTextNote>(
-        predicate: #Predicate { $0.eventId == originalEventID }
-      )
-      noteDescriptor.fetchLimit = 1
-
-      let textNote: RTextNote
-      if let existing = try context.fetch(noteDescriptor).first {
-        textNote = existing
-      } else {
-        textNote = RTextNote(
-          eventId: original.eventId,
-          publicKey: original.pubkey,
-          content: original.content,
-          createdAt: original.eventCreatedAt,
-          userProfile: profile(for: original.pubkey, in: context),
-          rootEventId: original.rootEventId ?? "",
-          replyEventId: original.replyTo ?? "",
-          isSensitiveContent: original.isSensitiveContent,
-          sensitiveContentReason: original.sensitiveContentReason,
-          taggedHashtagsText: original.hashtags.joined(separator: " ")
-        )
-        context.insert(textNote)
-      }
-
-      repost.targetTextNote = textNote
-      repost.targetPublicKey = textNote.publicKey
-      try context.save()
-
-      notifyPersistedTextNotes([
-        PersistedTextNoteSummary(
-          id: repost.eventId,
-          eventId: textNote.eventId,
-          publicKey: textNote.publicKey,
-          content: textNote.content,
-          createdAt: repost.createdAt,
-          eventCreatedAt: textNote.createdAt,
-          replyEventId: textNote.replyEventId.isEmpty ? nil : textNote.replyEventId,
-          hashtags: textNote.taggedHashtags,
-          isSensitiveContent: textNote.isSensitiveContent,
-          sensitiveContentReason: textNote.sensitiveContentReason,
-          origin: .historicalRelay,
-          repost: FeedRepost(repost: repost),
-          eventTags: textNote.eventTags
-        )
-      ])
-      return true
-    } catch {
-      print("Error resolving repost original: \(error)")
-      return false
-    }
-  }
-
-  @MainActor
-  @discardableResult
-  func persistPublishedRepost(
-    _ repostEvent: Event,
-    originalEventID: String,
-    originalPublicKey: String,
-    originalContent: String,
-    originalCreatedAt: Date,
-    originalIsSensitiveContent: Bool,
-    originalSensitiveContentReason: String
-  ) -> Bool {
-    let context = ModelContext(modelContainer)
-    let targetEventID = originalEventID
-    var noteDescriptor = FetchDescriptor<RTextNote>(
-      predicate: #Predicate { $0.eventId == targetEventID }
-    )
-    noteDescriptor.fetchLimit = 1
-
-    do {
-      let textNote: RTextNote
-      if let existingNote = try context.fetch(noteDescriptor).first {
-        textNote = existingNote
-      } else {
-        textNote = RTextNote(
-          eventId: originalEventID,
-          publicKey: originalPublicKey,
-          content: originalContent,
-          createdAt: originalCreatedAt,
-          isSensitiveContent: originalIsSensitiveContent,
-          sensitiveContentReason: originalSensitiveContentReason
-        )
-        context.insert(textNote)
-      }
-
-      guard !repostExists(eventID: repostEvent.id, in: context),
-        let repost = RRepost.create(with: repostEvent, targetTextNote: textNote)
-      else {
-        return true
-      }
-
-      repost.userProfile = profile(for: repost.publicKey, in: context)
-      context.insert(repost)
-      try context.save()
-
-      notifyPersistedTextNotes([
-        PersistedTextNoteSummary(
-          id: repost.eventId,
-          eventId: textNote.eventId,
-          publicKey: textNote.publicKey,
-          content: textNote.content,
-          createdAt: repost.createdAt,
-          eventCreatedAt: textNote.createdAt,
-          hashtags: textNote.taggedHashtags,
-          isSensitiveContent: textNote.isSensitiveContent,
-          sensitiveContentReason: textNote.sensitiveContentReason,
-          origin: .localPublish,
-          repost: FeedRepost(repost: repost)
-        )
-      ])
-      return true
-    } catch {
-      print("Error saving published repost: \(error)")
-      return false
-    }
-  }
-
-  @MainActor
-  @discardableResult
-  func persistPublishedGenericRepost(_ repostEvent: Event) -> Bool {
-    let context = ModelContext(modelContainer)
-
-    do {
-      guard !repostExists(eventID: repostEvent.id, in: context),
-        let repost = RRepost.create(with: repostEvent)
-      else {
-        return true
-      }
-
-      repost.userProfile = profile(for: repost.publicKey, in: context)
-      context.insert(repost)
-      try context.save()
-      notifyPersistedProfiles()
-      return true
-    } catch {
-      print("Error saving published generic repost: \(error)")
-      return false
+    for observer in resolvedRepostObservers.values {
+      observer(repostEventID, original)
     }
   }
 
@@ -1329,20 +1215,6 @@ class NostrData: ObservableObject {
       notifyPersistedActivityItems([invalidationItem])
     } catch {
       print("Error removing published reaction: \(error)")
-    }
-  }
-
-  private func repostExists(eventID: String, in context: ModelContext) -> Bool {
-    let targetEventID = eventID
-    var descriptor = FetchDescriptor<RRepost>(
-      predicate: #Predicate { $0.eventId == targetEventID }
-    )
-    descriptor.fetchLimit = 1
-
-    do {
-      return try !context.fetch(descriptor).isEmpty
-    } catch {
-      return false
     }
   }
 
@@ -1460,83 +1332,6 @@ class NostrData: ObservableObject {
 
     for relay in nostrRelays {
       relay.subscribeActivity(forPublicKey: publicKey)
-    }
-  }
-
-  func fetchOlderTextNotes(
-    until date: Date,
-    limit: Int,
-    scope: TextNoteFeedScope = .global,
-    completion: @escaping ([PersistedTextNoteSummary]) -> Void
-  ) {
-    if case .verse(let authors, let hashtags) = scope {
-      let hashtagTerms = hashtags.map { "#\($0)" }
-      var branchScopes: [TextNoteFeedScope] = []
-      if !authors.isEmpty {
-        branchScopes.append(.authors(authors))
-      }
-      if !hashtagTerms.isEmpty {
-        branchScopes.append(.terms(hashtagTerms))
-      }
-
-      guard !branchScopes.isEmpty else {
-        completion([])
-        return
-      }
-
-      fetchOlderTextNoteBranches(
-        branchScopes,
-        until: date,
-        limit: max(1, limit / branchScopes.count),
-        completion: completion
-      )
-      return
-    }
-
-    guard isNetworkEnabled else {
-      completion([])
-      return
-    }
-
-    bootstrapConfiguredRelays()
-
-    let relays = nostrRelays.filter { $0.connected || $0.isConnecting }
-    guard !relays.isEmpty else {
-      completion([])
-      return
-    }
-
-    let lock = NSLock()
-    var completedCount = 0
-    var receivedSummariesByID: [String: PersistedTextNoteSummary] = [:]
-
-    func relayDidComplete(with summaries: [PersistedTextNoteSummary]) {
-      lock.lock()
-      for summary in summaries {
-        receivedSummariesByID[summary.eventId] = summary
-      }
-      completedCount += 1
-      let shouldComplete = completedCount == relays.count
-      let summaries = receivedSummariesByID.values.sorted {
-        if $0.createdAt == $1.createdAt {
-          return $0.eventId < $1.eventId
-        }
-
-        return $0.createdAt > $1.createdAt
-      }
-      lock.unlock()
-
-      if shouldComplete {
-        DispatchQueue.main.async {
-          completion(summaries)
-        }
-      }
-    }
-
-    for relay in relays {
-      relay.subscribeOlderTextNotes(until: date, limit: limit, scope: scope) { summaries in
-        relayDidComplete(with: summaries)
-      }
     }
   }
 
@@ -1815,46 +1610,6 @@ class NostrData: ObservableObject {
     }
   }
 
-  private func fetchOlderTextNoteBranches(
-    _ branchScopes: [TextNoteFeedScope],
-    until date: Date,
-    limit: Int,
-    completion: @escaping ([PersistedTextNoteSummary]) -> Void
-  ) {
-    let lock = NSLock()
-    var completedCount = 0
-    var receivedSummariesByID: [String: PersistedTextNoteSummary] = [:]
-
-    func branchDidComplete(with summaries: [PersistedTextNoteSummary]) {
-      lock.lock()
-      for summary in summaries {
-        receivedSummariesByID[summary.eventId] = summary
-      }
-      completedCount += 1
-      let shouldComplete = completedCount == branchScopes.count
-      let summaries = receivedSummariesByID.values.sorted {
-        if $0.createdAt == $1.createdAt {
-          return $0.eventId < $1.eventId
-        }
-
-        return $0.createdAt > $1.createdAt
-      }
-      lock.unlock()
-
-      if shouldComplete {
-        DispatchQueue.main.async {
-          completion(summaries)
-        }
-      }
-    }
-
-    for branchScope in branchScopes {
-      fetchOlderTextNotes(until: date, limit: limit, scope: branchScope) { summaries in
-        branchDidComplete(with: summaries)
-      }
-    }
-  }
-
   /// The relays select Home's live events by the scope's authors or terms;
   /// the admission keeps only what the scope shows, so the new-posts counter
   /// counts the same posts the latest page will bring.
@@ -1872,17 +1627,45 @@ class NostrData: ObservableObject {
     }
   }
 
+  /// Hears about each repost whose note a visible row looked up, with that
+  /// note, so the row can be completed in place wherever it was read from.
   @discardableResult
-  func observePersistedTextNotes(
-    _ observer: @escaping ([PersistedTextNoteSummary]) -> Void
+  func observeResolvedReposts(
+    _ observer: @escaping @MainActor (_ repostEventID: String, _ original: FeedItem) -> Void
   ) -> UUID {
     let id = UUID()
-    textNoteObservers[id] = observer
+    resolvedRepostObservers[id] = observer
     return id
   }
 
-  func removePersistedTextNoteObserver(_ id: UUID) {
-    textNoteObservers.removeValue(forKey: id)
+  func removeResolvedRepostObserver(_ id: UUID) {
+    resolvedRepostObservers.removeValue(forKey: id)
+  }
+
+  /// Whether a feed event the store just added is new to Home: delivered by
+  /// the live subscription and waiting behind the counter, or published here.
+  func isLiveFeedEvent(_ eventID: String) -> Bool {
+    homeLiveAdmission.isPending(eventID) || locallyPublishedFeedEventIDs.contains(eventID)
+  }
+
+  /// An event published from this device that a relay accepted. It reaches
+  /// the event store like one a relay delivered. Reposts and reactions are
+  /// shown before any relay answers, but only reach the store through this,
+  /// so a publish every relay refused leaves nothing behind there.
+  @MainActor
+  func storeAcceptedEvent(_ event: Event) {
+    if [1, 6].contains(event.kind.integerValue) {
+      rememberLocallyPublishedFeedEvent(event.id)
+    }
+    RelayEventIngester.shared.submit(event)
+  }
+
+  private func rememberLocallyPublishedFeedEvent(_ eventID: String) {
+    guard !locallyPublishedFeedEventIDs.contains(eventID) else { return }
+    locallyPublishedFeedEventIDs.append(eventID)
+    if locallyPublishedFeedEventIDs.count > maximumLocallyPublishedFeedEvents {
+      locallyPublishedFeedEventIDs.removeFirst()
+    }
   }
 
   @discardableResult
@@ -1987,102 +1770,47 @@ class NostrData: ObservableObject {
 
   @MainActor
   @discardableResult
-  func persistPublishedTextNote(_ event: Event) -> Bool {
-    let context = ModelContext(modelContainer)
-    let eventID = event.id
-    var noteDescriptor = FetchDescriptor<RTextNote>(
-      predicate: #Predicate { $0.eventId == eventID }
-    )
-    noteDescriptor.fetchLimit = 1
-
-    do {
-      let textNote: RTextNote
-      if let existingNote = try context.fetch(noteDescriptor).first {
-        existingNote.backfillEventTags(from: event)
-        textNote = existingNote
-      } else {
-        textNote = RTextNote.create(with: event)
-
-        let publicKey = event.publicKey
-        var profileDescriptor = FetchDescriptor<RUserProfile>(
-          predicate: #Predicate { $0.publicKey == publicKey }
-        )
-        profileDescriptor.fetchLimit = 1
-
-        if let profile = try context.fetch(profileDescriptor).first {
-          textNote.userProfile = profile
-        }
-
-        context.insert(textNote)
-        try context.save()
-      }
-
-      notifyPersistedTextNotes([
-        PersistedTextNoteSummary(
-          eventId: textNote.eventId,
-          publicKey: textNote.publicKey,
-          content: textNote.content,
-          createdAt: textNote.createdAt,
-          replyEventId: textNote.replyEventId.isEmpty ? nil : textNote.replyEventId,
-          hashtags: textNote.taggedHashtags,
-          isSensitiveContent: textNote.isSensitiveContent,
-          sensitiveContentReason: textNote.sensitiveContentReason,
-          origin: .localPublish,
-          eventTags: textNote.eventTags
-        )
-      ])
-      return true
-    } catch {
-      print("Error saving published text note: \(error)")
-      return false
-    }
+  func persistPublishedProfileMetadata(_ event: Event) -> Bool {
+    RelayEventIngester.shared.submit(event)
+    return applyProfileMetadata([event]) != nil
   }
 
+  /// Profiles (kind 0) the event store holds for these keys, written to the
+  /// profile cache, so every screen shows them without asking a relay. Returns
+  /// the events found: one per key at most, the newest the store kept.
   @MainActor
   @discardableResult
-  func persistPublishedProfileMetadata(_ event: Event) -> Bool {
-    guard let publishedProfile = RUserProfile.create(with: event) else {
-      return false
-    }
+  func loadStoredProfiles(publicKeys: [String]) async -> [Event] {
+    let keys = Array(Set(publicKeys.map { $0.lowercased() }))
+    guard !keys.isEmpty else { return [] }
+    let events = (try? await NostrEventStore.shared.events(
+      matching: StoreFilter(authors: keys, kinds: [0])
+    )) ?? []
+    applyProfileMetadata(events)
+    return events
+  }
 
+  /// Writes kind 0 events into the profile cache: a newer event replaces the
+  /// cached metadata, the same event is not written twice, and a changed
+  /// NIP-05 identifier is verified again. Returns the number of profiles that
+  /// changed, or nil when saving failed.
+  @MainActor
+  @discardableResult
+  func applyProfileMetadata(_ events: [Event]) -> Int? {
     let context = ModelContext(modelContainer)
-    let publicKey = publishedProfile.publicKey
-    var descriptor = FetchDescriptor<RUserProfile>(
-      predicate: #Predicate { $0.publicKey == publicKey }
-    )
-    descriptor.fetchLimit = 1
-
+    let changedCount = RUserProfile.apply(events, in: context)
+    guard changedCount > 0 else { return 0 }
     do {
-      if let existingProfile = try context.fetch(descriptor).first {
-        guard publishedProfile.createdAt >= existingProfile.createdAt else {
-          return true
-        }
-
-        existingProfile.name = publishedProfile.name
-        existingProfile.about = publishedProfile.about
-        existingProfile.picture = publishedProfile.picture
-        existingProfile.banner = publishedProfile.banner
-        existingProfile.lud06 = publishedProfile.lud06
-        existingProfile.lud16 = publishedProfile.lud16
-        if existingProfile.nip05 != publishedProfile.nip05 {
-          existingProfile.nip05 = publishedProfile.nip05
-          existingProfile.resetNIP05Verification()
-        }
-        existingProfile.createdAt = publishedProfile.createdAt
-      } else {
-        context.insert(publishedProfile)
-      }
-
       try context.save()
-      notifyPersistedProfiles()
-      for relay in nostrRelays {
-        relay.refreshProfileSubscription()
-      }
-      return true
     } catch {
-      print("Error saving published profile metadata: \(error)")
-      return false
+      print("Error saving profile metadata: \(error)")
+      return nil
     }
+    notifyPersistedProfiles()
+    for relay in nostrRelays {
+      relay.refreshProfileSubscription()
+    }
+    return changedCount
   }
 
   @discardableResult
@@ -2122,7 +1850,12 @@ class NostrData: ObservableObject {
 
       updateLastSeenDate()
       storedRelays.loadData()
-      bootstrapConfiguredRelays()
+      // The relays stay disconnected until the event store is empty, so no
+      // event they send is lost or kept from before the wipe.
+      Task { @MainActor [weak self] in
+        await RelayEventIngester.shared.removeAll()
+        self?.bootstrapConfiguredRelays()
+      }
       return true
     } catch {
       print("Error wiping local data: \(error)")
@@ -2150,23 +1883,6 @@ class NostrData: ObservableObject {
     self.lastSeenDate = Date(
       timeIntervalSince1970: Double(
         UserDefaults.standard.integer(forKey: NostrData.lastSeenDefaultsKey)))
-  }
-
-  private func notifyPersistedTextNotes(_ summaries: [PersistedTextNoteSummary]) {
-    guard !summaries.isEmpty else { return }
-
-    DispatchQueue.main.async {
-      for observer in self.textNoteObservers.values {
-        observer(summaries)
-      }
-      for summary in summaries where summary.unresolvedRepostReference != nil {
-        guard let original = self.pendingResolvedRepostOriginals.removeValue(forKey: summary.id)
-        else {
-          continue
-        }
-        _ = self.resolvePersistedRepost(eventID: summary.id, with: original)
-      }
-    }
   }
 
   private func notifyPersistedActivityItems(_ items: [ActivityItem]) {

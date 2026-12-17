@@ -1,6 +1,6 @@
 # Intents, jobs, protocol modules and transports
 
-Status: proposal. Nothing here is implemented yet; the current contracts
+Status: proposal; stages 1 to 3 in progress. The current contracts
 (`ARCHITECTURE.md` and `docs/architecture/`) still describe how the app works.
 
 ## Goals
@@ -155,8 +155,21 @@ adapters behind one interface in the app's own types:
 - `close(subscription)`.
 
 v1: NIP-01 over WebSocket (internet relays) and the HTTP identity store. Later:
-LAN WebSocket and Bluetooth / Wi-Fi Direct. One shared pool replaces the five
-places that open their own WebSockets today.
+LAN WebSocket and Bluetooth / Wi-Fi Direct.
+
+Stage 1 puts the adapters underneath, in `Transports.swift`:
+
+- `RelayTransport` opens every relay WebSocket on one `URLSession`. A
+  `RelaySocket` reports typed events (`opened`, `frame`, `receiveFailed`,
+  `closed`, `failed`) on the caller's queue and pulls one frame at a time.
+  Callers depend on the `RelayConnection` protocol, so tests drive them with a
+  fake socket.
+- `IdentityEventHTTPTransport` moves events to and from the identity store;
+  `OwnedIdentityEventStore` keeps the queue, retries and validation.
+
+Each caller still has its own socket. Sharing one socket per relay between
+callers, and the `subscribe` / `publish` interface above, come with the source
+router: they need per-relay subscription limits and AUTH per connection.
 
 ## Across devices
 
@@ -197,38 +210,39 @@ Two different needs, solved differently.
 
 - Anything that must cross devices is a signed event, never state kept only in
   SwiftData.
-- `JobRunner` and the store are actors whose inputs and outputs are `Codable`
-  and `Sendable`, with stable identities (`JobKey`, event ids): what a
-  `distributed actor` requires.
-- The transport interface can address a peer, not only a relay.
+- `AppData.swift` holds the pieces for private app data (stage 6), tested but
+  not wired to any screen or relay yet:
+  - `AppDataStamp` and `AppDataClock`: hybrid logical clock stamps that order
+    changes across devices even when their clocks disagree, with the device
+    as the final tie-break;
+  - `LWWRegister` and `LWWMap`: last-writer-wins value and map, where a
+    removal is a tombstone an older write cannot undo; merging is
+    commutative, associative and idempotent;
+  - `AppDataDocument`: a document built from those, named by a stable
+    namespace;
+  - `AppDataEnvelope`: seals a document as a NIP-78 event (kind 30078, `d` tag
+    `logicomnipresence.a/<namespace>`) encrypted to its author with NIP-44,
+    and opens it only for that author;
+  - `AppDataSync.reconcile`: merge what the device has with the newest
+    version on the relays and publish only when the relays lack the result.
+- The event store keeps kind 30078 as an addressable event (newest per `d`
+  tag), so a document's latest version is one indexed read.
+- Not decided yet: which data becomes a document first, when to sync (at
+  launch, on returning to the app, after a local change), and which relays
+  hold it (the author's write relays are the natural choice).
+- `JobRunner` keys (`JobKey`) and event ids are stable identities, and job
+  outputs can be `Codable`, which a `distributed actor` would need later.
 
-## Event store engine (open decision)
+## Event store engine
 
-| | SwiftData | SQLite (GRDB) | nostrdb |
-|---|---|---|---|
-| New dependency | None | Swift package over the system SQLite | C library with Swift bindings |
-| Typed queries (joins, counts, FTS) | Limited by `#Predicate` | Full SQL, FTS5 | Built around relay filters; the rest is ours |
-| Tag queries (`#e`, `#p`, `#t`) | Tag model and joins; "any of these values" is awkward | Indexed tag table | Built in |
-| Control of indexes | `#Index` (iOS 18+) | Full | Fixed |
-| Batched writes | Moderate | High (WAL, prepared statements) | Very high |
-| Reads off the main thread | Yes, with care for contexts | Yes, concurrent readers | Yes, zero-copy |
-| Signature checks, replaceable selection | Ours | Ours | Built in |
-| Observation for live queries | Model context notifications | `ValueObservation` | Library subscriptions |
-| Risk | Performance at 100k+ events | More of our own code | External project, C interop, licence to verify |
-
-Opinion: SwiftData stays right for derived models, and is the weakest of the
-three for the event store. SQLite through GRDB is the likely fit, because the
-store must answer typed queries, not only filters. Considered and left out:
-
-- **redb** (embedded key-value store in Rust): no bindings for other languages,
-  so it would add a Rust toolchain and an FFI layer to every build, and every
-  index for filters and typed queries would be ours; its own benchmarks trail
-  LMDB on reads, which is most of what a feed does.
+Decided: SQLite through GRDB. The options, the benchmark data and what was
+not measured are in
+[decision 0001](../architecture/decisions/0001-event-store-engine.md).
 
 ### Benchmark spike
 
-Behind one `EventStore` protocol, implement SwiftData and GRDB (and nostrdb if
-its licence fits) and measure on a device with 100,000 real events:
+Done for SwiftData and GRDB (see the decision). The planned measurements, for
+reruns and for nostrdb if it is ever added; memory was not measured yet:
 
 - batched insert of 1,000 events with tag indexing;
 - latest 50 notes from 500 authors;
@@ -254,16 +268,38 @@ The fastest option that meets the budgets with the least risk wins.
 Each stage ships on its own and keeps the app working.
 
 1. **Transport interface and one pool.** Wrap the five WebSocket call sites and
-   the HTTP identity store. No behaviour change.
+   the HTTP identity store. No behaviour change. *(On `feat/transport-layer`.)*
 2. **Job runner.** Move Circle of Trust (`CrewGraphStore`) onto it as the first
    job, with real progress in Settings. Quote and reply-parent lookups become
-   jobs that tell "not found" from "could not load".
+   jobs that tell "not found" from "could not load". *(On
+   `feat/transport-layer`: `Jobs.swift`, `EventReferenceLookupJob`,
+   `CrewGraphRefreshJob` with its progress in Feed Settings.)*
 3. **Event store engine.** Benchmark, choose, and store notes, reposts and
    lookup-only events; feeds, threads and quotes read through intents.
+   *(Chosen: SQLite through GRDB. `NostrEventStore` receives every event of
+   the shared relay connections through `RelayEventIngester`, keeps other
+   people's events 30 days, and serves quote, reply-parent and repost lookups
+   and thread caches. Cached feed pages (Home and profiles) read it,
+   merged with SwiftData rows from the same span of time, and new feed rows
+   are announced by the store, not by SwiftData. Card counts, note lookups,
+   thread summaries, notifications, profile search and hashtag suggestions
+   read the store first. Notes and reposts are no longer written to SwiftData;
+   its older rows are read as history until stage 7.)*
 4. **Profiles and lists.** Kind 0, kind 3, relay lists; follow changes merge
-   three ways.
-5. **Direct messages.**
+   three ways. *(Profiles: cards, mentions and lists show a stored kind 0
+   without the network; opening a profile still refreshes it from the relays.
+   Follow lists and relay lists already load from their SwiftData caches
+   without the network, and Crew keeps the thousands of kind 3 lists it
+   reads out of the store, so they stay there until stage 7. Follow changes
+   are queued and merged three ways onto the newest list.)*
+5. **Direct messages.** *(Received gift wraps are kept in the event store,
+   addressed wraps exempt from the 30-day retention, and each inbox sync
+   opens the stored wraps that have no receipt before asking the relays.
+   Decrypted messages stay in SwiftData (`RDirectMessage`) and never enter
+   the store.)*
 6. **Private app data across devices.** NIP-78 with NIP-44, CRDT payloads.
+   *(Foundations ready: `AppData.swift`. The first document and its sync are
+   next.)*
 7. **Retire the old cache paths** once nothing reads them.
 8. **Later:** LAN and Bluetooth / Wi-Fi Direct adapters; distributed actors for
    live calls between a person's devices.
@@ -271,7 +307,8 @@ Each stage ships on its own and keeps the app working.
 ## Open questions
 
 - Event store engine (benchmark above).
-- Retention: how many events, and for how long, before pruning.
+- Retention: decided for now as 30 days for other people's events; revisit
+  with measurements of how fast the store grows.
 - Migration from the current SwiftData cache: rebuild from relays, or convert
   what can be converted.
 - Which app state crosses devices, and which CRDT each one needs.

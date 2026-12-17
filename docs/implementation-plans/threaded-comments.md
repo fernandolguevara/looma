@@ -260,7 +260,14 @@ This avoids both false `No more replies` states and uncontrolled relay consumpti
 
 ### Cache behavior
 
-- Bootstrap each thread from cached direct children immediately.
+- Bootstrap each thread from cached direct children immediately. The cache is
+  the union of the thread cache (`RThreadEvent`), stored notes (`RTextNote`)
+  and the device's event store (`NostrEventStore`), which holds every verified
+  event the app received anywhere: a reply first seen in the feed or on a
+  profile is already there. The store is asked with the same kind and tag the
+  relay query uses (`replyQuery`), and the focused event falls back to it by
+  id. Thread pages fetched from relays outside the shared connections are
+  written to the store too.
 - Refresh from active relays after presenting cached content.
 - Cache pages by parent event ID with a short freshness timestamp to avoid duplicate fetches when navigating back.
 - Deduplicate optimistic, cached, and relay-confirmed items by event ID.

@@ -224,6 +224,16 @@ protocol ProfileSearchRepositoryProtocol: AnyObject {
   ) -> ProfileSearchRequest
 }
 
+/// How a lookup of one key's profile treats a profile already on the device.
+enum ProfileLookupFreshness {
+  /// The event store's profile answers without asking the relays (cards,
+  /// mentions, lists).
+  case storeFirst
+  /// The event store's profile is shown at once, and the relays are still
+  /// asked for a newer one (opening a profile, searching for a key).
+  case refreshFromRelays
+}
+
 final class NostrProfileSearchRepository: ProfileSearchRepositoryProtocol {
   private let nostrData: NostrData
 
@@ -237,7 +247,51 @@ final class NostrProfileSearchRepository: ProfileSearchRepositoryProtocol {
     limit: Int = 20,
     completion: @escaping ([ProfileSearchProfile]) -> Void
   ) -> ProfileSearchRequest {
-    guard mode.isValid, nostrData.isNetworkEnabled else {
+    search(mode: mode, limit: limit, freshness: .storeFirst, completion: completion)
+  }
+
+  /// A key's profile is read from the event store first (see
+  /// `ProfileLookupFreshness`); a text search always asks the relays.
+  @discardableResult
+  func search(
+    mode: ProfileSearchMode,
+    limit: Int = 20,
+    freshness: ProfileLookupFreshness,
+    completion: @escaping ([ProfileSearchProfile]) -> Void
+  ) -> ProfileSearchRequest {
+    guard mode.isValid else {
+      completion([])
+      return ProfileSearchRequest()
+    }
+    guard case .publicKey(let publicKey) = mode else {
+      return searchRelays(mode: mode, limit: limit, completion: completion)
+    }
+
+    let chain = ProfileSearchChain()
+    let lookup = Task { @MainActor [weak self, nostrData] in
+      let stored = await nostrData.loadStoredProfiles(publicKeys: [publicKey])
+        .compactMap(ProfileSearchProfile.init(event:))
+      guard !Task.isCancelled, let self else { return }
+      if !stored.isEmpty, freshness == .storeFirst {
+        completion(stored)
+        return
+      }
+      chain.continue(with: self.searchRelays(mode: mode, limit: limit) { profiles in
+        completion(profiles.isEmpty ? stored : profiles)
+      })
+    }
+    return ProfileSearchRequest {
+      lookup.cancel()
+      chain.cancel()
+    }
+  }
+
+  private func searchRelays(
+    mode: ProfileSearchMode,
+    limit: Int,
+    completion: @escaping ([ProfileSearchProfile]) -> Void
+  ) -> ProfileSearchRequest {
+    guard nostrData.isNetworkEnabled else {
       completion([])
       return ProfileSearchRequest()
     }
@@ -383,6 +437,32 @@ final class NostrProfileSearchRepository: ProfileSearchRepositoryProtocol {
     } catch {
       print("ProfileSearch cache save failed: \(error)")
     }
+  }
+}
+
+/// The relay request a store lookup hands over to, cancelled with it even
+/// when the cancellation comes first.
+private final class ProfileSearchChain: @unchecked Sendable {
+  private let lock = NSLock()
+  private var isCancelled = false
+  private var request: ProfileSearchRequest?
+
+  func `continue`(with request: ProfileSearchRequest) {
+    let cancelNow: Bool = lock.withLock {
+      guard !isCancelled else { return true }
+      self.request = request
+      return false
+    }
+    if cancelNow { request.cancel() }
+  }
+
+  func cancel() {
+    let request: ProfileSearchRequest? = lock.withLock {
+      isCancelled = true
+      defer { self.request = nil }
+      return self.request
+    }
+    request?.cancel()
   }
 }
 
@@ -596,7 +676,6 @@ final class ProfileMetadataHydrator {
     nostrData: NostrData,
     allowsExternalRelayReads: Bool
   ) {
-    guard nostrData.isNetworkEnabled else { return }
     let missing = Self.publicKeysMissingDisplayMetadata(
       publicKeys,
       modelContainer: nostrData.modelContainer
@@ -644,10 +723,8 @@ final class ProfileMetadataHydrator {
     asksAuthorWriteRelays: Bool = false,
     fallsBackToAuthorWriteRelays: Bool = false
   ) async {
-    guard nostrData.isNetworkEnabled else { return }
-
     let now = Date()
-    let requested = Array(
+    var requested = Array(
       Set(
         publicKeys
           .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
@@ -655,6 +732,19 @@ final class ProfileMetadataHydrator {
       )
       .prefix(ProfileMetadataBatchFetcher.maximumPublicKeys)
     )
+
+    // Profiles already in the event store are shown from there, without the
+    // network. Only an explicit refresh (`force`, or the keys stored on this
+    // device, asked where they publish) still asks the relays for them.
+    let stored = await nostrData.loadStoredProfiles(
+      publicKeys: requested.filter { !inFlightPublicKeys.contains($0) }
+    )
+    let servedFromStore = !force && !asksAuthorWriteRelays
+      ? Set(stored.map { $0.publicKey.lowercased() })
+      : []
+    requested.removeAll { servedFromStore.contains($0) }
+    guard nostrData.isNetworkEnabled else { return }
+    verifyNIP05Identifiers(of: servedFromStore, nostrData: nostrData)
     let canAskAuthorWriteRelays = asksAuthorWriteRelays || fallsBackToAuthorWriteRelays
     let due = requested.filter { publicKey in
       guard !inFlightPublicKeys.contains(publicKey) else { return false }
@@ -700,13 +790,17 @@ final class ProfileMetadataHydrator {
       }
     }
 
-    // Existing cache rows may already contain an identifier. Verification is
-    // deliberately separate from metadata discovery and uses its own bounded
-    // gate, so profile images/names never wait on a well-known endpoint.
-    let dueSet = Set(due)
+    verifyNIP05Identifiers(of: Set(due), nostrData: nostrData)
+  }
+
+  /// Cache rows may already contain an identifier. Verification is
+  /// deliberately separate from metadata discovery and uses its own bounded
+  /// gate, so profile images and names never wait on a well-known endpoint.
+  private func verifyNIP05Identifiers(of publicKeys: Set<String>, nostrData: NostrData) {
+    guard !publicKeys.isEmpty else { return }
     let context = ModelContext(nostrData.modelContainer)
     let descriptor = FetchDescriptor<RUserProfile>(
-      predicate: #Predicate { dueSet.contains($0.publicKey) }
+      predicate: #Predicate { publicKeys.contains($0.publicKey) }
     )
     let verificationTargets = ((try? context.fetch(descriptor)) ?? []).compactMap {
       profile -> (String, String)? in
