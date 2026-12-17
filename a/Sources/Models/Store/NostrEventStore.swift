@@ -210,7 +210,9 @@ final class NostrEventStore: @unchecked Sendable {
       """)
     for tag in event.tags where tag.id.count == 1 {
       guard let value = tag.otherInformation.first else { continue }
-      try insertTag.execute(arguments: [rowID, tag.id, value, kind, pubkey, event.createdAt.timestamp])
+      // Hashtags are compared without case (NIP-24 asks for lowercase).
+      let indexedValue = tag.id == "t" ? value.lowercased() : value
+      try insertTag.execute(arguments: [rowID, tag.id, indexedValue, kind, pubkey, event.createdAt.timestamp])
     }
 
     if kind == 5 {
@@ -278,6 +280,57 @@ final class NostrEventStore: @unchecked Sendable {
   }
 
   // MARK: Reading
+
+  /// Which notes and reposts a feed page may hold. A note or repost matches
+  /// when its author is in `authors`, when it is a repost of someone in
+  /// `repostedAuthors` (its `p` tag, NIP-18), or when it has one of
+  /// `hashtags`; with none of the three, every note and repost matches.
+  struct FeedEventQuery: Equatable, Sendable {
+    var authors: [String]? = nil
+    var repostedAuthors: [String]? = nil
+    var hashtags: [String]? = nil
+    var until: Int
+    var limit: Int
+  }
+
+  /// Notes (kind 1) and reposts (kind 6) for a feed page, newest first, read
+  /// synchronously because feed pages are read during layout like the
+  /// SwiftData cache they replace.
+  func feedEventsNow(_ query: FeedEventQuery) -> [Event] {
+    var alternatives: [String] = []
+    var arguments = StatementArguments([query.until])
+
+    func list(_ count: Int) -> String {
+      Array(repeating: "?", count: count).joined(separator: ",")
+    }
+
+    if let authors = query.authors?.map({ $0.lowercased() }), !authors.isEmpty {
+      alternatives.append("pubkey IN (\(list(authors.count)))")
+      arguments += StatementArguments(authors)
+    }
+    if let reposted = query.repostedAuthors?.map({ $0.lowercased() }), !reposted.isEmpty {
+      alternatives.append("""
+        (kind = 6 AND rowid IN (SELECT event FROM tags WHERE name = 'p' AND value IN (\(list(reposted.count)))))
+        """)
+      arguments += StatementArguments(reposted)
+    }
+    if let hashtags = query.hashtags?.map({ $0.lowercased() }), !hashtags.isEmpty {
+      alternatives.append("rowid IN (SELECT event FROM tags WHERE name = 't' AND value IN (\(list(hashtags.count))))")
+      arguments += StatementArguments(hashtags)
+    }
+    let scoped = query.authors != nil || query.repostedAuthors != nil || query.hashtags != nil
+    // A scope that names no one and nothing selects nothing.
+    guard !scoped || !alternatives.isEmpty else { return [] }
+    let scopeSQL = alternatives.isEmpty ? "" : "AND (" + alternatives.joined(separator: " OR ") + ")"
+    arguments += [query.limit]
+    return (try? writer.read { db in
+      try Self.events(db, sql: """
+        SELECT json FROM events
+        WHERE kind IN (1, 6) AND created_at <= ? \(scopeSQL)
+        ORDER BY created_at DESC, id ASC LIMIT ?
+        """, arguments: arguments)
+    }) ?? []
+  }
 
   /// For a synchronous read during layout or from a cache method. Indexed
   /// lookups take well under a millisecond; anything larger should use the
@@ -353,11 +406,12 @@ final class NostrEventStore: @unchecked Sendable {
       arguments += StatementArguments(kinds)
     }
     for (name, values) in filter.tags.sorted(by: { $0.key < $1.key }) {
+      let indexedValues = name == "t" ? values.map { $0.lowercased() } : values
       conditions.append("""
-        rowid IN (SELECT event FROM tags WHERE name = ? AND value IN (\(list(values))))
+        rowid IN (SELECT event FROM tags WHERE name = ? AND value IN (\(list(indexedValues))))
         """)
       arguments += [name]
-      arguments += StatementArguments(values)
+      arguments += StatementArguments(indexedValues)
     }
     if let since = filter.since {
       conditions.append("created_at >= ?")

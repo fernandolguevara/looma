@@ -279,7 +279,10 @@ Each stage ships on its own and keeps the app working.
    *(Chosen: SQLite through GRDB. `NostrEventStore` receives every event of
    the shared relay connections through `RelayEventIngester`, keeps other
    people's events 30 days, and serves quote, reply-parent and repost lookups
-   and thread caches. Feeds and profiles are next.)*
+   and thread caches. Cached feed pages (Home and profiles) read it,
+   merged with SwiftData rows from the same span of time, and new feed rows
+   are announced by the store, not by SwiftData. Next: stop writing feed rows
+   to SwiftData.)*
 4. **Profiles and lists.** Kind 0, kind 3, relay lists; follow changes merge
    three ways.
 5. **Direct messages.**

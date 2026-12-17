@@ -218,6 +218,35 @@ final class NostrEventStoreTests: XCTestCase {
     XCTAssertEqual(Set(stored.map(\.id)), [note.id, reaction.id])
   }
 
+  @MainActor
+  func testIngesterStoresARepostsSignedNoteAndReportsOnlyWhatItAdded() async throws {
+    final class Reports { var ids: [String] = [] }
+    let store = try store()
+    let note = try event(alice, kind: 1, content: "reposted", at: 100)
+    let repost = try event(bob, kind: 6, tags: [
+      EventTag(id: "e", otherInformation: note.id),
+      EventTag(id: "p", otherInformation: note.publicKey),
+    ], content: String(decoding: try JSONEncoder().encode(note), as: UTF8.self), at: 110)
+
+    let ingester = RelayEventIngester(store: store)
+    let reports = Reports()
+    ingester.observeStoredEvents { reports.ids += $0.map(\.id) }
+    ingester.submit(repost)
+    await ingester.flushNow()
+
+    let stored = try await store.events(matching: StoreFilter())
+    XCTAssertEqual(Set(stored.map(\.id)), [note.id, repost.id], "The embedded note is stored too")
+    XCTAssertEqual(Set(reports.ids), [note.id, repost.id])
+
+    // Another connection delivers the same note: the store already has it.
+    let later = RelayEventIngester(store: store)
+    let laterReports = Reports()
+    later.observeStoredEvents { laterReports.ids += $0.map(\.id) }
+    later.submit(note)
+    await later.flushNow()
+    XCTAssertEqual(laterReports.ids, [])
+  }
+
   func testVerifierRemembersSignaturesButStillChecksTheContent() throws {
     let verifier = NostrEventVerifier()
     let note = try event(alice, kind: 1, content: "signed", at: 100)

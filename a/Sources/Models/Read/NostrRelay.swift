@@ -1034,8 +1034,14 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     if case .text(let text) = frame {
       message = try? RelayMessage(text: text)
     }
-    if case .event(_, let nostrEvent)? = message, !NostrEventVerifier.shared.isValid(nostrEvent) {
-      message = nil
+    if case .event(_, let nostrEvent)? = message {
+      if !NostrEventVerifier.shared.isValid(nostrEvent) {
+        message = nil
+      } else if nostrEvent.kind.integerValue == 6 {
+        // A repost's embedded note is verified here as well, so the main
+        // thread finds its signature already checked.
+        _ = RRepost.embeddedTextNoteEvent(from: nostrEvent)
+      }
     }
     DispatchQueue.main.sync { self.handleDecodedFrame(message, from: socket) }
   }

@@ -16,6 +16,8 @@
 		A0C0DE000000000000000123 /* RelayEventIngester.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE000000000000000122 /* RelayEventIngester.swift */; };
 		A0C0DE000000000000000125 /* NostrEventVerifier.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE000000000000000124 /* NostrEventVerifier.swift */; };
 		A0C0DE000000000000000127 /* AppData.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE000000000000000126 /* AppData.swift */; };
+		A0C0DE00000000000000012B /* FeedStoreReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE00000000000000012A /* FeedStoreReader.swift */; };
+		A0C0DE00000000000000012D /* FeedStoreReaderTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE00000000000000012C /* FeedStoreReaderTests.swift */; };
 		A0C0DE000000000000000129 /* AppDataTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE000000000000000128 /* AppDataTests.swift */; };
 		A0C0DE000000000000000121 /* NostrEventStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE000000000000000120 /* NostrEventStoreTests.swift */; };
 		A0C0DE00000000000000011A /* GRDB in Frameworks */ = {isa = PBXBuildFile; productRef = A0C0DE000000000000000119 /* GRDB */; };
@@ -346,6 +348,8 @@
 		A0C0DE000000000000000122 /* RelayEventIngester.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RelayEventIngester.swift; sourceTree = "<group>"; };
 		A0C0DE000000000000000124 /* NostrEventVerifier.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NostrEventVerifier.swift; sourceTree = "<group>"; };
 		A0C0DE000000000000000126 /* AppData.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppData.swift; sourceTree = "<group>"; };
+		A0C0DE00000000000000012A /* FeedStoreReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FeedStoreReader.swift; sourceTree = "<group>"; };
+		A0C0DE00000000000000012C /* FeedStoreReaderTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FeedStoreReaderTests.swift; sourceTree = "<group>"; };
 		A0C0DE000000000000000128 /* AppDataTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDataTests.swift; sourceTree = "<group>"; };
 		A0C0DE000000000000000120 /* NostrEventStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NostrEventStoreTests.swift; sourceTree = "<group>"; };
 		00B66D102EB80000007FF8F2 /* ProfileSearchTests.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = ProfileSearchTests.swift; sourceTree = "<group>"; };
@@ -701,6 +705,7 @@
 				A0C0DE000000000000000122 /* RelayEventIngester.swift */,
 				A0C0DE000000000000000124 /* NostrEventVerifier.swift */,
 				A0C0DE000000000000000126 /* AppData.swift */,
+				A0C0DE00000000000000012A /* FeedStoreReader.swift */,
 			);
 			path = Store;
 			sourceTree = "<group>";
@@ -1037,6 +1042,7 @@
 				A0C0DE00000000000000011C /* EventStoreBenchmarkTests.swift */,
 				A0C0DE000000000000000120 /* NostrEventStoreTests.swift */,
 				A0C0DE000000000000000128 /* AppDataTests.swift */,
+				A0C0DE00000000000000012C /* FeedStoreReaderTests.swift */,
 				C7A1B2C3D4E5F60718293A42 /* CrewGraphTests.swift */,
 				00B66E102EB90000007FF8F2 /* HomeFeedBackpressureTests.swift */,
 				00B66F102EBA0000007FF8F2 /* LinkPreviewTests.swift */,
@@ -1738,6 +1744,7 @@
 				A0C0DE00000000000000011B /* EventStoreBenchmarkTests.swift in Sources */,
 				A0C0DE000000000000000121 /* NostrEventStoreTests.swift in Sources */,
 				A0C0DE000000000000000129 /* AppDataTests.swift in Sources */,
+				A0C0DE00000000000000012D /* FeedStoreReaderTests.swift in Sources */,
 				C7A1B2C3D4E5F60718293A41 /* CrewGraphTests.swift in Sources */,
 				00B66E112EB90000007FF8F2 /* HomeFeedBackpressureTests.swift in Sources */,
 				00B66F112EBA0000007FF8F2 /* LinkPreviewTests.swift in Sources */,
@@ -1762,6 +1769,7 @@
 				A0C0DE000000000000000123 /* RelayEventIngester.swift in Sources */,
 				A0C0DE000000000000000125 /* NostrEventVerifier.swift in Sources */,
 				A0C0DE000000000000000127 /* AppData.swift in Sources */,
+				A0C0DE00000000000000012B /* FeedStoreReader.swift in Sources */,
 				00B676012EC10000007FF8F2 /* IncrementalListPagination.swift in Sources */,
 				00B672012EBD0000007FF8F2 /* LegalView.swift in Sources */,
 				00B674012EBF0000007FF8F2 /* IdentityFaceMotionCatalog.swift in Sources */,

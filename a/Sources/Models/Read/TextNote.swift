@@ -942,6 +942,34 @@ struct FeedItem: Identifiable, Hashable, Sendable {
     }
   }
 
+  /// This repost row with its note in place of the unresolved reference:
+  /// the same id, time and reposter, so it replaces the row without adding
+  /// a second one. Nil when the row is not waiting for that note.
+  func resolvingRepost(with original: FeedItem) -> FeedItem? {
+    guard let repost,
+      unresolvedRepostReference?.id == original.eventId,
+      original.repost == nil
+    else {
+      return nil
+    }
+    return FeedItem(
+      id: id,
+      eventId: original.eventId,
+      pubkey: original.pubkey,
+      createdAt: createdAt,
+      eventCreatedAt: original.eventCreatedAt,
+      createdAtTimestamp: createdAtTimestamp,
+      content: original.content,
+      tags: original.tags,
+      replyTo: original.replyTo,
+      rootEventId: original.rootEventId,
+      hashtags: original.hashtags,
+      isSensitiveContent: original.isSensitiveContent,
+      sensitiveContentReason: original.sensitiveContentReason,
+      repost: repost
+    )
+  }
+
   init(repostEvent: Event, originalEvent: Event) {
     let originalItem = FeedItem(textNoteEvent: originalEvent)
     let timestamp = Int64(repostEvent.createdAt.timestamp)
@@ -1450,10 +1478,15 @@ extension RRepost {
     )
   }
 
+  /// The note a repost embeds, only when its id and signature verify. The
+  /// reposter writes the content, so an unverified copy could put any words
+  /// in the original author's name; without it the repost stays a reference
+  /// and the note is looked up like any other.
   static func embeddedTextNoteEvent(from repostEvent: Event) -> Event? {
     guard let data = repostEvent.content.data(using: .utf8),
       let event = try? JSONDecoder().decode(Event.self, from: data),
-      event.kind == .textNote
+      event.kind == .textNote,
+      NostrEventVerifier.shared.isValid(event)
     else {
       return nil
     }

@@ -1233,6 +1233,12 @@ private final class NostrOneShotRequest: @unchecked Sendable {
       case .event(let eventSubscriptionID, let event):
         if eventSubscriptionID == subscriptionID, NostrEventVerifier.shared.isValid(event) {
           eventsByID[event.id] = event
+          // What one-shot queries find (outbox pages, lookups, profiles) also
+          // reaches the event store. Follow lists stay out: the Crew graph
+          // reads thousands of them and keeps what it needs itself.
+          if event.kind.integerValue != 3 {
+            RelayEventIngester.shared.submit(event)
+          }
         }
       case .other(let values):
         if values.count >= 2, values[1] == subscriptionID, values[0] == "EOSE" {

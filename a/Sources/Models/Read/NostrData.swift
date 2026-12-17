@@ -279,6 +279,14 @@ final class HomeLiveEventAdmission {
     return makeSnapshot()
   }
 
+  /// Whether the live subscription delivered this event and it is waiting
+  /// behind the new-posts counter.
+  func isPending(_ eventID: String) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return pendingEventIDs.contains(eventID)
+  }
+
   private func makeSnapshot() -> HomeLiveAdmissionSnapshot {
     HomeLiveAdmissionSnapshot(
       state: state,
@@ -338,6 +346,11 @@ class NostrData: ObservableObject {
   private var activeNIP05VerificationKeys = Set<String>()
   private let nip05VerificationGate = NIP05VerificationGate(limit: 3)
   private var textNoteObservers: [UUID: ([PersistedTextNoteSummary]) -> Void] = [:]
+  private var resolvedRepostObservers: [UUID: @MainActor (String, FeedItem) -> Void] = [:]
+  /// Notes and reposts published from this device, oldest first and bounded:
+  /// Home counts them as new posts like those from the live subscription.
+  private var locallyPublishedFeedEventIDs: [String] = []
+  private let maximumLocallyPublishedFeedEvents = 50
   private var activityObservers: [UUID: ([ActivityItem]) -> Void] = [:]
   private var profileObservers: [UUID: () -> Void] = [:]
   private var homeLiveObservers: [UUID: (HomeLiveAdmissionSnapshot) -> Void] = [:]
@@ -1142,6 +1155,9 @@ class NostrData: ObservableObject {
     else {
       return false
     }
+    for observer in resolvedRepostObservers.values {
+      observer(repostEventID, original)
+    }
 
     let context = ModelContext(modelContainer)
     let storedRepostEventID = repostEventID
@@ -1228,6 +1244,8 @@ class NostrData: ObservableObject {
     originalIsSensitiveContent: Bool,
     originalSensitiveContentReason: String
   ) -> Bool {
+    rememberLocallyPublishedFeedEvent(repostEvent.id)
+    RelayEventIngester.shared.submit(repostEvent)
     let context = ModelContext(modelContainer)
     let targetEventID = originalEventID
     var noteDescriptor = FetchDescriptor<RTextNote>(
@@ -1286,6 +1304,8 @@ class NostrData: ObservableObject {
   @MainActor
   @discardableResult
   func persistPublishedGenericRepost(_ repostEvent: Event) -> Bool {
+    rememberLocallyPublishedFeedEvent(repostEvent.id)
+    RelayEventIngester.shared.submit(repostEvent)
     let context = ModelContext(modelContainer)
 
     do {
@@ -1309,6 +1329,7 @@ class NostrData: ObservableObject {
   @MainActor
   @discardableResult
   func persistPublishedReaction(_ event: Event) -> Bool {
+    RelayEventIngester.shared.submit(event)
     let context = ModelContext(modelContainer)
     let eventID = event.id
     var descriptor = FetchDescriptor<RReaction>(
@@ -1910,6 +1931,35 @@ class NostrData: ObservableObject {
     textNoteObservers.removeValue(forKey: id)
   }
 
+  /// Hears about each repost whose note a visible row looked up, with that
+  /// note, so the row can be completed in place wherever it was read from.
+  @discardableResult
+  func observeResolvedReposts(
+    _ observer: @escaping @MainActor (_ repostEventID: String, _ original: FeedItem) -> Void
+  ) -> UUID {
+    let id = UUID()
+    resolvedRepostObservers[id] = observer
+    return id
+  }
+
+  func removeResolvedRepostObserver(_ id: UUID) {
+    resolvedRepostObservers.removeValue(forKey: id)
+  }
+
+  /// Whether a feed event the store just added is new to Home: delivered by
+  /// the live subscription and waiting behind the counter, or published here.
+  func isLiveFeedEvent(_ eventID: String) -> Bool {
+    homeLiveAdmission.isPending(eventID) || locallyPublishedFeedEventIDs.contains(eventID)
+  }
+
+  private func rememberLocallyPublishedFeedEvent(_ eventID: String) {
+    guard !locallyPublishedFeedEventIDs.contains(eventID) else { return }
+    locallyPublishedFeedEventIDs.append(eventID)
+    if locallyPublishedFeedEventIDs.count > maximumLocallyPublishedFeedEvents {
+      locallyPublishedFeedEventIDs.removeFirst()
+    }
+  }
+
   @discardableResult
   func observePersistedActivityItems(
     _ observer: @escaping ([ActivityItem]) -> Void
@@ -2013,6 +2063,10 @@ class NostrData: ObservableObject {
   @MainActor
   @discardableResult
   func persistPublishedTextNote(_ event: Event) -> Bool {
+    // A relay accepted it: the feed reads it from the event store at once,
+    // without waiting for a relay to echo it back.
+    rememberLocallyPublishedFeedEvent(event.id)
+    RelayEventIngester.shared.submit(event)
     let context = ModelContext(modelContainer)
     let eventID = event.id
     var noteDescriptor = FetchDescriptor<RTextNote>(
@@ -2066,6 +2120,7 @@ class NostrData: ObservableObject {
   @MainActor
   @discardableResult
   func persistPublishedProfileMetadata(_ event: Event) -> Bool {
+    RelayEventIngester.shared.submit(event)
     guard let publishedProfile = RUserProfile.create(with: event) else {
       return false
     }

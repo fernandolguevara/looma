@@ -12,6 +12,12 @@ import NostrKit
 /// first. Ids seen recently are skipped at once, because the same event
 /// usually arrives from several relays; the store also skips ids it already
 /// has before verifying anything.
+///
+/// Batches are written one after another, in the order they were taken, and
+/// a repost's embedded note is stored with it when its signature verifies.
+/// Observers hear, on the main thread, about the events each write actually
+/// added: that is how the feed learns about new rows without reading
+/// SwiftData.
 final class RelayEventIngester: @unchecked Sendable {
   static let shared = RelayEventIngester(store: .shared)
 
@@ -26,6 +32,9 @@ final class RelayEventIngester: @unchecked Sendable {
   private var recentIDs = Set<String>()
   private var recentOrder: [String] = []
   private var isFlushScheduled = false
+  /// The last write in the chain; each write waits for the one before it.
+  private var lastWrite: Task<Void, Never>?
+  private var observers: [UUID: @MainActor ([Event]) -> Void] = [:]
 
   init(store: NostrEventStore) {
     self.store = store
@@ -56,12 +65,28 @@ final class RelayEventIngester: @unchecked Sendable {
     }
   }
 
-  /// Writes whatever is waiting now. Returns once the store has it, which is
-  /// what tests and a scene going to the background need.
+  /// Writes whatever is waiting now and returns once the store holds it and
+  /// every batch taken before it. Reads that must see what the relays already
+  /// delivered (the posts the new-posts counter promised) wait for this.
   func flushNow() async {
-    let batch = takePending()
-    guard !batch.isEmpty else { return }
-    _ = try? await store.insert(batch)
+    await enqueueWrite(takePending())?.value
+  }
+
+  /// Calls `observer` on the main thread with the events each write added
+  /// to the store, in the order they were written.
+  @discardableResult
+  func observeStoredEvents(_ observer: @escaping @MainActor ([Event]) -> Void) -> UUID {
+    let id = UUID()
+    lock.lock()
+    observers[id] = observer
+    lock.unlock()
+    return id
+  }
+
+  func removeObserver(_ id: UUID) {
+    lock.lock()
+    observers.removeValue(forKey: id)
+    lock.unlock()
   }
 
   private func takePending() -> [Event] {
@@ -74,14 +99,47 @@ final class RelayEventIngester: @unchecked Sendable {
   }
 
   private func flush() {
-    let batch = takePending()
-    guard !batch.isEmpty else { return }
+    enqueueWrite(takePending())
+  }
+
+  /// Chains a write after the previous one and returns it; with nothing to
+  /// write it returns the previous write, so waiting on it is still a barrier.
+  @discardableResult
+  private func enqueueWrite(_ batch: [Event]) -> Task<Void, Never>? {
+    lock.lock()
+    defer { lock.unlock() }
+    guard !batch.isEmpty else { return lastWrite }
+    let previous = lastWrite
     let store = store
-    Task.detached(priority: .utility) {
+    let write = Task.detached(priority: .utility) { [weak self] in
+      await previous?.value
+      let events = Self.withEmbeddedNotes(batch)
       do {
-        try await store.insert(batch)
+        let storedIDs = Set(try await store.insert(events))
+        guard !storedIDs.isEmpty else { return }
+        await self?.notify(events.filter { storedIDs.contains($0.id) })
       } catch {
-        print("[EventStore] Could not store \(batch.count) relay events: \(error)")
+        print("[EventStore] Could not store \(events.count) relay events: \(error)")
+      }
+    }
+    lastWrite = write
+    return write
+  }
+
+  /// The batch plus the notes its reposts embed with a valid signature, so a
+  /// reposted note is on the device even when no relay sent it on its own.
+  private static func withEmbeddedNotes(_ batch: [Event]) -> [Event] {
+    batch + batch.compactMap {
+      $0.kind.integerValue == 6 ? RRepost.embeddedTextNoteEvent(from: $0) : nil
+    }
+  }
+
+  private func notify(_ events: [Event]) async {
+    let observers = lock.withLock { Array(self.observers.values) }
+    guard !observers.isEmpty, !events.isEmpty else { return }
+    await MainActor.run {
+      for observer in observers {
+        observer(events)
       }
     }
   }

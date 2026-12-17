@@ -59,8 +59,31 @@
   id recomputed, so a changed copy is rejected.
 - Every event a shared relay connection receives is also submitted to
   `RelayEventIngester`, which writes it to the event store in batches (200
-  events or 0.3 s) off the main thread. The store skips ids it already holds
-  and keeps only events that verify.
+  events or 0.3 s) off the main thread. Batches are written in order, one
+  after another; the store skips ids it already holds and keeps only events
+  that verify. A repost's embedded note is stored with it when its
+  signature verifies.
+- A repost's embedded note is used only when its id and signature verify
+  (`RRepost.embeddedTextNoteEvent`); the relay connection checks it off the
+  main thread with the repost. Otherwise the repost stays a reference and the
+  note is read from the store or looked up, wherever the row comes from.
+- A cached feed page (`HomeFeedController.cachedItems`) reads verified notes
+  and reposts from the event store (`FeedStoreReader`), narrowed in SQL by
+  author, reposted author (`p` tag) and hashtag, and merges them by id with
+  SwiftData rows from the same span of time; the store's copy wins and both
+  are judged by the same scope rules. When the store fills the page,
+  SwiftData is read only between the page's oldest row and its cutoff, so a
+  row only SwiftData holds is never skipped; otherwise SwiftData also
+  supplies history from before the store existed.
+- New feed rows come from the store, not from SwiftData: the controller
+  observes what each ingester write added. An event newer than the top row
+  joins the new-posts counter when the live subscription delivered it (it is
+  waiting in `HomeLiveEventAdmission`) or it was published on this device;
+  events from older pages and lookups are only read by later pages. An empty
+  feed reloads its cached page when a row it shows is stored. A repost row
+  shown as a reference is completed in place when its card finds the note
+  (`NostrData.observeResolvedReposts`), whichever source the row came from.
+- Hashtags (`t` tags) are stored lowercased and matched without case.
 - The event store keeps other people's events for 30 days
   (`NostrEventStore.retention`). Pruning runs at most once a day when the app
   becomes active, never removes events by a stored key, replaceable or
@@ -85,8 +108,9 @@
   confirming kind-3 event ID is version metadata, not storage identity, because
   one contact-list event can include multiple accounts stored on the same device.
 - The new-posts counter promises posts that are already cached. Tapping it
-  merges those cached posts with the latest relay page, so they show even when
-  the relays answer slowly or not at all. A refresh that returns nothing while
+  waits until the ingester has written everything the relays delivered, then
+  merges those posts with the latest relay page, so they show even when the
+  relays answer slowly or not at all. A refresh that returns nothing while
   posts were promised keeps the counter and reports the failure.
 - A relay's retry budget refills only after its connection has carried traffic
   (a received frame or an answered ping). A socket that opens and then fails on

@@ -1,4 +1,5 @@
 import Foundation
+import GRDB
 import NostrKit
 import SwiftData
 import SwiftUI
@@ -7,6 +8,9 @@ import XCTest
 @testable import a
 
 final class HomeFeedBackpressureTests: XCTestCase {
+  /// Cache tests read SwiftData rows only, never the app's shared event store.
+  private let emptyStore = try! NostrEventStore(writer: DatabaseQueue())
+
   func testAuthorOutboxAppliesToCrewAlwaysAndToProfilesOnlyWhenExternalReadsAreAllowed() {
     let alice = String(repeating: "a", count: 64)
     let bob = String(repeating: "b", count: 64)
@@ -515,7 +519,8 @@ final class HomeFeedBackpressureTests: XCTestCase {
       scope: .global,
       through: now,
       limit: 12,
-      fetchLimit: 96
+      fetchLimit: 96,
+      store: emptyStore
     )
 
     XCTAssertEqual(items.map(\.id), ["root"])
@@ -552,7 +557,8 @@ final class HomeFeedBackpressureTests: XCTestCase {
     let items = HomeFeedController.cachedItems(
       in: container,
       scope: .global,
-      ids: ["waiting", "waiting-reply", "missing"]
+      ids: ["waiting", "waiting-reply", "missing"],
+      store: emptyStore
     )
 
     XCTAssertEqual(items.map(\.id), ["waiting"])
@@ -592,14 +598,16 @@ final class HomeFeedBackpressureTests: XCTestCase {
       scope: .profile(pubkey: publicKey),
       through: Date().addingTimeInterval(1),
       limit: 12,
-      fetchLimit: 96
+      fetchLimit: 96,
+      store: emptyStore
     )
     let globalItems = HomeFeedController.cachedItems(
       in: container,
       scope: .global,
       through: Date().addingTimeInterval(1),
       limit: 12,
-      fetchLimit: 96
+      fetchLimit: 96,
+      store: emptyStore
     )
 
     XCTAssertEqual(profileItems.map(\.id), ["profile-reply"])
@@ -641,7 +649,8 @@ final class HomeFeedBackpressureTests: XCTestCase {
       scope: .profile(pubkey: targetPublicKey),
       through: now,
       limit: 12,
-      fetchLimit: 288
+      fetchLimit: 288,
+      store: emptyStore
     )
 
     XCTAssertEqual(items.map(\.id), ["target-note"])
@@ -679,7 +688,8 @@ final class HomeFeedBackpressureTests: XCTestCase {
       scope: .global,
       through: now,
       limit: 12,
-      fetchLimit: 96
+      fetchLimit: 96,
+      store: emptyStore
     )
 
     XCTAssertEqual(items.map(\.id), ["human-note"])
@@ -1951,6 +1961,19 @@ final class HomeFeedBackpressureTests: XCTestCase {
 
   private func item(_ id: String, at timestamp: Int64) -> FeedItem {
     feedItem(id, at: timestamp)
+  }
+
+  func testAdmissionKnowsWhichLiveEventsWaitBehindTheCounter() {
+    let admission = HomeLiveEventAdmission()
+    _ = admission.reset(collecting: true)
+    _ = admission.admit(eventID: "live", createdAt: 100, item: nil)
+
+    XCTAssertTrue(admission.isPending("live"))
+    XCTAssertFalse(admission.isPending("from-a-page"))
+
+    _ = admission.beginRefresh()
+    _ = admission.completeRefresh(pageItems: [feedItem("live", at: 100)], newestCursor: 100)
+    XCTAssertFalse(admission.isPending("live"), "Shown by the refresh, no longer waiting")
   }
 
   private func feedItem(
