@@ -350,6 +350,10 @@ These are ownership budgets, not arbitrary timers. Each owner must expose its cu
 - Decode avatars to their rendered pixel size.
 - Allow a larger screen-sized decode only after opening fullscreen.
 - Configure an explicit Kingfisher memory cost limit and expiration.
+  *(Done in `ImageCachePolicy`: memory 32 MB, 100 images and 5 minutes for
+  Kingfisher and SDWebImage; disk 300 MB for still images and 150 MB for
+  animated ones, both expiring after 7 days. Images never go in the event
+  store, which keeps only the events that name them.)*
 - Configure equivalent SDWebImage thumbnail contexts for animated media.
 - Keep disk caching, but never retain both full original and downsampled images in memory for feed display.
 - Cancel decode/download when a card disappears.
