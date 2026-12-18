@@ -145,7 +145,8 @@ private struct VideoReelPages: View {
     let upper = min(items.count, index + Self.supplementWindow + 1)
     supplementStore.update(
       items: items[lower..<upper].map(\.item),
-      selectedPublicKeyHex: keyManager.selectedPublicKeyHex
+      selectedPublicKeyHex: keyManager.selectedPublicKeyHex,
+      allowsExternalRelayReads: !keyManager.requiresAuthenticationForExternalRelayReads
     )
   }
 

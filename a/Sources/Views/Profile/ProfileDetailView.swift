@@ -44,6 +44,12 @@ struct ProfileDetailView: View {
   /// over to another account or another profile.
   @State private var externalRelayApprovalPublicKey: String?
   @State private var isAuthorizingExternalRelay = false
+  @State private var followedBySummary: ProfileFollowedBySummary?
+  @State private var followedByKeys: [String] = []
+  @State private var showFollowedBySheet = false
+  @State private var pendingFollowedByProfile: String?
+  @State private var followedByRefreshToken = 0
+  @State private var profileObserverID: UUID?
   @StateObject private var profileFeedController = HomeFeedController()
   @StateObject private var supplementStore = FeedEventSupplementStore()
   @StateObject private var eventPresenter = FeedEventPresenter()
@@ -155,7 +161,7 @@ struct ProfileDetailView: View {
     .observingFollowing(of: currentUserPublicKey, into: $viewerFollowing)
 
     // FETCH
-    .task(id: publicKey) {
+    .task(id: "\(publicKey)|\(nostrData.localDataEpoch)") {
       profileFeedController.configure(
         nostrData: nostrData,
         allowsExternalRelayReads: externalRelayReadsAllowed
@@ -167,6 +173,11 @@ struct ProfileDetailView: View {
         bootstrapImmediately: false
       )
       refreshDisplayedProfileMetadata()
+      ProfileMetadataHydrator.shared.requestMissingProfiles(
+        publicKeys: [publicKey],
+        nostrData: nostrData,
+        allowsExternalRelayReads: externalRelayReadsAllowed || isCurrentUserProfile
+      )
       nostrData.fetchContactList(forPublicKey: publicKey)
       if let currentUserPublicKey {
         nostrData.fetchContactList(forPublicKey: currentUserPublicKey)
@@ -191,9 +202,22 @@ struct ProfileDetailView: View {
         loadOlderProfilePosts()
       }
     }
+    .task(id: followedByTaskID) {
+      await refreshFollowedBySummary()
+    }
+    .onReceive(NotificationCenter.default.publisher(for: .crewSourceChanged)) { _ in
+      followedByRefreshToken += 1
+    }
     .onAppear {
       isProfileVisible = true
       profileFeedController.setViewportActive(true)
+      if profileObserverID == nil {
+        profileObserverID = nostrData.observePersistedProfiles {
+          Task { @MainActor in
+            followedByRefreshToken += 1
+          }
+        }
+      }
     }
     .onDisappear {
       isProfileVisible = false
@@ -201,6 +225,20 @@ struct ProfileDetailView: View {
       profileFeedController.setViewportActive(false)
       profileMetadataRequest?.cancel()
       profileMetadataRequest = nil
+      if let profileObserverID {
+        nostrData.removePersistedProfileObserver(profileObserverID)
+        self.profileObserverID = nil
+      }
+    }
+    .sheet(isPresented: $showFollowedBySheet, onDismiss: openPendingFollowedByProfile) {
+      ProfileFollowedBySheet(
+        keys: followedByKeys,
+        onOpenProfile: { selectedKey in
+          pendingFollowedByProfile = selectedKey
+          showFollowedBySheet = false
+        }
+      )
+      .environmentObject(nostrData)
     }
     .sheet(isPresented: $showKeyGenerator) {
       NavigationStack {
@@ -401,6 +439,7 @@ struct ProfileDetailView: View {
             username: state.username,
             avatarUrl: state.avatarURL,
             bannerUrl: state.bannerURL,
+            followedBy: state.followedBy,
             publicKey: publicKey
           )
           profileFeedPicker
@@ -525,6 +564,12 @@ struct ProfileDetailView: View {
   private func refreshProfile() {
     pullRefresh.refresh {
       refreshDisplayedProfileMetadata()
+      await ProfileMetadataHydrator.shared.hydrate(
+        publicKeys: [publicKey],
+        nostrData: nostrData,
+        force: true,
+        asksAuthorWriteRelays: externalRelayReadsAllowed || isCurrentUserProfile
+      )
       nostrData.fetchContactList(forPublicKey: publicKey, force: true, rescanFollowers: true)
       await profileFeedController.refreshScopedLatest()
       refreshFeedSupplements()
@@ -545,11 +590,13 @@ struct ProfileDetailView: View {
       isFollowingLoading: contactList?.hasResolvedFollowing != true,
       isFollowersLoading: contactList?.hasResolvedFollowers != true,
       isFollowersCountPartial: contactList?.isFollowersCountPartial ?? false,
+      isCountingFollowers: nostrData.followerScanActivity.isScanning(publicKey),
       isFollowing: isFollowing,
       isFollowedByViewedProfile: isFollowedByViewedProfile,
       isPublishingFollow: isPublishingFollow,
       isCurrentUserProfile: isCurrentUserProfile,
       canSign: keyManager.selectedPrivateKeyHex != nil,
+      followedBy: followedBySummary,
       selectedFeedFilter: selectedFeedFilter,
       externalRelayApproval: externalRelayApproval
     )
@@ -655,7 +702,8 @@ struct ProfileDetailView: View {
   private func refreshFeedSupplements() {
     supplementStore.update(
       items: profileFeedController.visibleItems,
-      selectedPublicKeyHex: currentUserPublicKey
+      selectedPublicKeyHex: currentUserPublicKey,
+      allowsExternalRelayReads: !keyManager.requiresAuthenticationForExternalRelayReads
     )
   }
 
@@ -666,6 +714,7 @@ struct ProfileDetailView: View {
     username: String,
     avatarUrl: URL?,
     bannerUrl: URL?,
+    followedBy: ProfileFollowedBySummary?,
     publicKey: String
   ) -> some View {
     VStack(alignment: .leading, spacing: 0) {
@@ -679,6 +728,7 @@ struct ProfileDetailView: View {
         username: username,
         avatarUrl: avatarUrl,
         hasBanner: bannerUrl != nil,
+        followedBy: followedBy,
         publicKey: publicKey
       )
     }
@@ -689,6 +739,7 @@ struct ProfileDetailView: View {
     username: String,
     avatarUrl: URL?,
     hasBanner: Bool,
+    followedBy: ProfileFollowedBySummary?,
     publicKey: String
   ) -> some View {
     VStack(alignment: .leading, spacing: 18) {
@@ -718,7 +769,15 @@ struct ProfileDetailView: View {
       }
 
       profileStatsRow
-      profileActionSection
+
+      VStack(alignment: .leading, spacing: 12) {
+        if let followedBy {
+          ProfileFollowedByRow(summary: followedBy) {
+            showFollowedBySheet = true
+          }
+        }
+        profileActionSection
+      }
     }
     .padding(.horizontal, 16)
     .padding(.top, hasBanner ? 18 : 12)
@@ -757,6 +816,10 @@ struct ProfileDetailView: View {
     let isFollowingLoading = contactList?.hasResolvedFollowing != true
     let isFollowersLoading = contactList?.hasResolvedFollowers != true
     let isFollowersCountPartial = contactList?.isFollowersCountPartial ?? false
+    // "N+" shimmers while the scan that is still finding followers runs; a
+    // lower bound left without a scan (no network) stays still.
+    let isCountingFollowers = isFollowersCountPartial
+      && nostrData.followerScanActivity.isScanning(publicKey)
 
     HStack(spacing: 6) {
       Button {
@@ -765,13 +828,10 @@ struct ProfileDetailView: View {
         }
       } label: {
         if isFollowersLoading {
-          HStack(spacing: 4) {
-            ProgressView()
-              .controlSize(.mini)
-            Text("followers")
-          }
-          .accessibilityElement(children: .combine)
-          .accessibilityLabel("Loading followers")
+          // The word shimmers while the count loads, in place of a spinner.
+          Text("followers")
+            .skeletonShimmer()
+            .accessibilityLabel("Loading followers")
         } else {
           // A scan still in progress only proves a lower bound, so the count
           // reads "87+" until it completes instead of looking final.
@@ -780,6 +840,8 @@ struct ProfileDetailView: View {
             for: isFollowersCountPartial ? max(followedByCount, 2) : followedByCount
           )
           Text("\(followedByCount.compactFormatted)\(marker) \(label)")
+            .skeletonShimmer(isActive: isCountingFollowers)
+            .accessibilityValue(isCountingFollowers ? "Still counting" : "")
         }
       }
       .disabled(isFollowersLoading || followedByCount == 0)
@@ -792,13 +854,9 @@ struct ProfileDetailView: View {
         }
       } label: {
         if isFollowingLoading {
-          HStack(spacing: 4) {
-            ProgressView()
-              .controlSize(.mini)
-            Text("following")
-          }
-          .accessibilityElement(children: .combine)
-          .accessibilityLabel("Loading following")
+          Text("following")
+            .skeletonShimmer()
+            .accessibilityLabel("Loading following")
         } else {
           Text("\(followingCount.compactFormatted) following")
         }
@@ -812,6 +870,57 @@ struct ProfileDetailView: View {
 
   private static func followersLabel(for count: Int) -> String {
     count == 1 ? "follower" : "followers"
+  }
+
+  private func openPendingFollowedByProfile() {
+    guard let publicKey = pendingFollowedByProfile else { return }
+    pendingFollowedByProfile = nil
+    navigation.push(.profile(publicKey: publicKey))
+  }
+
+  private var followedByTaskID: String {
+    let viewer = currentUserPublicKey ?? ""
+    let followingCount = currentViewerFollowing?.publicKeySet.count ?? 0
+    let followerCount = contactList?.effectiveFollowedByPublicKeys.count ?? 0
+    return "\(publicKey)|\(viewer)|\(followingCount)|\(followerCount)|\(nostrData.localDataEpoch)|\(followedByRefreshToken)"
+  }
+
+  @MainActor
+  private func refreshFollowedBySummary() async {
+    guard !isCurrentUserProfile,
+      let viewerPublicKey = currentUserPublicKey,
+      let viewerFollowingKeys = currentViewerFollowing?.publicKeySet,
+      !viewerFollowingKeys.isEmpty
+    else {
+      followedBySummary = nil
+      followedByKeys = []
+      return
+    }
+
+    let target = publicKey.lowercased()
+    let followerKeys = contactList?.effectiveFollowedByPublicKeys ?? []
+    let blockedKeys = contentSafety.blockedPublicKeys
+    let container = nostrData.modelContainer
+
+    let result = await ProfileFollowedByPolicy.load(
+      targetPublicKey: target,
+      viewerPublicKey: viewerPublicKey,
+      viewerFollowingKeys: viewerFollowingKeys,
+      profileFollowerKeys: followerKeys,
+      blockedKeys: blockedKeys,
+      modelContainer: container
+    )
+    guard !Task.isCancelled else { return }
+
+    followedBySummary = result.summary
+    followedByKeys = result.allKeys
+    if !result.missingMetadataKeys.isEmpty {
+      ProfileMetadataHydrator.shared.requestMissingProfiles(
+        publicKeys: Array(result.missingMetadataKeys.prefix(12)),
+        nostrData: nostrData,
+        allowsExternalRelayReads: !keyManager.requiresAuthenticationForExternalRelayReads
+      )
+    }
   }
 
   private func updatePrincipalOpacity(offset: CGFloat) {
@@ -1108,13 +1217,319 @@ private struct ProfileHeaderState: Equatable {
   let isFollowingLoading: Bool
   let isFollowersLoading: Bool
   let isFollowersCountPartial: Bool
+  /// A followers scan of this profile is running.
+  let isCountingFollowers: Bool
   let isFollowing: Bool
   let isFollowedByViewedProfile: Bool
   let isPublishingFollow: Bool
   let isCurrentUserProfile: Bool
   let canSign: Bool
+  let followedBy: ProfileFollowedBySummary?
   let selectedFeedFilter: ProfileFeedFilter
   let externalRelayApproval: ProfileExternalRelayApproval?
+}
+
+struct ProfileFollowedByPerson: Equatable, Identifiable, Sendable {
+  let publicKey: String
+  let displayName: String
+  let avatarURL: URL?
+  let hasDisplayMetadata: Bool
+
+  var id: String { publicKey }
+}
+
+struct ProfileFollowedByTextParts: Equatable, Sendable {
+  let firstName: String
+  let secondName: String?
+  let othersCount: Int
+}
+
+struct ProfileFollowedBySummary: Equatable, Sendable {
+  static let maxPreviewAvatars = 3
+
+  let people: [ProfileFollowedByPerson]
+  let totalCount: Int
+
+  var textParts: ProfileFollowedByTextParts {
+    guard let first = people.first else {
+      return ProfileFollowedByTextParts(firstName: "", secondName: nil, othersCount: 0)
+    }
+    let second = people.count >= 2 ? people[1].displayName : nil
+    let othersCount = second == nil ? 0 : max(0, totalCount - 2)
+    return ProfileFollowedByTextParts(
+      firstName: first.displayName,
+      secondName: second,
+      othersCount: othersCount
+    )
+  }
+
+  var accessibilityText: String {
+    let parts = textParts
+    guard !parts.firstName.isEmpty else { return "" }
+    guard let secondName = parts.secondName else {
+      return "Followed by \(parts.firstName)"
+    }
+    if parts.othersCount > 0 {
+      let othersLabel = parts.othersCount == 1
+        ? "1 other"
+        : "\(parts.othersCount.compactFormatted) others"
+      return "Followed by \(parts.firstName), \(secondName) and \(othersLabel)"
+    }
+    return "Followed by \(parts.firstName) and \(secondName)"
+  }
+}
+
+enum ProfileFollowedByPolicy {
+  struct Snapshot: Equatable, Sendable {
+    let name: String
+    let avatarURL: URL?
+    let hasDisplayMetadata: Bool
+  }
+
+  struct Result: Equatable, Sendable {
+    let summary: ProfileFollowedBySummary?
+    let allKeys: [String]
+    let missingMetadataKeys: [String]
+  }
+
+  static func makeSummary(
+    targetPublicKey: String,
+    viewerPublicKey: String?,
+    viewerFollowingKeys: Set<String>,
+    profileFollowerKeys: [String],
+    storedFollowingMutualKeys: [String],
+    blockedKeys: Set<String>,
+    profilesByPublicKey: [String: Snapshot]
+  ) -> Result {
+    let target = targetPublicKey.lowercased()
+    guard let viewer = viewerPublicKey?.lowercased(),
+      viewer != target,
+      !viewerFollowingKeys.isEmpty
+    else {
+      return Result(summary: nil, allKeys: [], missingMetadataKeys: [])
+    }
+
+    let normalizedFollowing = Set(viewerFollowingKeys.map { $0.lowercased() })
+    let normalizedBlocked = Set(blockedKeys.map { $0.lowercased() })
+    var mutualKeys = Set(profileFollowerKeys.map { $0.lowercased() })
+      .union(storedFollowingMutualKeys.map { $0.lowercased() })
+      .intersection(normalizedFollowing)
+    mutualKeys.remove(target)
+    mutualKeys.remove(viewer)
+    mutualKeys.subtract(normalizedBlocked)
+
+    guard !mutualKeys.isEmpty else {
+      return Result(summary: nil, allKeys: [], missingMetadataKeys: [])
+    }
+
+    let people: [ProfileFollowedByPerson] = mutualKeys.map { key in
+      let snapshot = profilesByPublicKey[key]
+      let rawName = snapshot?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+      let hasValidName = rawName.isValidName()
+      let displayName = hasValidName
+        ? rawName
+        : (bech32_pubkey(key)?.accordionString(index: 8) ?? key.accordionString(index: 8))
+      return ProfileFollowedByPerson(
+        publicKey: key,
+        displayName: displayName,
+        avatarURL: snapshot?.avatarURL,
+        hasDisplayMetadata: snapshot?.hasDisplayMetadata ?? false
+      )
+    }
+
+    let sorted = people.sorted { lhs, rhs in
+      let lhsRank = rank(for: lhs)
+      let rhsRank = rank(for: rhs)
+      if lhsRank != rhsRank { return lhsRank > rhsRank }
+      let nameOrder = lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName)
+      if nameOrder != .orderedSame { return nameOrder == .orderedAscending }
+      return lhs.publicKey < rhs.publicKey
+    }
+
+    let previewPeople = Array(sorted.prefix(ProfileFollowedBySummary.maxPreviewAvatars))
+    let missing = sorted.filter { !$0.hasDisplayMetadata }.map(\.publicKey)
+    return Result(
+      summary: ProfileFollowedBySummary(people: previewPeople, totalCount: sorted.count),
+      allKeys: sorted.map(\.publicKey),
+      missingMetadataKeys: missing
+    )
+  }
+
+  private static func rank(for person: ProfileFollowedByPerson) -> Int {
+    if person.hasDisplayMetadata && person.avatarURL != nil { return 2 }
+    if person.hasDisplayMetadata { return 1 }
+    return 0
+  }
+
+  static func load(
+    targetPublicKey: String,
+    viewerPublicKey: String,
+    viewerFollowingKeys: Set<String>,
+    profileFollowerKeys: [String],
+    blockedKeys: Set<String>,
+    modelContainer: ModelContainer
+  ) async -> Result {
+    await Task.detached(priority: .userInitiated) {
+      let target = targetPublicKey.lowercased()
+      let normalizedFollowing = Array(Set(viewerFollowingKeys.map { $0.lowercased() }))
+      let context = ModelContext(modelContainer)
+
+      var storedMutuals: [String] = []
+      if !normalizedFollowing.isEmpty {
+        let contactDescriptor = FetchDescriptor<RContactList>(
+          predicate: #Predicate { normalizedFollowing.contains($0.publicKey) }
+        )
+        let contactLists = (try? context.fetch(contactDescriptor)) ?? []
+        storedMutuals = contactLists.compactMap { list in
+          list.isFollowing(target) ? list.publicKey : nil
+        }
+      }
+
+      let candidateKeys = Set(profileFollowerKeys.map { $0.lowercased() })
+        .union(storedMutuals.map { $0.lowercased() })
+        .intersection(normalizedFollowing)
+      var snapshots: [String: Snapshot] = [:]
+      if !candidateKeys.isEmpty {
+        let profileDescriptor = FetchDescriptor<RUserProfile>(
+          predicate: #Predicate { candidateKeys.contains($0.publicKey) }
+        )
+        let profiles = (try? context.fetch(profileDescriptor)) ?? []
+        for profile in profiles {
+          snapshots[profile.publicKey.lowercased()] = Snapshot(
+            name: profile.name,
+            avatarURL: profile.avatarUrl,
+            hasDisplayMetadata: profile.hasFeedDisplayMetadata
+          )
+        }
+      }
+
+      return makeSummary(
+        targetPublicKey: target,
+        viewerPublicKey: viewerPublicKey,
+        viewerFollowingKeys: Set(normalizedFollowing),
+        profileFollowerKeys: profileFollowerKeys,
+        storedFollowingMutualKeys: storedMutuals,
+        blockedKeys: blockedKeys,
+        profilesByPublicKey: snapshots
+      )
+    }.value
+  }
+}
+
+private struct ProfileFollowedByRow: View {
+  private static let avatarSize: CGFloat = 26
+
+  let summary: ProfileFollowedBySummary
+  let action: () -> Void
+
+  var body: some View {
+    Button(action: action) {
+      HStack(spacing: 10) {
+        HStack(spacing: -8) {
+          ForEach(Array(summary.people.enumerated()), id: \.element.id) { index, person in
+            AvatarView(
+              publicKey: person.publicKey,
+              url: person.avatarURL,
+              size: Self.avatarSize,
+              animatesFallbackEyes: false
+            )
+            .overlay(Circle().stroke(Color(uiColor: .systemBackground), lineWidth: 2))
+            .zIndex(Double(summary.people.count - index))
+          }
+        }
+
+        followedByText
+          .font(.footnote)
+          .lineLimit(2)
+          .multilineTextAlignment(.leading)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel(summary.accessibilityText)
+    .accessibilityHint("Shows followers you follow")
+  }
+
+  private var followedByText: Text {
+    let parts = summary.textParts
+    let first = highlightedLabel(parts.firstName)
+    guard let secondName = parts.secondName else {
+      return Text("Followed by \(first)").foregroundStyle(.secondary)
+    }
+    let second = highlightedLabel(secondName)
+    if parts.othersCount > 0 {
+      let othersLabel = parts.othersCount == 1
+        ? "1 other"
+        : "\(parts.othersCount.compactFormatted) others"
+      let others = highlightedLabel(othersLabel)
+      return Text("Followed by \(first), \(second) and \(others)").foregroundStyle(.secondary)
+    }
+    return Text("Followed by \(first) and \(second)").foregroundStyle(.secondary)
+  }
+
+  private func highlightedLabel(_ value: String) -> Text {
+    Text(value)
+      .fontWeight(.semibold)
+      .foregroundStyle(.primary)
+  }
+}
+
+private struct ProfileFollowedBySheet: View {
+  let keys: [String]
+  let onOpenProfile: (String) -> Void
+
+  @EnvironmentObject private var nostrData: NostrData
+  @Environment(\.dismiss) private var dismiss
+  @Query private var profiles: [RUserProfile]
+
+  init(keys: [String], onOpenProfile: @escaping (String) -> Void) {
+    self.keys = keys
+    self.onOpenProfile = onOpenProfile
+    let keySet = Set(keys)
+    _profiles = Query(filter: #Predicate<RUserProfile> { keySet.contains($0.publicKey) })
+  }
+
+  var body: some View {
+    let profilesByKey = Dictionary(
+      profiles.map { ($0.publicKey, $0) },
+      uniquingKeysWith: { first, _ in first }
+    )
+
+    NavigationStack {
+      List(keys, id: \.self) { key in
+        Button {
+          onOpenProfile(key)
+        } label: {
+          HStack(spacing: 12) {
+            UserProfileListViewRow(
+              userProfile: profilesByKey[key] ?? .createEmpty(withPublicKey: key)
+            )
+            Image(systemName: "chevron.right")
+              .font(.caption.weight(.semibold))
+              .foregroundStyle(.tertiary)
+          }
+          .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+      }
+      .listStyle(.plain)
+      .navigationTitle("Followed By")
+      .navigationBarTitleDisplayMode(.inline)
+      .toolbar {
+        ToolbarItem(placement: .cancellationAction) {
+          Button("Done") {
+            dismiss()
+          }
+        }
+      }
+      .task(id: keys) {
+        await ProfileMetadataHydrator.shared.hydrateAll(publicKeys: keys, nostrData: nostrData)
+      }
+    }
+  }
 }
 
 private enum ProfileExternalRelayAccess: Equatable {

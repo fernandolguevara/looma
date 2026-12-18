@@ -19,15 +19,20 @@ import UIKit
 struct EmbeddedAuthorLabel: View {
   let publicKey: String
   var avatarSize: CGFloat = 24
+  var allowsExternalRelayReads: Bool = false
 
   @EnvironmentObject private var nostrData: NostrData
   @Query private var profiles: [RUserProfile]
-  @State private var profileRequest: ProfileSearchRequest?
 
-  init(publicKey: String, avatarSize: CGFloat = 24) {
+  init(
+    publicKey: String,
+    avatarSize: CGFloat = 24,
+    allowsExternalRelayReads: Bool = false
+  ) {
     let key = publicKey.lowercased()
     self.publicKey = key
     self.avatarSize = avatarSize
+    self.allowsExternalRelayReads = allowsExternalRelayReads
     var descriptor = FetchDescriptor<RUserProfile>(predicate: #Predicate { $0.publicKey == key })
     descriptor.fetchLimit = 1
     _profiles = Query(descriptor)
@@ -41,12 +46,8 @@ struct EmbeddedAuthorLabel: View {
         .foregroundStyle(.secondary)
         .lineLimit(1)
     }
-    .task(id: profiles.first?.hasFeedDisplayMetadata == true) {
+    .task(id: "\(profiles.first?.hasFeedDisplayMetadata == true)|\(allowsExternalRelayReads)") {
       requestProfileIfNeeded()
-    }
-    .onDisappear {
-      profileRequest?.cancel()
-      profileRequest = nil
     }
   }
 
@@ -58,13 +59,12 @@ struct EmbeddedAuthorLabel: View {
   /// The stored profile reaches `profiles` through SwiftData once it lands.
   @MainActor
   private func requestProfileIfNeeded() {
-    guard profiles.first?.hasFeedDisplayMetadata != true, profileRequest == nil else { return }
-    let repository = NostrProfileSearchRepository(nostrData: nostrData)
-    profileRequest = repository.search(mode: .publicKey(publicKey), limit: 1) { _ in
-      Task { @MainActor in
-        profileRequest = nil
-      }
-    }
+    guard profiles.first?.hasFeedDisplayMetadata != true else { return }
+    ProfileMetadataHydrator.shared.requestMissingProfiles(
+      publicKeys: [publicKey],
+      nostrData: nostrData,
+      allowsExternalRelayReads: allowsExternalRelayReads
+    )
   }
 }
 
@@ -157,7 +157,10 @@ struct ArticleReferencePreview: View {
           MentionedNoteSkeleton(accessibilityLabel: "Loading article")
         case .resolved(let article):
           ArticleCard(article: article) {
-            EmbeddedAuthorLabel(publicKey: reference.publicKey)
+            EmbeddedAuthorLabel(
+              publicKey: reference.publicKey,
+              allowsExternalRelayReads: externalRelayReadsAreAllowed
+            )
           }
         case .externalRelayAuthorization(let relayURLs):
           ExternalRelayApprovalCard(
@@ -388,7 +391,10 @@ struct AddressableReferencePreview: View {
             summary: summary,
             loadsImage: coordinator.selectedAttachmentLoadingMode == .automatically
           ) {
-            EmbeddedAuthorLabel(publicKey: reference.publicKey)
+            EmbeddedAuthorLabel(
+              publicKey: reference.publicKey,
+              allowsExternalRelayReads: externalRelayReadsAreAllowed
+            )
           }
         case .externalRelayAuthorization(let relayURLs):
           ExternalRelayApprovalCard(

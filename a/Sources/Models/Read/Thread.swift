@@ -298,6 +298,7 @@ struct ThreadReplyContext: Hashable, Sendable {
       target = ThreadTarget(focused: parent)
     }
     parentAuthorPublicKey = Self.normalizedPublicKey(parent.publicKey)
+      ?? Self.singleParticipantPublicKey(in: tags)
   }
 
   /// For a feed row. Rows read from the cache keep only the ids of the note
@@ -356,6 +357,16 @@ struct ThreadReplyContext: Hashable, Sendable {
     guard let value, value.count == 64 else { return nil }
     let lowered = value.lowercased()
     return lowered.allSatisfy(\.isHexDigit) ? lowered : nil
+  }
+
+  private static func singleParticipantPublicKey(in tags: [NostrTag]) -> String? {
+    var unique: Set<String> = []
+    for tag in tags where tag.id.lowercased() == "p" {
+      guard let normalized = normalizedPublicKey(tag.values.first) else { continue }
+      unique.insert(normalized)
+      if unique.count > 1 { return nil }
+    }
+    return unique.first
   }
 }
 

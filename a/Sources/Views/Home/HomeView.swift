@@ -64,9 +64,11 @@ struct HomeView: View {
   @State private var feedSettingsSection: FeedSettingsSection = .crew
   @State private var crewReach: CrewReach = .following
   @State private var didBootstrapRelays = false
+  @State private var hasStartedInitialSession = false
   @State private var isToolbarCollapsed = false
   @StateObject private var pullRefresh = FeedPullRefresh()
   @State private var feedScrollState = FeedScrollState(offset: 0)
+  @State private var feedViewportHeight: CGFloat = 0
   @State private var scrollToTopRequestID = 0
   /// A sideways swipe between sections, read only by the selector.
   @State private var sectionSwipe = FeedSectionSwipe()
@@ -157,8 +159,17 @@ struct HomeView: View {
   }
 
   private var initialContentIsReady: Bool {
-    !feedController.visibleItems.isEmpty
-      || (!feedController.isLoadingOlder && feedController.hasReachedOlderEnd)
+    guard hasStartedInitialSession else { return false }
+    if accessState.requiresSetup {
+      return !feedController.visibleItems.isEmpty
+        || (
+          !feedController.isLoadingOlder
+            && (feedController.hasReachedOlderEnd || feedController.didFailInitialLoad)
+        )
+        || shouldShowRelayEmptyState
+        || shouldShowWelcome
+    }
+    return true
   }
 
   private var canSignEvents: Bool {
@@ -188,6 +199,18 @@ struct HomeView: View {
       return nil
     }
     return viewerFollowing
+  }
+
+  private var isWaitingForCrewFollowList: Bool {
+    isWaitingForFollowList(for: textNotesFilter)
+  }
+
+  private func isWaitingForFollowList(for filter: TextNotesFilter) -> Bool {
+    CrewFeedReadiness.isWaitingForFollowList(
+      isCrewSection: filter == .crew,
+      hasSelectedAccount: currentUserPublicKey != nil,
+      isFollowListResolved: currentViewerFollowing?.isResolved == true
+    )
   }
 
   private var crewRequest: CrewRequest? {
@@ -272,9 +295,22 @@ struct HomeView: View {
     !shouldShowRelayResolutionState
       && !shouldShowRelayEmptyState
       && !shouldShowWelcome
+      && !isWaitingForCrewFollowList
       && textNotes.isEmpty
       && !feedController.isLoadingOlder
       && feedController.hasReachedOlderEnd
+  }
+
+  private var shouldShowFeedFailureState: Bool {
+    !shouldShowRelayResolutionState
+      && !shouldShowRelayEmptyState
+      && !shouldShowWelcome
+      && !isWaitingForCrewFollowList
+      && textNotes.isEmpty
+      && !feedController.isLoadingOlder
+      && !feedController.isLoadingNewer
+      && !feedController.hasReachedOlderEnd
+      && feedController.didFailInitialLoad
   }
 
   var body: some View {
@@ -334,6 +370,14 @@ struct HomeView: View {
       }
       floatingToolbar
     }
+    .onGeometryChange(for: CGFloat.self) { proxy in
+      proxy.size.height
+    } action: { newHeight in
+      let rounded = newHeight.rounded()
+      if feedViewportHeight != rounded {
+        feedViewportHeight = rounded
+      }
+    }
   }
 
   /// Global, Crew and My Verse in the navigation bar. Tapping a section opens
@@ -382,26 +426,39 @@ struct HomeView: View {
       Color(uiColor: .systemBackground)
         .ignoresSafeArea(.container, edges: .vertical)
 
-      if let cachedItems {
+      if isWaitingForFollowList(for: section) {
+        if nostrData.followListActivity.state(for: currentUserPublicKey) == .failed {
+          crewFollowListFailureStateView(minHeight: feedPlaceholderMinHeight)
+            .padding(.top, 16)
+        } else {
+          feedLoadingStateView(
+            filter: section,
+            status: .readingFollowing,
+            isShimmering: true,
+            minHeight: feedPlaceholderMinHeight
+          )
+          .padding(.top, 16)
+        }
+      } else if let cachedItems {
         let visibleItems = visibleFeedItems(in: cachedItems)
         if visibleItems.isEmpty {
-          ContentUnavailableView("No posts", systemImage: section.systemImage)
-            .padding(.horizontal)
-            .padding(.top, 72)
+          feedEmptyStateView(
+            for: section,
+            hasActiveVerseFilters: hasActiveVerseFilters,
+            minHeight: feedPlaceholderMinHeight
+          )
+          .padding(.top, 16)
         } else {
           cachedFeedSectionPreview(visibleItems, section: section)
         }
       } else {
-        ZStack(alignment: .top) {
-          FeedSectionSkeletonColumn()
-
-          ProgressView("Loading \(section.rawValue)")
-            .controlSize(.regular)
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
-            .background(.regularMaterial, in: Capsule())
-            .padding(.top, 72)
-        }
+        feedLoadingStateView(
+          filter: section,
+          status: .checkingRelays,
+          isShimmering: true,
+          minHeight: feedPlaceholderMinHeight
+        )
+        .padding(.top, 16)
       }
     }
   }
@@ -564,6 +621,7 @@ struct HomeView: View {
       .onChange(of: keyManager.requiresAuthenticationForExternalRelayReads) {
         _, requiresAuthentication in
         feedController.setAllowsExternalRelayReads(!requiresAuthentication)
+        refreshVisibleSupplements()
       }
       .onChange(of: keyManager.selectedKey) { _, _ in
         storedRelays.activate(ownerPublicKey: currentUserPublicKey)
@@ -589,6 +647,18 @@ struct HomeView: View {
         // Crew itself follows `currentFeedScope`; another section only needs
         // its adjacent Crew preview to match the new membership.
         if textNotesFilter != .crew { prepareAdjacentSectionPreviews() }
+      }
+      .onChange(of: currentViewerFollowing?.isResolved == true) { _, isResolved in
+        guard isResolved, textNotesFilter == .crew else { return }
+        applyFeedScope()
+      }
+      .onChange(of: nostrData.localDataResetToken) { _, _ in
+        feedController.resetForIdentityChange()
+        supplementStore.reset()
+      }
+      .onChange(of: nostrData.localDataEpoch) { _, _ in
+        fetchCurrentUserFollowList(force: true)
+        applyFeedScope()
       }
       .observingFollowing(of: currentUserPublicKey, into: $viewerFollowing)
   }
@@ -686,103 +756,141 @@ struct HomeView: View {
     }
   }
 
-  @ViewBuilder
-  private var relayEmptyState: some View {
-    ContentUnavailableView {
-      Label(
-        hasSavedRelays ? "No Active Relays" : "No Relays",
-        systemImage: "antenna.radiowaves.left.and.right"
-      )
-    } description: {
-      Text(
+  private var feedPlaceholderMinHeight: Int {
+    // Match FeedCollectionView's top (16) and bottom (112) content insets.
+    Int(max(0, feedViewportHeight - 128))
+  }
+
+  private func relayEmptyStateView(hasSavedRelays: Bool, minHeight: Int) -> some View {
+    FeedPlaceholderStatusView(
+      message: Text(
         hasSavedRelays
           ? "Turn on at least one relay to load posts."
           : "Add a relay to start loading posts."
-      )
-    } actions: {
-      Button(hasSavedRelays ? "Manage Relays" : "Choose a Relay") {
+      ),
+      minHeight: CGFloat(minHeight),
+      action: FeedPlaceholderAction(
+        title: hasSavedRelays ? "Manage Relays" : "Choose a Relay"
+      ) {
         if accessState.requiresSetup && !hasSavedRelays {
           presentWelcome(expand: true)
         } else {
           onRelaysTap?()
         }
       }
-      .buttonStyle(.borderedProminent)
-    }
-    .frame(maxWidth: .infinity)
-    .padding(.top, 96)
+    )
   }
 
-  private var relayResolutionState: some View {
-    ContentUnavailableView {
-      Label("Finding Your Relays", systemImage: "antenna.radiowaves.left.and.right")
-    } description: {
-      Text("Checking your published relay list for this account.")
-    } actions: {
-      ProgressView()
-    }
-    .frame(maxWidth: .infinity)
-    .padding(.top, 96)
+  private func relayResolutionStateView(minHeight: Int) -> some View {
+    FeedPlaceholderStatusView(
+      message: Text("Finding your relays…"),
+      isShimmering: true,
+      minHeight: CGFloat(minHeight)
+    )
   }
 
-  @ViewBuilder
-  private var feedEmptyState: some View {
-    ContentUnavailableView {
-      Label(feedEmptyStateTitle, systemImage: feedEmptyStateSystemImage)
-    } description: {
-      Text(feedEmptyStateDescription)
-    } actions: {
-      switch textNotesFilter {
-      case .verse where !hasActiveVerseFilters:
-        Button("Edit My Verse", systemImage: "slider.horizontal.3") {
-          openFeedSettings(.verse)
+  private func feedLoadingStateView(
+    filter: TextNotesFilter,
+    status: FeedLoadingStatus,
+    isShimmering: Bool = true,
+    minHeight: Int
+  ) -> some View {
+    FeedPlaceholderStatusView(
+      message: feedLoadingStatusText(for: filter, status: status),
+      isShimmering: isShimmering,
+      minHeight: CGFloat(minHeight)
+    )
+  }
+
+  private func feedLoadingStatusText(
+    for filter: TextNotesFilter,
+    status: FeedLoadingStatus
+  ) -> Text {
+    switch status {
+    case .readingFollowing:
+      return Text("Reading who you follow…")
+    case .relays(let completed, let total):
+      return Text("Reading \(completed) of ^[\(total) relay](inflect: true)")
+    case .followLists(let completed, let total):
+      return Text("Reading \(completed) of ^[\(total) follow list](inflect: true)")
+    case .rankingFollows:
+      return Text("Ranking shared follows")
+    case .checkingRelays:
+      return Text("Loading \(filter.rawValue)…")
+    }
+  }
+
+  private func crewFollowListFailureStateView(minHeight: Int) -> some View {
+    FeedPlaceholderStatusView(
+      message: Text("Couldn’t load who you follow."),
+      minHeight: CGFloat(minHeight),
+      action: FeedPlaceholderAction(title: "Try Again") {
+        if nostrData.isNetworkEnabled {
+          nostrData.bootstrapConfiguredRelays()
         }
-          .buttonStyle(.borderedProminent)
-      case .crew:
-        Button("Search", systemImage: "magnifyingglass", action: openSearch)
-          .buttonStyle(.borderedProminent)
-      default:
-        EmptyView()
+        fetchCurrentUserFollowList(force: true)
       }
-    }
-    .frame(maxWidth: .infinity)
-    .padding(.top, 96)
+    )
   }
 
-  private var feedEmptyStateTitle: String {
-    switch textNotesFilter {
-    case .global:
-      return "No Posts Yet"
-    case .verse:
-      return hasActiveVerseFilters ? "No My Verse Posts" : "No Active Watchers"
+  private func feedEmptyStateView(
+    for filter: TextNotesFilter,
+    hasActiveVerseFilters: Bool,
+    minHeight: Int
+  ) -> some View {
+    FeedPlaceholderStatusView(
+      message: Text(
+        feedEmptyStateDescription(for: filter, hasActiveVerseFilters: hasActiveVerseFilters)
+      ),
+      minHeight: CGFloat(minHeight),
+      action: feedEmptyStateAction(for: filter, hasActiveVerseFilters: hasActiveVerseFilters)
+    )
+  }
+
+  private func feedEmptyStateAction(
+    for filter: TextNotesFilter,
+    hasActiveVerseFilters: Bool
+  ) -> FeedPlaceholderAction? {
+    switch filter {
+    case .verse where !hasActiveVerseFilters:
+      return FeedPlaceholderAction(title: "Edit My Verse") {
+        openFeedSettings(.verse)
+      }
     case .crew:
-      return "No Crew Posts"
+      return FeedPlaceholderAction(title: "Search", handler: openSearch)
+    default:
+      return nil
     }
   }
 
-  private var feedEmptyStateDescription: String {
-    switch textNotesFilter {
+  private func feedFailureStateView(for filter: TextNotesFilter, minHeight: Int) -> some View {
+    FeedPlaceholderStatusView(
+      message: Text("Couldn’t load \(filter.rawValue.lowercased()) posts."),
+      minHeight: CGFloat(minHeight),
+      action: FeedPlaceholderAction(title: "Try Again") {
+        if nostrData.isNetworkEnabled {
+          nostrData.bootstrapConfiguredRelays()
+        }
+        feedController.requestLatestBootstrap()
+      }
+    )
+  }
+
+  private func feedEmptyStateDescription(
+    for filter: TextNotesFilter,
+    hasActiveVerseFilters: Bool
+  ) -> String {
+    switch filter {
     case .global:
-      return "No recent posts were returned by your active relays."
+      return "No posts yet."
     case .verse:
       return hasActiveVerseFilters
-        ? "No recent posts match your active watchers."
-        : "Add a watcher to build your My Verse feed."
+        ? "No posts match your watchers."
+        : "Add a watcher to build My Verse."
     case .crew:
       return crewPublicKeys.isEmpty
-        ? "Follow people to build your Crew feed."
-        : "No recent posts were returned for your Crew."
-    }
-  }
-
-  private var feedEmptyStateSystemImage: String {
-    switch textNotesFilter {
-    case .global:
-      return "message"
-    case .verse:
-      return "sparkles"
-    case .crew:
-      return "person.3"
+        ? "Follow people to build Crew."
+        : "No posts from your Crew yet."
     }
   }
 
@@ -1155,17 +1263,18 @@ struct HomeView: View {
     crewReach = CrewReachPreferences.reach(for: currentUserPublicKey)
   }
 
-  private func fetchCurrentUserFollowList() {
+  private func fetchCurrentUserFollowList(force: Bool = false) {
     guard let currentUserPublicKey else { return }
-    nostrData.fetchContactList(forPublicKey: currentUserPublicKey)
+    nostrData.fetchContactList(forPublicKey: currentUserPublicKey, force: force)
   }
 
   private var feedContent: some View {
     let placeholder = feedPlaceholder
+    let rows = feedRows
     return FeedCollectionView(
       header: placeholder,
-      rows: feedRows,
-      footer: placeholder == nil ? feedController.olderPageState : .hidden,
+      rows: rows,
+      footer: (placeholder == nil && !rows.isEmpty) ? feedController.olderPageState : .hidden,
       scrollToTopRequest: scrollToTopRequestID,
       contentIdentity: feedController.listIdentity,
       rowSpacing: 20,
@@ -1193,39 +1302,86 @@ struct HomeView: View {
   }
 
   private var feedPlaceholder: HomeFeedPlaceholder? {
+    let minHeight = feedPlaceholderMinHeight
     if shouldShowRelayResolutionState {
-      return .resolvingRelays
+      return .resolvingRelays(minHeight: minHeight)
     }
     if shouldShowRelayEmptyState {
-      return .noRelays(hasSavedRelays: hasSavedRelays)
+      return .noRelays(hasSavedRelays: hasSavedRelays, minHeight: minHeight)
     }
     guard textNotes.isEmpty else { return nil }
-    if feedController.isLoadingNewer || feedController.isLoadingOlder {
-      return .skeleton(count: feedController.isLoadingNewer ? 10 : 3)
+    if isWaitingForCrewFollowList {
+      if nostrData.followListActivity.state(for: currentUserPublicKey) == .failed {
+        return .couldNotLoadFollowList(minHeight: minHeight)
+      }
+      return .loading(
+        filter: textNotesFilter,
+        status: .readingFollowing,
+        minHeight: minHeight
+      )
+    }
+    if shouldShowFeedFailureState {
+      return .couldNotLoad(filter: textNotesFilter, minHeight: minHeight)
     }
     if shouldShowFeedEmptyState {
-      return .noPosts(filter: textNotesFilter, hasActiveVerseFilters: hasActiveVerseFilters)
+      return .noPosts(
+        filter: textNotesFilter,
+        hasActiveVerseFilters: hasActiveVerseFilters,
+        minHeight: minHeight
+      )
     }
-    return nil
+    return .loading(
+      filter: textNotesFilter,
+      status: currentFeedLoadingStatus,
+      minHeight: minHeight
+    )
+  }
+
+  private var currentFeedLoadingStatus: FeedLoadingStatus {
+    if isWaitingForCrewFollowList {
+      return .readingFollowing
+    }
+    if let progress = feedController.loadingProgress, progress.totalSources > 0 {
+      return .relays(
+        completed: min(progress.completedSources, progress.totalSources),
+        total: progress.totalSources
+      )
+    }
+    if textNotesFilter == .crew,
+      crewReach == .circleOfTrust,
+      let activity = nostrData.crewGraph.activity,
+      activity.isRunning,
+      let total = nostrData.crewGraph.request?.following.count,
+      total > 0
+    {
+      if activity.step == CrewGraphRefreshJob.Step.ranking.rawValue {
+        return .rankingFollows
+      }
+      return .followLists(completed: min(activity.done, total), total: total)
+    }
+    return .checkingRelays
   }
 
   @ViewBuilder
   private func feedPlaceholderView(_ placeholder: HomeFeedPlaceholder) -> some View {
-    VStack(alignment: .leading, spacing: 20) {
-      switch placeholder {
-      case .resolvingRelays:
-        relayResolutionState
-      case .skeleton(let count):
-        FeedSkeletonBatch(count: count)
-      case .noRelays:
-        relayEmptyState
-          .padding(.horizontal)
-      case .noPosts:
-        feedEmptyState
-          .padding(.horizontal)
-      }
+    switch placeholder {
+    case .resolvingRelays(let minHeight):
+      relayResolutionStateView(minHeight: minHeight)
+    case .loading(let filter, let status, let minHeight):
+      feedLoadingStateView(filter: filter, status: status, minHeight: minHeight)
+    case .noRelays(let hasSavedRelays, let minHeight):
+      relayEmptyStateView(hasSavedRelays: hasSavedRelays, minHeight: minHeight)
+    case .couldNotLoadFollowList(let minHeight):
+      crewFollowListFailureStateView(minHeight: minHeight)
+    case .couldNotLoad(let filter, let minHeight):
+      feedFailureStateView(for: filter, minHeight: minHeight)
+    case .noPosts(let filter, let hasActiveVerseFilters, let minHeight):
+      feedEmptyStateView(
+        for: filter,
+        hasActiveVerseFilters: hasActiveVerseFilters,
+        minHeight: minHeight
+      )
     }
-    .frame(maxWidth: .infinity, alignment: .leading)
   }
 
   private var feedRows: [HomeFeedRow] {
@@ -1365,6 +1521,12 @@ struct HomeView: View {
     let scope = currentFeedScope
     _ = feedController.setScope(scope, owner: currentUserPublicKey, bootstrapImmediately: false)
     nostrData.updateHomeFeedScope(scope)
+    if isWaitingForCrewFollowList {
+      fetchCurrentUserFollowList()
+      refreshVisibleSupplements()
+      prepareAdjacentSectionPreviews()
+      return
+    }
     _ = feedController.restoreCachedPage()
     refreshVisibleSupplements()
     prefetchWarmMedia()
@@ -1411,7 +1573,8 @@ struct HomeView: View {
     supplementStore.update(
       items: feedController.visibleItems,
       cachedItems: feedController.retainedPresentationItems(),
-      selectedPublicKeyHex: currentUserPublicKey
+      selectedPublicKeyHex: currentUserPublicKey,
+      allowsExternalRelayReads: !keyManager.requiresAuthenticationForExternalRelayReads
     )
   }
 
@@ -1435,6 +1598,7 @@ struct HomeView: View {
     supplementStore.configure(modelContainer: nostrData.modelContainer, nostrData: nostrData)
     let needsLatestRebase = scenePhase == .active ? feedController.setActive(true) : false
     applyFeedScope()
+    hasStartedInitialSession = true
     if initialContentIsReady {
       onInitialContentReady?()
     }
@@ -1546,13 +1710,33 @@ private struct FeedScrollState: Equatable {
   }
 }
 
+private enum FeedLoadingStatus: Equatable {
+  case readingFollowing
+  case relays(completed: Int, total: Int)
+  case followLists(completed: Int, total: Int)
+  case rankingFollows
+  case checkingRelays
+}
+
+enum CrewFeedReadiness {
+  static func isWaitingForFollowList(
+    isCrewSection: Bool,
+    hasSelectedAccount: Bool,
+    isFollowListResolved: Bool
+  ) -> Bool {
+    isCrewSection && hasSelectedAccount && !isFollowListResolved
+  }
+}
+
 /// What the feed shows while it has no posts. Its values are everything the
 /// placeholder reads, so its cell is reconfigured whenever one changes.
 private enum HomeFeedPlaceholder: Equatable {
-  case resolvingRelays
-  case skeleton(count: Int)
-  case noRelays(hasSavedRelays: Bool)
-  case noPosts(filter: HomeView.TextNotesFilter, hasActiveVerseFilters: Bool)
+  case resolvingRelays(minHeight: Int)
+  case loading(filter: HomeView.TextNotesFilter, status: FeedLoadingStatus, minHeight: Int)
+  case noRelays(hasSavedRelays: Bool, minHeight: Int)
+  case couldNotLoadFollowList(minHeight: Int)
+  case couldNotLoad(filter: HomeView.TextNotesFilter, minHeight: Int)
+  case noPosts(filter: HomeView.TextNotesFilter, hasActiveVerseFilters: Bool, minHeight: Int)
 }
 
 private struct HomeFeedRow: Identifiable, Equatable {
@@ -1563,30 +1747,42 @@ private struct HomeFeedRow: Identifiable, Equatable {
   var id: String { item.id }
 }
 
-
-/// A section while a swipe moves it in: the feed's skeletons, laid out like
-/// the feed's first rows.
-private struct FeedSectionSkeletonColumn: View {
-  var body: some View {
-    VStack(alignment: .leading, spacing: 20) {
-      FeedSkeletonBatch(count: 4, isAnimated: false)
-    }
-    .padding(.top, 16)
-    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-  }
+private struct FeedPlaceholderAction {
+  let title: String
+  let handler: () -> Void
 }
 
-private struct FeedSkeletonBatch: View {
-  let count: Int
-  var isAnimated = true
+private struct FeedPlaceholderStatusView: View {
+  let message: Text
+  var isShimmering = false
+  var minHeight: CGFloat = 0
+  var action: FeedPlaceholderAction? = nil
 
   var body: some View {
-    ForEach(0..<count, id: \.self) { _ in
-      EventSkeletonView(isAnimated: isAnimated)
-        .padding(.horizontal)
-      Divider()
-        .frame(maxWidth: .infinity)
+    VStack(spacing: 12) {
+      message
+        .font(.subheadline)
+        .foregroundStyle(.secondary)
+        .multilineTextAlignment(.center)
+        .fixedSize(horizontal: false, vertical: true)
+        .skeletonShimmer(isActive: isShimmering)
+
+      if let action {
+        Button(action: action.handler) {
+          Text(action.title)
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(.tint)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.vertical, -10)
+      }
     }
+    .frame(maxWidth: 320)
+    .frame(maxWidth: .infinity, minHeight: minHeight, alignment: .center)
+    .padding(.horizontal)
   }
 }
 
@@ -2365,53 +2561,6 @@ private struct VerseWatcherDraftEditor: View {
   }
 }
 
-private struct EventSkeletonView: View {
-  var isAnimated = true
-
-  var body: some View {
-    HStack(alignment: .top, spacing: 12) {
-      Circle()
-        .fill(SkeletonTone.strong)
-        .frame(width: 44, height: 44)
-
-      VStack(alignment: .leading, spacing: 10) {
-        HStack {
-          Capsule()
-            .fill(SkeletonTone.strong)
-            .frame(width: 132, height: 14)
-
-          Capsule()
-            .fill(SkeletonTone.soft)
-            .frame(width: 36, height: 12)
-
-          Spacer()
-        }
-
-        VStack(alignment: .leading, spacing: 7) {
-          Capsule()
-            .fill(SkeletonTone.medium)
-            .frame(maxWidth: .infinity, minHeight: 13, maxHeight: 13)
-          Capsule()
-            .fill(SkeletonTone.soft)
-            .frame(maxWidth: 260, minHeight: 13, maxHeight: 13)
-        }
-
-        RoundedRectangle(cornerRadius: 14, style: .continuous)
-          .fill(SkeletonTone.soft)
-          .aspectRatio(4 / 3, contentMode: .fit)
-
-        Capsule()
-          .fill(SkeletonTone.soft)
-          .frame(width: 58, height: 18)
-      }
-    }
-    .skeletonShimmer(isActive: isAnimated)
-    .accessibilityElement(children: .ignore)
-    .accessibilityLabel("Loading")
-    .padding(.vertical, 2)
-  }
-}
-
 struct HomeView_Previews: PreviewProvider {
   static var previews: some View {
     HomeView(accessState: .readySigned)
@@ -2466,9 +2615,7 @@ final class FeedEventSupplementStore: ObservableObject {
   private var visibleItems: [FeedItem] = []
   private var cachedItems: [FeedItem] = []
   private var selectedPublicKeyHex: String?
-  private var profileMetadataRequests: [String: ProfileSearchRequest] = [:]
-  private var lastProfileMetadataRequestAt: [String: Date] = [:]
-  private let profileRefreshCooldown: TimeInterval = 30
+  private var allowsExternalRelayReads = false
 
   func configure(modelContainer: ModelContainer, nostrData: NostrData) {
     guard self.modelContainer == nil else { return }
@@ -2493,13 +2640,15 @@ final class FeedEventSupplementStore: ObservableObject {
   func update(
     items: [FeedItem],
     cachedItems: [FeedItem] = [],
-    selectedPublicKeyHex: String?
+    selectedPublicKeyHex: String?,
+    allowsExternalRelayReads: Bool = false
   ) {
     let itemIDs = items.map(\.id)
     let cachedItemIDs = cachedItems.map(\.id)
     guard visibleItems.map(\.id) != itemIDs
       || self.cachedItems.map(\.id) != cachedItemIDs
       || self.selectedPublicKeyHex != selectedPublicKeyHex
+      || self.allowsExternalRelayReads != allowsExternalRelayReads
     else {
       return
     }
@@ -2507,6 +2656,7 @@ final class FeedEventSupplementStore: ObservableObject {
     self.visibleItems = items
     self.cachedItems = cachedItems
     self.selectedPublicKeyHex = selectedPublicKeyHex
+    self.allowsExternalRelayReads = allowsExternalRelayReads
     nostrData?.updateVisibleZapReceiptTargets(Set(items.map(\.eventId)))
     refresh()
   }
@@ -2515,6 +2665,18 @@ final class FeedEventSupplementStore: ObservableObject {
     guard selectedPublicKeyHex != publicKey else { return }
     selectedPublicKeyHex = publicKey
     refresh()
+  }
+
+  func reset() {
+    storedEngagementTask?.cancel()
+    storedEngagementTask = nil
+    storedEngagement = EventEngagementReader.Engagement()
+    storedEngagementIDs.removeAll()
+    loadingStoredEngagementIDs = nil
+    visibleItems.removeAll()
+    cachedItems.removeAll()
+    supplements = [:]
+    nostrData?.updateVisibleZapReceiptTargets([])
   }
 
   func supplement(for item: FeedItem) -> FeedEventSupplement? {
@@ -2609,26 +2771,25 @@ final class FeedEventSupplementStore: ObservableObject {
         .union(mentionPublicKeys)
         .union(replyParentPublicKeys)
     )
-    let activeMentionPublicKeys = Set(
-      visibleItems.flatMap { NostrInlineText.profileMentionPublicKeys(in: $0.content).prefix(8) }
+    var orderedActiveKeys: [String] = visibleItems.map(\.pubkey)
+    orderedActiveKeys.append(contentsOf: visibleItems.compactMap(\.repost?.publicKey))
+    orderedActiveKeys.append(
+      contentsOf: visibleItems.compactMap { ThreadReplyContext(feedItem: $0)?.parentAuthorPublicKey }
     )
-    let activeReplyParentPublicKeys = Set(
-      visibleItems.compactMap { ThreadReplyContext(feedItem: $0)?.parentAuthorPublicKey }
-    )
-    let activeZapperPublicKeys = Set(
-      visibleItems.flatMap { item in
-        (zapReceiptsByEventID[item.eventId] ?? []).compactMap { receipt in
-          receipt.isAnonymous ? nil : receipt.senderPublicKey
-        }
+    for item in visibleItems {
+      orderedActiveKeys.append(
+        contentsOf: NostrInlineText.profileMentionPublicKeys(in: item.content).prefix(8)
+      )
+      for receipt in zapReceiptsByEventID[item.eventId] ?? [] where !receipt.isAnonymous {
+        orderedActiveKeys.append(receipt.senderPublicKey)
       }
-    )
-    let activeProfileKeys = Array(
-      Set(visibleItems.map(\.pubkey))
-        .union(visibleItems.compactMap(\.repost?.publicKey))
-        .union(activeMentionPublicKeys)
-        .union(activeReplyParentPublicKeys)
-        .union(activeZapperPublicKeys)
-    )
+    }
+    var seenActiveKeys = Set<String>()
+    let activeProfileKeys = orderedActiveKeys.compactMap { rawKey -> String? in
+      let key = rawKey.lowercased()
+      guard seenActiveKeys.insert(key).inserted else { return nil }
+      return key
+    }
 
     let profilesByPublicKey = fetchProfiles(
       for: allProfileKeys,
@@ -2710,14 +2871,19 @@ final class FeedEventSupplementStore: ObservableObject {
   ) {
     guard let nostrData else { return }
 
-    for publicKey in Set(publicKeys.map { $0.lowercased() }) {
-      let cachedProfile = cachedProfilesByPublicKey[publicKey]
+    let missingPublicKeys = publicKeys.filter { publicKey in
+      cachedProfilesByPublicKey[publicKey]?.hasFeedDisplayMetadata != true
+    }
+    if !missingPublicKeys.isEmpty {
+      ProfileMetadataHydrator.shared.requestMissingProfiles(
+        publicKeys: missingPublicKeys,
+        nostrData: nostrData,
+        allowsExternalRelayReads: allowsExternalRelayReads
+      )
+    }
 
-      if shouldRequestProfileMetadata(for: publicKey, cachedProfile: cachedProfile) {
-        requestProfileMetadata(for: publicKey, using: nostrData)
-      }
-
-      guard let cachedProfile else { continue }
+    for publicKey in publicKeys {
+      guard let cachedProfile = cachedProfilesByPublicKey[publicKey] else { continue }
       let identifier = cachedProfile.nip05.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
       guard !identifier.isEmpty, NIP05.parse(identifier) != nil else { continue }
       guard NIP05VerificationPolicy.shouldRefresh(
@@ -2728,46 +2894,6 @@ final class FeedEventSupplementStore: ObservableObject {
       }
 
       Task {
-        await nostrData.verifyNIP05IfNeeded(
-          forPublicKey: publicKey,
-          identifier: identifier
-        )
-      }
-    }
-  }
-
-  private func shouldRequestProfileMetadata(
-    for publicKey: String,
-    cachedProfile: RUserProfile?
-  ) -> Bool {
-    guard profileMetadataRequests[publicKey] == nil else { return false }
-
-    if let lastRequestAt = lastProfileMetadataRequestAt[publicKey],
-      Date().timeIntervalSince(lastRequestAt) < profileRefreshCooldown
-    {
-      return false
-    }
-
-    guard let cachedProfile else { return true }
-    return !cachedProfile.hasFeedDisplayMetadata
-  }
-
-  private func requestProfileMetadata(for publicKey: String, using nostrData: NostrData) {
-    lastProfileMetadataRequestAt[publicKey] = Date()
-    let repository = NostrProfileSearchRepository(nostrData: nostrData)
-    profileMetadataRequests[publicKey] = repository.search(
-      mode: .publicKey(publicKey),
-      limit: 1
-    ) { [weak self] profiles in
-      Task { @MainActor in
-        guard let self else { return }
-        self.profileMetadataRequests[publicKey] = nil
-        self.refresh()
-
-        guard let profile = profiles.first(where: { $0.publicKey == publicKey }) else { return }
-        let identifier = profile.nip05.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
-        guard !identifier.isEmpty, NIP05.parse(identifier) != nil else { return }
-
         await nostrData.verifyNIP05IfNeeded(
           forPublicKey: publicKey,
           identifier: identifier
@@ -2810,7 +2936,6 @@ final class FeedEventSupplementStore: ObservableObject {
     let nostrData = nostrData
     let activityObserverID = activityObserverID
     let profileObserverID = profileObserverID
-    let profileMetadataRequests = profileMetadataRequests
     if let storeObserverID {
       RelayEventIngester.shared.removeObserver(storeObserverID)
     }
@@ -2823,7 +2948,6 @@ final class FeedEventSupplementStore: ObservableObject {
       if let profileObserverID {
         nostrData?.removePersistedProfileObserver(profileObserverID)
       }
-      profileMetadataRequests.values.forEach { $0.cancel() }
     }
   }
 }

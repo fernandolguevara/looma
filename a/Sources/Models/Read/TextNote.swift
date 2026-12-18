@@ -895,6 +895,29 @@ struct FeedItem: Identifiable, Hashable, Sendable {
     )
   }
 
+  /// The standalone note this row carries (directly or as a resolved repost),
+  /// without repost wrapper metadata, so reply-parent and quote cards can reuse
+  /// notes already visible in the same feed or profile.
+  var standaloneNoteItem: FeedItem? {
+    guard unresolvedRepostReference == nil else { return nil }
+    if repost == nil { return self }
+    return FeedItem(
+      id: eventId,
+      eventId: eventId,
+      pubkey: pubkey,
+      createdAt: eventCreatedAt,
+      eventCreatedAt: eventCreatedAt,
+      createdAtTimestamp: Int64(eventCreatedAt.timeIntervalSince1970),
+      content: content,
+      tags: tags,
+      replyTo: replyTo,
+      rootEventId: rootEventId,
+      hashtags: hashtags,
+      isSensitiveContent: isSensitiveContent,
+      sensitiveContentReason: sensitiveContentReason
+    )
+  }
+
   init(repostEvent: Event, originalEvent: Event) {
     let originalItem = FeedItem(textNoteEvent: originalEvent)
     let timestamp = Int64(repostEvent.createdAt.timestamp)

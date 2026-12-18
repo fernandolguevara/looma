@@ -142,6 +142,12 @@ enum EventCardLayoutMetrics {
   static let avatarSize: CGFloat = 44
   static let avatarContentSpacing: CGFloat = 2
 
+  /// Compact avatar metrics for a reply rendered beneath its parent in a feed.
+  static let replyAvatarColumnWidth: CGFloat = 36
+  static let replyAvatarSize: CGFloat = 26
+  static let replyAvatarContentSpacing: CGFloat = 4
+  static let replyAvatarFrameHeight: CGFloat = 30
+
   /// Where the content column starts: the author's name and the post's text
   /// begin here, and so does the repost line above them.
   static var contentLeadingInset: CGFloat { avatarColumnWidth + avatarContentSpacing }
@@ -155,6 +161,10 @@ enum EventCardLayoutMetrics {
   /// From the card's leading edge: the avatar's center and its left side.
   static var avatarCenterX: CGFloat { avatarColumnWidth / 2 }
   static var avatarCircleLeading: CGFloat { avatarCenterX - avatarSize / 2 }
+
+  /// Reply card vertical center and leading edge of the smaller avatar circle.
+  static var replyAvatarCenterY: CGFloat { cardVerticalPadding + replyAvatarFrameHeight / 2 }
+  static var replyAvatarCircleLeading: CGFloat { (replyAvatarColumnWidth - replyAvatarSize) / 2 }
 }
 
 /// The line that joins a reply to the post it answers, Threads-style: it leaves
@@ -163,18 +173,15 @@ enum EventCardLayoutMetrics {
 private enum ReplyThreadMetrics {
   static let lineWidth: CGFloat = 2
   /// The space between the line's ends and an avatar.
-  static let avatarGap: CGFloat = 4
-  static let turnRadius: CGFloat = 12
+  static let avatarGap: CGFloat = 8
+  static let turnRadius: CGFloat = 14
   /// Between the parent's actions and the reply.
-  static let spacing: CGFloat = 12
+  static let spacing: CGFloat = 16
   static let lineColor = Color(uiColor: .systemGray4)
 }
 
-/// The line under the parent's avatar, down to the end of the parent. Without
-/// an avatar (a status or approval card) it starts at the top.
+/// The line under the parent's avatar, down to the end of the parent.
 private struct ReplyThreadStem: View {
-  let startsBelowAvatar: Bool
-
   var body: some View {
     Rectangle()
       .fill(ReplyThreadMetrics.lineColor)
@@ -182,9 +189,7 @@ private struct ReplyThreadStem: View {
       .frame(maxHeight: .infinity)
       .padding(
         .top,
-        startsBelowAvatar
-          ? EventCardLayoutMetrics.avatarCircleBottom + ReplyThreadMetrics.avatarGap
-          : 0
+        EventCardLayoutMetrics.avatarCircleBottom + ReplyThreadMetrics.avatarGap
       )
       .padding(
         .leading,
@@ -195,17 +200,17 @@ private struct ReplyThreadStem: View {
 }
 
 /// The rest of the line, over the reply's leading space: down from the top,
-/// then a turn into the reply's avatar.
+/// then a turn into the reply's smaller avatar.
 private struct ReplyThreadElbow: Shape {
   /// Where the line ends: just before the indented reply's avatar.
   static var endX: CGFloat {
-    EventCardLayoutMetrics.contentLeadingInset + EventCardLayoutMetrics.avatarCircleLeading
+    EventCardLayoutMetrics.contentLeadingInset + EventCardLayoutMetrics.replyAvatarCircleLeading
       - ReplyThreadMetrics.avatarGap
   }
 
   func path(in rect: CGRect) -> Path {
     let x = EventCardLayoutMetrics.avatarCenterX
-    let y = EventCardLayoutMetrics.avatarCenterY
+    let y = EventCardLayoutMetrics.replyAvatarCenterY
     let radius = ReplyThreadMetrics.turnRadius
     var path = Path()
     path.move(to: CGPoint(x: x, y: 0))
@@ -221,7 +226,7 @@ private struct ReplyThreadElbow: Shape {
         ReplyThreadMetrics.lineColor,
         style: StrokeStyle(lineWidth: ReplyThreadMetrics.lineWidth, lineCap: .round)
       )
-      .frame(width: endX, height: EventCardLayoutMetrics.avatarCenterY + ReplyThreadMetrics.lineWidth)
+      .frame(width: endX, height: EventCardLayoutMetrics.replyAvatarCenterY + ReplyThreadMetrics.lineWidth)
       .accessibilityHidden(true)
   }
 }
@@ -291,6 +296,7 @@ private struct EventPublicationTimeView: View {
 private struct EventCardSurface<ActionsMenu: View, Content: View>: View {
   let event: EventViewModel
   let layout: EventViewLayout
+  var usesCompactReplyAvatar: Bool = false
   let displayName: String
   let profileAvatarURL: URL?
   let isAuthorNIP05Verified: Bool
@@ -313,11 +319,33 @@ private struct EventCardSurface<ActionsMenu: View, Content: View>: View {
     .padding(.vertical, EventCardLayoutMetrics.cardVerticalPadding)
   }
 
+  private var avatarSize: CGFloat {
+    usesCompactReplyAvatar ? EventCardLayoutMetrics.replyAvatarSize : EventCardLayoutMetrics.avatarSize
+  }
+
+  private var avatarColumnWidth: CGFloat {
+    usesCompactReplyAvatar
+      ? EventCardLayoutMetrics.replyAvatarColumnWidth
+      : EventCardLayoutMetrics.avatarColumnWidth
+  }
+
+  private var avatarFrameHeight: CGFloat {
+    usesCompactReplyAvatar
+      ? EventCardLayoutMetrics.replyAvatarFrameHeight
+      : EventCardLayoutMetrics.avatarFrameHeight
+  }
+
+  private var avatarContentSpacing: CGFloat {
+    usesCompactReplyAvatar
+      ? EventCardLayoutMetrics.replyAvatarContentSpacing
+      : EventCardLayoutMetrics.avatarContentSpacing
+  }
+
   @ViewBuilder
   private var eventLayout: some View {
     switch layout {
     case .standard:
-      HStack(alignment: .top, spacing: EventCardLayoutMetrics.avatarContentSpacing) {
+      HStack(alignment: .top, spacing: avatarContentSpacing) {
         avatarButton
 
         VStack(alignment: .leading, spacing: 8) {
@@ -349,15 +377,15 @@ private struct EventCardSurface<ActionsMenu: View, Content: View>: View {
         AvatarView(
           publicKey: event.pubkey,
           url: profileAvatarURL,
-          size: EventCardLayoutMetrics.avatarSize
+          size: avatarSize
         )
           .allowsHitTesting(false)
       }
       .frame(
-        width: EventCardLayoutMetrics.avatarColumnWidth,
-        height: EventCardLayoutMetrics.avatarFrameHeight
+        width: avatarColumnWidth,
+        height: avatarFrameHeight
       )
-      .contentShape(Circle())
+      .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
     .accessibilityLabel("Profile")
@@ -728,6 +756,7 @@ struct FeedEventView: View, Equatable {
   @State private var isPublishingRepost = false
   @State private var pendingReactionEventID: String?
   @State private var pendingRepostEventID: String?
+  @State private var zapSenderProfileRevision = 0
   @State private var likePopID = UUID()
   @State private var isBlurred = true
   @State private var loadedAttachmentURLs = Set<String>()
@@ -873,19 +902,23 @@ struct FeedEventView: View, Equatable {
           accessibilityNoun: "replied note",
           role: .replyParent
         )
-        eventSurface(showsReplyLine: false)
+        eventSurface(showsReplyLine: false, usesCompactReplyAvatar: true)
           .padding(.leading, EventCardLayoutMetrics.contentLeadingInset)
           .overlay(alignment: .topLeading) { ReplyThreadElbow.line }
       }
     } else {
-      eventSurface(showsReplyLine: true)
+      eventSurface(showsReplyLine: true, usesCompactReplyAvatar: false)
     }
   }
 
-  private func eventSurface(showsReplyLine: Bool) -> some View {
+  private func eventSurface(
+    showsReplyLine: Bool,
+    usesCompactReplyAvatar: Bool
+  ) -> some View {
     EventCardSurface(
       event: event,
       layout: .standard,
+      usesCompactReplyAvatar: usesCompactReplyAvatar,
       displayName: displayName,
       profileAvatarURL: profileAvatarURL,
       isAuthorNIP05Verified: isAuthorNIP05Verified,
@@ -1003,7 +1036,8 @@ struct FeedEventView: View, Equatable {
           Text(
             NostrInlineText.resolvingProfileMentions(
               in: content,
-              displayNamesByPublicKey: supplement?.mentionProfileNames ?? [:]
+              displayNamesByPublicKey: supplement?.mentionProfileNames ?? [:],
+              font: .subheadline.weight(.semibold)
             )
           )
           .font(.subheadline)
@@ -2365,8 +2399,6 @@ struct EventView: View {
   @State private var renderedMediaShapes = EventRenderedMediaShapes()
   @State private var isContentExpanded = false
   @State private var hasRevealedContentWarning = false
-  @State private var mentionProfileRequests: [String: ProfileSearchRequest] = [:]
-  @State private var authorProfileRequest: ProfileSearchRequest?
 
   init(
     threadItem: ThreadItem,
@@ -2459,10 +2491,6 @@ struct EventView: View {
     .task(id: authorProfileMetadataTaskID) {
       requestAuthorProfileIfNeeded()
     }
-    .onDisappear {
-      authorProfileRequest?.cancel()
-      authorProfileRequest = nil
-    }
     .onChange(of: coordinator.blurredImages) { _, _ in
       resetBlurState()
     }
@@ -2551,15 +2579,12 @@ struct EventView: View {
   @MainActor
   private func requestAuthorProfileIfNeeded() {
     guard userProfiles.first?.hasFeedDisplayMetadata != true else { return }
-    guard authorProfileRequest == nil else { return }
 
-    let publicKey = event.pubkey.lowercased()
-    let repository = NostrProfileSearchRepository(nostrData: nostrData)
-    authorProfileRequest = repository.search(mode: .publicKey(publicKey), limit: 1) { _ in
-      Task { @MainActor in
-        authorProfileRequest = nil
-      }
-    }
+    ProfileMetadataHydrator.shared.requestMissingProfiles(
+      publicKeys: [event.pubkey],
+      nostrData: nostrData,
+      allowsExternalRelayReads: !keyManager.requiresAuthenticationForExternalRelayReads
+    )
   }
 
   private var authorNIP05VerificationTaskID: String {
@@ -2620,22 +2645,18 @@ struct EventView: View {
   @MainActor
   private func requestMissingMentionProfiles() {
     let names = mentionProfileNames
-    let repository = NostrProfileSearchRepository(nostrData: nostrData)
-
-    for publicKey in mentionPublicKeys {
+    let missingMentionKeys = mentionPublicKeys.filter { publicKey in
       let cachedName = names[publicKey]?
         .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-      guard cachedName.isEmpty, mentionProfileRequests[publicKey] == nil else { continue }
-
-      mentionProfileRequests[publicKey] = repository.search(
-        mode: .publicKey(publicKey),
-        limit: 1
-      ) { _ in
-        Task { @MainActor in
-          mentionProfileRequests[publicKey] = nil
-        }
-      }
+      return cachedName.isEmpty
     }
+    guard !missingMentionKeys.isEmpty else { return }
+
+    ProfileMetadataHydrator.shared.requestMissingProfiles(
+      publicKeys: missingMentionKeys,
+      nostrData: nostrData,
+      allowsExternalRelayReads: !keyManager.requiresAuthenticationForExternalRelayReads
+    )
   }
 
   private var reposterNIP05VerificationTaskID: String {
@@ -3205,6 +3226,7 @@ struct EventActionBar: View {
   @State private var isPublishingRepost = false
   @State private var pendingReactionEventID: String?
   @State private var pendingRepostEventID: String?
+  @State private var zapSenderProfileRevision = 0
   @State private var likePopID = UUID()
 
   init(
@@ -3234,6 +3256,9 @@ struct EventActionBar: View {
       .task(id: event.id) {
         storedEngagement.track(event.id)
         nostrData.requestZapReceipts(forEventID: event.id)
+      }
+      .task(id: zapSenderProfileHydrationKey) {
+        hydrateMissingZapSenderProfilesIfNeeded()
       }
       .onChange(of: isLiked) { _, newValue in
         guard newValue else { return }
@@ -3315,6 +3340,7 @@ struct EventActionBar: View {
   }
 
   private var zapSenders: [ZapSenderSummary] {
+    _ = zapSenderProfileRevision
     let totals = ZapSenderAggregation.grouped(receipts: Array(zapReceipts))
     let keys = Set(totals.filter { !$0.isAnonymous }.map(\.publicKey))
     guard !keys.isEmpty else {
@@ -3327,6 +3353,35 @@ struct EventActionBar: View {
     let fetched = (try? modelContext.fetch(descriptor)) ?? []
     let profiles = Dictionary(fetched.map { ($0.publicKey, $0) }, uniquingKeysWith: { first, _ in first })
     return ZapSenderSummary.make(totals: totals, profiles: profiles)
+  }
+
+  private var missingZapSenderPublicKeys: [String] {
+    zapSenders.compactMap { sender in
+      guard !sender.isAnonymous,
+        !(sender.profile?.name.isValidName() ?? false)
+      else {
+        return nil
+      }
+      return sender.publicKey.lowercased()
+    }
+  }
+
+  private var zapSenderProfileHydrationKey: String {
+    "\(event.id)|\(missingZapSenderPublicKeys.sorted().joined(separator: ","))"
+  }
+
+  @MainActor
+  private func hydrateMissingZapSenderProfilesIfNeeded() {
+    let missingKeys = missingZapSenderPublicKeys
+    guard !missingKeys.isEmpty else { return }
+
+    ProfileMetadataHydrator.shared.requestMissingProfiles(
+      publicKeys: missingKeys,
+      nostrData: nostrData,
+      allowsExternalRelayReads: !keyManager.requiresAuthenticationForExternalRelayReads
+    ) {
+      zapSenderProfileRevision += 1
+    }
   }
 
   private func openZappersSheet() {
@@ -4568,6 +4623,7 @@ private struct ReactionButtonStyle: ButtonStyle {
 private struct EventReferencePreviewModel: Equatable {
   let item: FeedItem
   let profile: FeedProfileSnapshot?
+  var mentionProfileNames: [String: String] = [:]
 }
 
 /// A quoted poll or voice message: resolved by id only, never a thread.
@@ -4929,11 +4985,11 @@ struct OutgoingNotePreview: View {
   let authorAvatarURL: URL?
 
   @EnvironmentObject private var coordinator: Coordinator
+  @Environment(\.modelContext) private var modelContext
 
   var body: some View {
     let presentation = EventRenderCache.shared.rendered(for: event)
-    let excerpt = (presentation.contentWithoutImageLinks ?? presentation.contentFormatted)
-      .map { String($0.characters).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+    let excerpt = resolvedExcerpt(from: presentation)
     let thumbnail = ReplyContextThumbnail.Media(
       presentation: presentation,
       loadsImage: loadsThumbnail
@@ -4953,12 +5009,21 @@ struct OutgoingNotePreview: View {
           EventPublicationTimeView(date: event.createdAt, updatesPeriodically: false)
         }
 
-        Text(excerpt.isEmpty ? (thumbnail?.label ?? "Note") : excerpt)
-          .font(.subheadline)
-          .foregroundStyle(excerpt.isEmpty ? .secondary : .primary)
-          .lineLimit(3)
-          .multilineTextAlignment(.leading)
-          .frame(maxWidth: .infinity, alignment: .leading)
+        if let excerpt {
+          Text(excerpt)
+            .font(.subheadline)
+            .foregroundStyle(.primary)
+            .lineLimit(3)
+            .multilineTextAlignment(.leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+          Text(thumbnail?.label ?? "Note")
+            .font(.subheadline)
+            .foregroundStyle(.secondary)
+            .lineLimit(3)
+            .multilineTextAlignment(.leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
       }
 
       if let thumbnail {
@@ -4968,6 +5033,14 @@ struct OutgoingNotePreview: View {
     .embedCard()
     .accessibilityElement(children: .combine)
     .accessibilityLabel("Post by \(authorDisplayName)")
+  }
+
+  private func resolvedExcerpt(from presentation: EventPresentationModel) -> AttributedString? {
+    let names = EventReferenceExcerpt.cachedMentionNames(
+      forContent: event.content,
+      in: modelContext
+    )
+    return EventReferenceExcerpt.attributedString(from: presentation, mentionNames: names)
   }
 
   /// The thumbnail follows the note's media rules: it loads only when
@@ -5125,13 +5198,6 @@ private struct EventReferenceCard: View {
     case notFound
     /// A relay did not answer, so it may exist: offered again with a retry.
     case couldNotLoad
-
-    var isResolved: Bool {
-      switch self {
-      case .resolved, .resolvedLookupOnly: true
-      case .loading, .externalRelayAuthorization, .notFound, .couldNotLoad: false
-      }
-    }
   }
 
   let configuration: EventReferencePreview
@@ -5147,8 +5213,6 @@ private struct EventReferenceCard: View {
   @State private var phase: Phase = .loading
   /// Bumped by Try Again, which restarts the lookup.
   @State private var attempt = 0
-  @State private var profileRequest: ProfileSearchRequest?
-  @State private var profileRequestID: UUID?
   @State private var externalRelayApprovalPublicKey: String?
   @State private var isAuthorizingExternalRelay = false
 
@@ -5156,15 +5220,8 @@ private struct EventReferenceCard: View {
     Group {
       switch configuration.role {
       case .quote:
-        // Only a placeholder keeps a minimum height (centered in it), so the
-        // row does not jump while the quote loads. Resolved content takes its
-        // own height, or a short quote gets more space above than at its side.
         phaseContent
-          .frame(
-            maxWidth: .infinity,
-            minHeight: displayPhase.isResolved ? nil : 88,
-            alignment: .leading
-          )
+          .frame(maxWidth: .infinity, alignment: .leading)
           .embedCard()
       case .replyParent:
         replyParentContent
@@ -5173,30 +5230,42 @@ private struct EventReferenceCard: View {
     .task(id: attempt) {
       await resolveReference()
     }
-    .onDisappear {
-      profileRequest?.cancel()
-      profileRequest = nil
-      profileRequestID = nil
+    .task(id: reference.id) {
+      await observeArrivalWhileUnresolved()
+    }
+    .task(id: resolvedProfileObserverTaskID) {
+      await observePersistedProfilesWhileMissingMetadata()
     }
   }
 
   // A new hosting cell measures its content before .task runs. Supply the
   // same view tree on that first pass, including media and safety checks.
   private var displayPhase: Phase {
-    guard case .loading = phase, reference.id != sourceEventID else { return phase }
-    switch nostrData.cachedQuote(for: reference) {
-    case .note(let item):
-      return .resolved(EventReferencePreviewModel(item: item, profile: nil))
-    case .lookupOnly(let event):
-      return .resolvedLookupOnly(LookupOnlyPreviewModel(event: event, profile: nil))
-    case nil:
+    guard reference.id != sourceEventID else { return phase }
+    switch phase {
+    case .loading, .couldNotLoad, .notFound, .externalRelayAuthorization:
+      return cachedResolvedPhase ?? phase
+    case .resolved, .resolvedLookupOnly:
       return phase
     }
   }
 
-  /// The answered note as a post, or its loading placeholder, both with the
-  /// avatar column the thread line leaves from. Any other phase keeps the
-  /// card, in the content column.
+  private var cachedResolvedPhase: Phase? {
+    switch nostrData.cachedQuote(for: reference) {
+    case .note(let item):
+      return .resolved(resolvedPreviewModel(for: item))
+    case .lookupOnly(let event):
+      return .resolvedLookupOnly(
+        LookupOnlyPreviewModel(event: event, profile: profileSnapshot(for: event.publicKey))
+      )
+    case nil:
+      return nil
+    }
+  }
+
+  /// The answered note as a post, its loading placeholder, or its fallback card
+  /// beside a neutral grayscale placeholder avatar so the thread stem always
+  /// starts below an avatar.
   @ViewBuilder
   private var replyParentContent: some View {
     let current = displayPhase
@@ -5208,15 +5277,28 @@ private struct EventReferenceCard: View {
       case .resolved(let preview) where showsPost:
         EventView(replyParent: preview.item)
       default:
-        phaseContent
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .embedCard()
-          .padding(.leading, EventCardLayoutMetrics.contentLeadingInset)
+        HStack(alignment: .top, spacing: EventCardLayoutMetrics.avatarContentSpacing) {
+          IdentityFaceAvatarView(
+            identity: "key-manager-placeholder",
+            animatesEyes: false,
+            isPlaceholder: true
+          )
+          .frame(width: EventCardLayoutMetrics.avatarSize, height: EventCardLayoutMetrics.avatarSize)
+          .frame(
+            width: EventCardLayoutMetrics.avatarColumnWidth,
+            height: EventCardLayoutMetrics.avatarFrameHeight
+          )
+
+          phaseContent
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .embedCard()
+        }
+        .padding(.vertical, EventCardLayoutMetrics.cardVerticalPadding)
       }
     }
     .padding(.bottom, ReplyThreadMetrics.spacing)
     .background(alignment: .topLeading) {
-      ReplyThreadStem(startsBelowAvatar: showsPost || current == .loading)
+      ReplyThreadStem()
     }
   }
 
@@ -5239,11 +5321,21 @@ private struct EventReferenceCard: View {
             configuration.unloadableTitle,
             systemImage: "exclamationmark.arrow.triangle.2.circlepath"
           )
-          Button("Try Again") {
+
+          Button {
             attempt += 1
+          } label: {
+            Text("Try Again")
+              .font(.subheadline.weight(.semibold))
+              .foregroundStyle(.tint)
+              .lineLimit(1)
+              .fixedSize(horizontal: true, vertical: false)
+              .padding(.vertical, 10)
+              .padding(.leading, 8)
+              .contentShape(Rectangle())
           }
-          .buttonStyle(.bordered)
-          .controlSize(.small)
+          .buttonStyle(.plain)
+          .padding(.vertical, -10)
         }
       case .externalRelayAuthorization(let relayURLs):
         Button(action: authorizeExternalRelayRead) {
@@ -5294,7 +5386,10 @@ private struct EventReferenceCard: View {
   private func resolvedPreview(_ preview: EventReferencePreviewModel) -> some View {
     let quotedEvent = EventViewModel(feedItem: preview.item)
     let quotedPresentation = EventRenderCache.shared.rendered(for: quotedEvent)
-    let excerpt = excerpt(from: quotedPresentation)
+    let excerpt = resolvedExcerpt(
+      from: quotedPresentation,
+      mentionNames: preview.mentionProfileNames
+    )
 
     return VStack(alignment: .leading, spacing: 8) {
       Button {
@@ -5307,7 +5402,7 @@ private struct EventReferenceCard: View {
             date: preview.item.eventCreatedAt
           )
 
-          if !excerpt.isEmpty {
+          if let excerpt {
             Text(excerpt)
               .font(.subheadline)
               .foregroundStyle(.primary)
@@ -5397,8 +5492,8 @@ private struct EventReferenceCard: View {
     // Refresh the author without collapsing the already measured content.
     switch phase {
     case .resolved(let preview):
-      applyStoredQuotedAuthorProfile(for: preview.item.pubkey)
-      requestQuotedAuthorProfileIfNeeded(for: preview.item.pubkey)
+      applyStoredQuotedProfiles(for: preview.item)
+      requestQuotedNoteProfilesIfNeeded(for: preview.item)
       return
     case .resolvedLookupOnly(let preview):
       applyStoredQuotedAuthorProfile(for: preview.event.publicKey)
@@ -5423,14 +5518,9 @@ private struct EventReferenceCard: View {
 
     switch resolution {
     case .note(let item):
-      phase = .resolved(
-        EventReferencePreviewModel(
-          item: item,
-          profile: profileSnapshot(for: item.pubkey)
-        )
-      )
+      phase = .resolved(resolvedPreviewModel(for: item))
       configuration.onResolvedTextNote?(item)
-      requestQuotedAuthorProfileIfNeeded(for: item.pubkey)
+      requestQuotedNoteProfilesIfNeeded(for: item)
     case .lookupOnly(let event):
       phase = .resolvedLookupOnly(
         LookupOnlyPreviewModel(event: event, profile: profileSnapshot(for: event.publicKey))
@@ -5461,33 +5551,190 @@ private struct EventReferenceCard: View {
     }
   }
 
+  private var resolvedProfileObserverTaskID: String {
+    switch phase {
+    case .resolved(let preview) where hasMissingQuotedProfileMetadata(for: preview.item):
+      return "resolved:\(preview.item.eventId):\(preview.profile?.name ?? ""):\(preview.mentionProfileNames.count)"
+    case .resolvedLookupOnly(let preview) where preview.profile?.name.isValidName() != true:
+      return "lookup-only:\(preview.event.id)"
+    default:
+      return "complete"
+    }
+  }
+
+  private func hasMissingQuotedProfileMetadata(for item: FeedItem) -> Bool {
+    var keys = [item.pubkey.lowercased()]
+    keys.append(contentsOf: NostrInlineText.profileMentionPublicKeys(in: item.content).prefix(8).map {
+      $0.lowercased()
+    })
+    let stored = storedProfilesByPublicKey(for: keys)
+    return keys.contains { stored[$0]?.hasFeedDisplayMetadata != true }
+  }
+
   @MainActor
-  private func requestQuotedAuthorProfileIfNeeded(for publicKey: String) {
-    let key = publicKey.lowercased()
-    if storedAuthorProfile(for: key)?.hasDisplayMetadata == true {
+  private func observePersistedProfilesWhileMissingMetadata() async {
+    let resolvedItem: FeedItem?
+    let resolvedLookupKey: String?
+    switch phase {
+    case .resolved(let preview) where hasMissingQuotedProfileMetadata(for: preview.item):
+      resolvedItem = preview.item
+      resolvedLookupKey = nil
+    case .resolvedLookupOnly(let preview) where preview.profile?.name.isValidName() != true:
+      resolvedItem = nil
+      resolvedLookupKey = preview.event.publicKey
+    default:
       return
     }
 
-    profileRequest?.cancel()
-    let requestID = UUID()
-    profileRequestID = requestID
-    let repository = NostrProfileSearchRepository(nostrData: nostrData)
-    profileRequest = repository.search(mode: .publicKey(key), limit: 1) { profiles in
+    let nostrData = nostrData
+    let (stream, continuation) = AsyncStream.makeStream(of: Void.self)
+    let observerID = nostrData.observePersistedProfiles {
       Task { @MainActor in
-        guard profileRequestID == requestID else { return }
-        profileRequest = nil
-
-        if let profile = profiles.first(where: { $0.publicKey == key }) {
-          let identifier = profile.nip05.trimmingCharacters(in: .whitespacesAndNewlines)
-          if NIP05.parse(identifier) != nil {
-            await nostrData.verifyNIP05IfNeeded(forPublicKey: key, identifier: identifier)
+        if let resolvedItem {
+          applyStoredQuotedProfiles(for: resolvedItem)
+          if !hasMissingQuotedProfileMetadata(for: resolvedItem) {
+            continuation.finish()
+          }
+        } else if let resolvedLookupKey {
+          applyStoredQuotedAuthorProfile(for: resolvedLookupKey)
+          if profileSnapshot(for: resolvedLookupKey)?.name.isValidName() == true {
+            continuation.finish()
           }
         }
-
-        guard profileRequestID == requestID else { return }
-        applyStoredQuotedAuthorProfile(for: key)
       }
     }
+    defer {
+      nostrData.removePersistedProfileObserver(observerID)
+      continuation.finish()
+    }
+    for await _ in stream {}
+  }
+
+  @MainActor
+  private func observeArrivalWhileUnresolved() async {
+    guard reference.id != sourceEventID else { return }
+    if promoteFromCachedQuoteIfAvailable() {
+      return
+    }
+
+    let noteID = reference.id
+    let targetKind = reference.kind
+    let nostrData = nostrData
+    let (stream, continuation) = AsyncStream.makeStream(of: Void.self)
+
+    let rememberedObserverID = nostrData.observeRememberedNote(eventID: noteID) {
+      if promoteFromCachedQuoteIfAvailable() {
+        continuation.finish()
+      }
+    }
+    let storedObserverID = RelayEventIngester.shared.observeStoredEvents { events in
+      for event in events where event.id == noteID {
+        if let targetKind, event.kind.integerValue != targetKind {
+          continue
+        }
+        if event.kind == .textNote,
+          let item = NostrRelay.lookedUpItems([event], eventID: noteID).first
+        {
+          nostrData.rememberTextNote(item)
+        } else if LookupOnlyEventKind.contains(event.kind.integerValue),
+          let lookupOnly = LookupOnlyEvent(event: event)
+        {
+          EmbeddedEventLookup.remember(lookupOnly)
+          if promoteFromCachedQuoteIfAvailable() {
+            continuation.finish()
+          }
+        }
+      }
+    }
+
+    defer {
+      nostrData.removeRememberedNoteObserver(id: rememberedObserverID, eventID: noteID)
+      RelayEventIngester.shared.removeObserver(storedObserverID)
+      continuation.finish()
+    }
+
+    for await _ in stream {}
+  }
+
+  @MainActor
+  @discardableResult
+  private func promoteFromCachedQuoteIfAvailable() -> Bool {
+    switch phase {
+    case .resolved, .resolvedLookupOnly:
+      return true
+    case .loading, .couldNotLoad, .notFound, .externalRelayAuthorization:
+      break
+    }
+
+    switch nostrData.cachedQuote(for: reference) {
+    case .note(let item):
+      phase = .resolved(resolvedPreviewModel(for: item))
+      configuration.onResolvedTextNote?(item)
+      requestQuotedNoteProfilesIfNeeded(for: item)
+      return true
+    case .lookupOnly(let event):
+      phase = .resolvedLookupOnly(
+        LookupOnlyPreviewModel(event: event, profile: profileSnapshot(for: event.publicKey))
+      )
+      requestQuotedAuthorProfileIfNeeded(for: event.publicKey)
+      return true
+    case nil:
+      return false
+    }
+  }
+
+  @MainActor
+  private func requestQuotedNoteProfilesIfNeeded(for item: FeedItem) {
+    var orderedKeys: [String] = [item.pubkey.lowercased()]
+    var seenKeys = Set(orderedKeys)
+    for mentionKey in NostrInlineText.profileMentionPublicKeys(in: item.content).prefix(8) {
+      let key = mentionKey.lowercased()
+      if seenKeys.insert(key).inserted {
+        orderedKeys.append(key)
+      }
+    }
+
+    let stored = storedProfilesByPublicKey(for: orderedKeys)
+    let missingKeys = orderedKeys.filter { key in
+      stored[key]?.hasFeedDisplayMetadata != true
+    }
+    guard !missingKeys.isEmpty else { return }
+
+    ProfileMetadataHydrator.shared.requestMissingProfiles(
+      publicKeys: missingKeys,
+      nostrData: nostrData,
+      allowsExternalRelayReads: !keyManager.requiresAuthenticationForExternalRelayReads
+    ) {
+      applyStoredQuotedProfiles(for: item)
+    }
+  }
+
+  @MainActor
+  private func requestQuotedAuthorProfileIfNeeded(for publicKey: String) {
+    let key = publicKey.lowercased()
+    if storedProfilesByPublicKey(for: [key])[key]?.hasFeedDisplayMetadata == true {
+      return
+    }
+
+    ProfileMetadataHydrator.shared.requestMissingProfiles(
+      publicKeys: [key],
+      nostrData: nostrData,
+      allowsExternalRelayReads: !keyManager.requiresAuthenticationForExternalRelayReads
+    ) {
+      applyStoredQuotedAuthorProfile(for: key)
+    }
+  }
+
+  @MainActor
+  private func applyStoredQuotedProfiles(for item: FeedItem) {
+    guard case .resolved(let preview) = phase,
+      preview.item.eventId == item.eventId
+    else {
+      return
+    }
+    let updated = resolvedPreviewModel(for: preview.item)
+    guard updated != preview else { return }
+    phase = .resolved(updated)
   }
 
   @MainActor
@@ -5499,7 +5746,11 @@ private struct EventReferenceCard: View {
     case .resolved(let preview) where preview.item.pubkey.lowercased() == key:
       guard snapshot != preview.profile else { return }
       phase = .resolved(
-        EventReferencePreviewModel(item: preview.item, profile: snapshot)
+        EventReferencePreviewModel(
+          item: preview.item,
+          profile: snapshot,
+          mentionProfileNames: preview.mentionProfileNames
+        )
       )
     case .resolvedLookupOnly(let preview) where preview.event.publicKey == key:
       guard snapshot != preview.profile else { return }
@@ -5511,19 +5762,43 @@ private struct EventReferenceCard: View {
     }
   }
 
-  private func profileSnapshot(for publicKey: String) -> FeedProfileSnapshot? {
-    storedAuthorProfile(for: publicKey.lowercased())?.snapshot
+  private func resolvedPreviewModel(for item: FeedItem) -> EventReferencePreviewModel {
+    let authorKey = item.pubkey.lowercased()
+    let mentionKeys = Array(NostrInlineText.profileMentionPublicKeys(in: item.content).prefix(8))
+    let stored = storedProfilesByPublicKey(for: [authorKey] + mentionKeys)
+    let authorSnapshot = stored[authorKey].map(FeedProfileSnapshot.init)
+    let mentionNames = Dictionary(
+      mentionKeys.compactMap { key -> (String, String)? in
+        let lowered = key.lowercased()
+        guard let name = stored[lowered]?.name else { return nil }
+        return (lowered, name)
+      },
+      uniquingKeysWith: { first, _ in first }
+    )
+    return EventReferencePreviewModel(
+      item: item,
+      profile: authorSnapshot,
+      mentionProfileNames: mentionNames
+    )
   }
 
-  private func storedAuthorProfile(for publicKey: String) -> (snapshot: FeedProfileSnapshot, hasDisplayMetadata: Bool)? {
-    let targetPublicKey = publicKey
+  private func profileSnapshot(for publicKey: String) -> FeedProfileSnapshot? {
+    let key = publicKey.lowercased()
+    return storedProfilesByPublicKey(for: [key])[key].map(FeedProfileSnapshot.init)
+  }
+
+  private func storedProfilesByPublicKey(for publicKeys: [String]) -> [String: RUserProfile] {
+    let keys = Set(publicKeys.map { $0.lowercased() })
+    guard !keys.isEmpty else { return [:] }
     let context = ModelContext(nostrData.modelContainer)
-    var descriptor = FetchDescriptor<RUserProfile>(
-      predicate: #Predicate { $0.publicKey == targetPublicKey }
+    let descriptor = FetchDescriptor<RUserProfile>(
+      predicate: #Predicate { keys.contains($0.publicKey) }
     )
-    descriptor.fetchLimit = 1
-    guard let profile = try? context.fetch(descriptor).first else { return nil }
-    return (FeedProfileSnapshot(profile: profile), profile.hasFeedDisplayMetadata)
+    let profiles = (try? context.fetch(descriptor)) ?? []
+    return Dictionary(
+      profiles.map { ($0.publicKey.lowercased(), $0) },
+      uniquingKeysWith: { first, _ in first }
+    )
   }
 
   private func displayName(for preview: LookupOnlyPreviewModel) -> String {
@@ -5542,10 +5817,11 @@ private struct EventReferenceCard: View {
     ).displayName
   }
 
-  private func excerpt(from presentation: EventPresentationModel) -> String {
-    let visible = presentation.contentWithoutImageLinks ?? presentation.contentFormatted
-    guard let visible else { return "" }
-    return String(visible.characters).trimmingCharacters(in: .whitespacesAndNewlines)
+  private func resolvedExcerpt(
+    from presentation: EventPresentationModel,
+    mentionNames: [String: String]
+  ) -> AttributedString? {
+    EventReferenceExcerpt.attributedString(from: presentation, mentionNames: mentionNames)
   }
 
   /// A quoted poll or voice message follows the rules of a quoted note:
@@ -5637,6 +5913,65 @@ struct EventPresentationModel {
 
   func aspectRatio(for url: URL) -> CGFloat? {
     mediaDimensions[url]?.aspectRatio
+  }
+}
+
+enum EventReferenceExcerpt {
+  static func attributedString(
+    from presentation: EventPresentationModel,
+    mentionNames: [String: String],
+    font: Font = .subheadline.weight(.semibold)
+  ) -> AttributedString? {
+    guard let visible = presentation.contentWithoutImageLinks ?? presentation.contentFormatted else {
+      return nil
+    }
+    let resolved = NostrInlineText.resolvingProfileMentions(
+      in: visible,
+      displayNamesByPublicKey: mentionNames,
+      font: font
+    )
+    let trimmed = NostrInlineText.trimmingBoundaryWhitespace(from: resolved)
+    return trimmed.characters.isEmpty ? nil : trimmed
+  }
+
+  static func plainText(
+    id: String,
+    content: String,
+    mentionNames: [String: String]
+  ) -> String {
+    let presentation = EventRenderCache.shared.rendered(id: id, content: content)
+    if let formatted = attributedString(from: presentation, mentionNames: mentionNames) {
+      return String(formatted.characters)
+    }
+    return NostrInlineText.displayContent(content)
+  }
+
+  static func cachedMentionNames(
+    forContents contents: [String],
+    in context: ModelContext
+  ) -> [String: String] {
+    var keys = Set<String>()
+    for content in contents {
+      for key in NostrInlineText.profileMentionPublicKeys(in: content).prefix(8) {
+        keys.insert(key.lowercased())
+      }
+    }
+    guard !keys.isEmpty else { return [:] }
+    let descriptor = FetchDescriptor<RUserProfile>(
+      predicate: #Predicate { keys.contains($0.publicKey) }
+    )
+    let profiles = (try? context.fetch(descriptor)) ?? []
+    return Dictionary(
+      profiles.map { ($0.publicKey.lowercased(), $0.name) },
+      uniquingKeysWith: { first, _ in first }
+    )
+  }
+
+  static func cachedMentionNames(
+    forContent content: String,
+    in context: ModelContext
+  ) -> [String: String] {
+    cachedMentionNames(forContents: [content], in: context)
   }
 }
 

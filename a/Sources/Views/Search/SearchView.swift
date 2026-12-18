@@ -21,7 +21,6 @@ struct SearchView: View {
   @State private var peopleSearch = ProfileSearchController()
   @State private var suggestions: [ProfileSearchResult] = []
   @State private var recommendedProfiles: [String: ProfileSearchProfile] = [:]
-  @State private var recommendedProfileRequests: [ProfileSearchRequest] = []
 
   var body: some View {
     Group {
@@ -74,8 +73,6 @@ struct SearchView: View {
     }
     .onDisappear {
       peopleSearch.cancel()
-      recommendedProfileRequests.forEach { $0.cancel() }
-      recommendedProfileRequests = []
     }
   }
 
@@ -367,22 +364,23 @@ struct SearchView: View {
   }
 
   private func refreshRecommendedAccounts() {
-    recommendedProfileRequests.forEach { $0.cancel() }
-    recommendedProfileRequests = []
-
-    let repository = NostrProfileSearchRepository(nostrData: nostrData)
-    for account in visibleRecommendedAccounts {
+    let accounts = visibleRecommendedAccounts
+    for account in accounts {
       if let cachedProfile = profile(for: account.publicKey) {
         recommendedProfiles[account.publicKey] = cachedProfile
       }
+    }
 
-      let request = repository.search(mode: .publicKey(account.publicKey), limit: 1) { profiles in
-        guard let profile = profiles.first else { return }
-        Task { @MainActor in
-          recommendedProfiles[account.publicKey] = profile
+    ProfileMetadataHydrator.shared.requestMissingProfiles(
+      publicKeys: accounts.map(\.publicKey),
+      nostrData: nostrData,
+      allowsExternalRelayReads: !keyManager.requiresAuthenticationForExternalRelayReads
+    ) {
+      for account in visibleRecommendedAccounts {
+        if let cachedProfile = profile(for: account.publicKey) {
+          recommendedProfiles[account.publicKey] = cachedProfile
         }
       }
-      recommendedProfileRequests.append(request)
     }
   }
 

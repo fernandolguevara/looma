@@ -100,6 +100,7 @@ struct RootView: View {
   @State private var pendingActivityRoute: AppNavigation.Route?
   @State private var pendingExternalRoute: AppNavigation.Route?
   @State private var contentSafetySyncTask: Task<Void, Never>?
+  @State private var contentSafetySyncScopeID: String?
 
   init() {
     let safety = ContentSafetyStore()
@@ -243,7 +244,7 @@ struct RootView: View {
       activateSelectedIdentityRelays()
       moderation.activate(publicKey: keyManager.selectedPublicKeyHex)
       activateContentSafety()
-      synchronizeContentSafety()
+      synchronizeContentSafety(force: true)
       activateForegroundActivityNotifications()
       activateMessagingInbox(forceRefresh: true)
     }
@@ -266,7 +267,12 @@ struct RootView: View {
       }
     }
     .task(
-      id: "\(scenePhase == .active)|\(nostrData.isNetworkEnabled)|\(networkPathMonitor.isConnected)|\(keyManager.storedPublicKeyHexes.joined(separator: ","))|\(storedRelays.activeRelayAddresses.joined(separator: ","))"
+      id: [
+        String(scenePhase == .active), String(nostrData.isNetworkEnabled),
+        String(networkPathMonitor.isConnected), String(nostrData.localDataEpoch),
+        keyManager.storedPublicKeyHexes.joined(separator: ","),
+        storedRelays.activeRelayAddresses.joined(separator: ","),
+      ]
     ) {
       // At launch, on returning to the app, when the network comes back and
       // when a key is added: the sidebar lists every stored key, not only the
@@ -848,17 +854,28 @@ extension RootView {
     )
   }
 
-  func synchronizeContentSafety() {
-    contentSafetySyncTask?.cancel()
-
+  func synchronizeContentSafety(force: Bool = false) {
     guard let ownerPublicKey = keyManager.publicKeyHex(for: keyManager.selectedKey) else {
+      contentSafetySyncTask?.cancel()
       contentSafetySyncTask = nil
+      contentSafetySyncScopeID = nil
       return
     }
 
     let privateKeyHex = keyManager.selectedPrivateKeyHex
     let expectedScopeID = ownerPublicKey.lowercased()
+    if !force, contentSafetySyncTask != nil, contentSafetySyncScopeID == expectedScopeID {
+      return
+    }
+
+    contentSafetySyncTask?.cancel()
+    contentSafetySyncScopeID = expectedScopeID
     contentSafetySyncTask = Task {
+      defer {
+        if !Task.isCancelled, contentSafetySyncScopeID == expectedScopeID {
+          contentSafetySyncTask = nil
+        }
+      }
       do {
         let remoteBlockedPublicKeys = try await NostrMuteRepository().snapshot(
           ownerPublicKey: ownerPublicKey,
