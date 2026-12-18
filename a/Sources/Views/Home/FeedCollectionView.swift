@@ -94,6 +94,7 @@ struct FeedCollectionView<
     collectionView.alwaysBounceVertical = true
     collectionView.keyboardDismissMode = .interactive
     collectionView.contentInsetAdjustmentBehavior = .always
+    collectionView.selfSizingInvalidation = .enabledIncludingConstraints
     collectionView.delegate = coordinator
     collectionView.prefetchDataSource = coordinator
     coordinator.attach(to: collectionView)
@@ -255,6 +256,10 @@ struct FeedCollectionView<
           nearEndReportedRowCount = nil
         }
 
+        if isNewList {
+          showFirstRow()
+        }
+
         var snapshot: NSDiffableDataSourceSnapshot<Int, Item>
         if structureChanged {
           snapshot = NSDiffableDataSourceSnapshot()
@@ -279,6 +284,9 @@ struct FeedCollectionView<
 
       if isNewList {
         showFirstRow()
+        if let collectionView, collectionView.window != nil, collectionView.bounds.width > 0 {
+          collectionView.setNeedsLayout()
+        }
       }
 
       if let previousRequest = self.scrollToTopRequest, previousRequest != scrollToTopRequest {

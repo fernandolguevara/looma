@@ -197,6 +197,7 @@ struct IdentityFaceAvatarView: View {
   private let catalog: IdentityFaceMotionCatalog
   private let descriptor: IdentityFaceDescriptor
   private let animatesEyes: Bool
+  private let isPlaceholder: Bool
 
   @State private var gazeOffset = CGSize.zero
   @State private var eyeOpenAmount: CGFloat = 1
@@ -205,12 +206,14 @@ struct IdentityFaceAvatarView: View {
   init(
     identity: String,
     version: IdentityFaceVersion = .current,
-    animatesEyes: Bool = true
+    animatesEyes: Bool = true,
+    isPlaceholder: Bool = false
   ) {
     let catalog = IdentityFaceMotionCatalog.v1
     self.catalog = catalog
     descriptor = IdentityFaceDescriptor(identity: identity, version: version, catalog: catalog)
     self.animatesEyes = animatesEyes
+    self.isPlaceholder = isPlaceholder
   }
 
   var body: some View {
@@ -223,7 +226,7 @@ struct IdentityFaceAvatarView: View {
 
       ZStack {
         Circle()
-          .fill(descriptor.color.swiftUIColor)
+          .fill(isPlaceholder ? SkeletonTone.resting : descriptor.color.swiftUIColor)
 
         HStack(spacing: eyeGap) {
           eye
@@ -259,7 +262,7 @@ struct IdentityFaceAvatarView: View {
   }
 
   private var shouldAnimate: Bool {
-    animatesEyes && isVisible && scenePhase == .active && !reduceMotion
+    !isPlaceholder && animatesEyes && isVisible && scenePhase == .active && !reduceMotion
   }
 
   @MainActor

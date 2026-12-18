@@ -184,7 +184,9 @@ final class HomeFeedController: ObservableObject {
   @Published private(set) var pendingNewerCount = 0
   @Published private(set) var isLoadingOlder = false
   @Published private(set) var isLoadingNewer = false
+  @Published private(set) var loadingProgress: FeedPageProgress?
   @Published private(set) var hasReachedOlderEnd = false
+  @Published private(set) var didFailInitialLoad = false
   @Published private(set) var liveCollectionState: HomeLiveCollectionState =
     .inactive(needsRebase: false)
 
@@ -350,6 +352,8 @@ final class HomeFeedController: ObservableObject {
     self.scope = scope
     isLoadingOlder = false
     isLoadingNewer = false
+    loadingProgress = nil
+    didFailInitialLoad = false
     nostrData?.resetHomeLiveCollection(collecting: true)
 
     if updatingCrew {
@@ -393,9 +397,11 @@ final class HomeFeedController: ObservableObject {
     guard visibleItems.isEmpty, !isLoadingOlder else { return visibleItems.count }
 
     let initialItems = fetchCachedItems(through: nil, limit: initialPageSize)
+    nostrData?.rememberFeedNotes(initialItems)
     appendInitialVisibleItems(initialItems)
     if !initialItems.isEmpty {
       hasReachedOlderEnd = false
+      didFailInitialLoad = false
     }
     return visibleItems.count
   }
@@ -545,22 +551,32 @@ final class HomeFeedController: ObservableObject {
 
     if visibleItems.isEmpty {
       let cachedItems = fetchCachedItems(through: nil, limit: initialPageSize)
+      nostrData.rememberFeedNotes(cachedItems)
       appendInitialVisibleItems(cachedItems)
     }
 
     isLoadingOlder = true
+    loadingProgress = nil
     hasReachedOlderEnd = false
+    didFailInitialLoad = false
     let generation = feedGeneration
     let requestedScope = scope
     let page = await nostrData.fetchLatestFeedPage(
       scope: requestedScope,
       limit: relayFetchPageSize,
-      allowsExternalRelayReads: allowsExternalRelayReads
+      allowsExternalRelayReads: allowsExternalRelayReads,
+      onProgress: { [weak self] progress in
+        guard let self, generation == self.feedGeneration, requestedScope == self.scope else {
+          return
+        }
+        self.loadingProgress = progress
+      }
     )
 
     guard generation == feedGeneration, requestedScope == scope else { return 0 }
     guard isViewportActive else {
       isLoadingOlder = false
+      loadingProgress = nil
       return 0
     }
 
@@ -577,6 +593,7 @@ final class HomeFeedController: ObservableObject {
     olderBufferSource = olderBuffer.isEmpty ? "none" : "relay"
     updateOlderCursor()
     isLoadingOlder = false
+    loadingProgress = nil
 
     if visibleItems.isEmpty {
       if let cursor = page.cursor {
@@ -584,6 +601,8 @@ final class HomeFeedController: ObservableObject {
         loadOlder(trigger: "bootstrap-filtered-page")
       } else if page.exhausted {
         hasReachedOlderEnd = true
+      } else {
+        didFailInitialLoad = true
       }
     }
 
@@ -601,6 +620,8 @@ final class HomeFeedController: ObservableObject {
     clearCurrentPresentation()
     isLoadingOlder = false
     isLoadingNewer = false
+    loadingProgress = nil
+    didFailInitialLoad = false
     nostrData?.resetHomeLiveCollection(collecting: true)
     if bootstrapImmediately {
       bootstrap()
@@ -646,6 +667,7 @@ final class HomeFeedController: ObservableObject {
     olderCursor = nil
     clearOlderBuffer()
     hasReachedOlderEnd = false
+    didFailInitialLoad = false
     latestScrollOffsetPoints = 0
   }
 
@@ -666,6 +688,7 @@ final class HomeFeedController: ObservableObject {
         nostrData?.failHomeLatestRefresh()
       }
       isLoadingOlder = false
+      loadingProgress = nil
     }
     logDebug(
       "viewport active=\(isActive) rendered=\(visibleItems.count) buffer=\(olderBuffer.count) pending=\(pendingNewerCount)"
@@ -764,7 +787,13 @@ final class HomeFeedController: ObservableObject {
     guard isViewportActive else { return .unavailable }
 
     isLoadingNewer = true
-    defer { isLoadingNewer = false }
+    loadingProgress = nil
+    defer {
+      isLoadingNewer = false
+      if !isLoadingOlder {
+        loadingProgress = nil
+      }
+    }
     let generation = feedGeneration
     let requestedScope = scope
     let previouslyVisibleIDs = visibleIds
@@ -775,7 +804,13 @@ final class HomeFeedController: ObservableObject {
     let page = await nostrData.fetchLatestFeedPage(
       scope: requestedScope,
       limit: latestRelayFetchPageSize,
-      allowsExternalRelayReads: allowsExternalRelayReads
+      allowsExternalRelayReads: allowsExternalRelayReads,
+      onProgress: { [weak self] progress in
+        guard let self, generation == self.feedGeneration, requestedScope == self.scope else {
+          return
+        }
+        self.loadingProgress = progress
+      }
     )
 
     // The posts the counter promised are on the device: once the store holds
@@ -824,6 +859,7 @@ final class HomeFeedController: ObservableObject {
         .sorted(by: Self.sortNewestFirst)
         .prefix(initialPageSize)
     )
+    nostrData.rememberFeedNotes(latestItems)
 
     feedGeneration += 1
     visibleItems = latestItems
@@ -873,6 +909,7 @@ final class HomeFeedController: ObservableObject {
 
     visibleItems.insert(contentsOf: newerItems, at: 0)
     visibleIds.formUnion(newerItems.map(\.id))
+    nostrData.rememberFeedNotes(newerItems)
     return newerItems.count
   }
 
@@ -916,6 +953,8 @@ final class HomeFeedController: ObservableObject {
     }
 
     isLoadingOlder = true
+    loadingProgress = nil
+    didFailInitialLoad = false
 
     let generation = feedGeneration
     let requestedScope = scope
@@ -930,7 +969,13 @@ final class HomeFeedController: ObservableObject {
         scope: requestedScope,
         cursor: requestedCursor,
         limit: relayFetchPageSize,
-        allowsExternalRelayReads: allowsExternalRelayReads
+        allowsExternalRelayReads: allowsExternalRelayReads,
+        onProgress: { [weak self] progress in
+          guard let self, generation == self.feedGeneration, requestedScope == self.scope else {
+            return
+          }
+          self.loadingProgress = progress
+        }
       )
 
       await MainActor.run {
@@ -955,6 +1000,7 @@ final class HomeFeedController: ObservableObject {
     guard generation == feedGeneration else {
       if requestID == olderLoadSequence {
         isLoadingOlder = false
+        loadingProgress = nil
       }
       return
     }
@@ -972,6 +1018,7 @@ final class HomeFeedController: ObservableObject {
     prepareOlderBuffer(appendCandidates, source: "relay", updateCursor: false)
     guard isViewportActive else {
       isLoadingOlder = false
+      loadingProgress = nil
       logDebug(
         "older append deferred reason=viewport-inactive request#\(requestID) buffer=\(olderBuffer.count)"
       )
@@ -995,11 +1042,13 @@ final class HomeFeedController: ObservableObject {
 
     if appendedCount > 0 {
       isLoadingOlder = false
+      loadingProgress = nil
       return
     }
 
     if page.exhausted {
       isLoadingOlder = false
+      loadingProgress = nil
       if consumeCachedOlderPage(
         trigger: trigger,
         requestID: requestID,
@@ -1017,10 +1066,14 @@ final class HomeFeedController: ObservableObject {
       "older boundary advance request#\(requestID) received=\(page.items.count) unique=\(uniqueItems.count) visible=0 scope=\(scope.debugDescription)"
     )
     isLoadingOlder = false
+    loadingProgress = nil
     guard automaticBoundaryAdvanceCount < maximumAutomaticBoundaryAdvances else {
       logDebug(
         "older boundary advance paused request#\(requestID) reason=automatic-limit scope=\(scope.debugDescription)"
       )
+      if visibleItems.isEmpty {
+        didFailInitialLoad = true
+      }
       return
     }
     loadOlder(
@@ -1040,6 +1093,9 @@ final class HomeFeedController: ObservableObject {
     )
     guard !initialItems.isEmpty else { return 0 }
 
+    nostrData?.rememberFeedNotes(initialItems)
+
+    didFailInitialLoad = false
     visibleItems = initialItems
     visibleIds = Set(initialItems.map(\.id))
     updateOlderCursor()
@@ -1315,6 +1371,8 @@ final class HomeFeedController: ObservableObject {
     feedGeneration += 1
     isLoadingOlder = false
     isLoadingNewer = false
+    loadingProgress = nil
+    didFailInitialLoad = false
     hasReachedOlderEnd = false
     pendingNewerIds.removeAll(keepingCapacity: false)
     clearOlderBuffer()

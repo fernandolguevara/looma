@@ -1090,7 +1090,7 @@ struct AppLaunchCurtain: View {
       }
     }
     .onChange(of: isReady) { _, isReady in
-      guard reduceMotion, isReady else { return }
+      guard didCompleteInitialPass, isReady else { return }
       finish()
     }
   }

@@ -2080,7 +2080,8 @@ enum NostrInlineText {
 
   static func resolvingProfileMentions(
     in content: AttributedString,
-    displayNamesByPublicKey: [String: String]
+    displayNamesByPublicKey: [String: String],
+    font: Font = .body.weight(.semibold)
   ) -> AttributedString {
     var resolved = AttributedString()
 
@@ -2099,7 +2100,7 @@ enum NostrInlineText {
         )
       )
       mention.link = link
-      mention.font = .body.weight(.semibold)
+      mention.font = font
       resolved.append(mention)
     }
 

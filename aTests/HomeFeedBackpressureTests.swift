@@ -1335,6 +1335,100 @@ final class HomeFeedBackpressureTests: XCTestCase {
   }
 
   @MainActor
+  func testConnectingRelayReplaysTextNoteLookupOnOpen() async throws {
+    let schema = Schema([RUserProfile.self])
+    let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
+    let container = try ModelContainer(for: schema, configurations: [configuration])
+    let admission = HomeLiveEventAdmission()
+    let relay = NostrRelay(
+      urlString: "wss://relay.example.com",
+      modelContainer: container,
+      persistenceActor: RelayPersistenceActor(modelContainer: container),
+      zapReceiptValidator: ZapReceiptValidator(modelContainer: container),
+      homeLiveAdmission: { eventID, createdAt, item in
+        admission.admit(eventID: eventID, createdAt: createdAt, item: item)
+      }
+    )
+    let socket = RecordingRelayConnection(url: try XCTUnwrap(URL(string: "wss://relay.example.com")))
+    let targetEventID = String(repeating: "f", count: 64)
+
+    relay.connection = socket
+    relay.connected = false
+    relay.isConnecting = true
+    relay.shouldReconnect = true
+
+    let firstSubscriptionID = UUID().uuidString
+    let secondSubscriptionID = UUID().uuidString
+    var firstOutcomes: [SourceOutcome] = []
+    var secondOutcomes: [SourceOutcome] = []
+    relay.subscribeTextNoteEvent(eventID: targetEventID, subscriptionID: firstSubscriptionID) {
+      firstOutcomes.append($0.outcome)
+    }
+    relay.subscribeTextNoteEvent(eventID: targetEventID, subscriptionID: secondSubscriptionID) {
+      secondOutcomes.append($0.outcome)
+    }
+
+    XCTAssertTrue(socket.sentMessages.isEmpty)
+
+    relay.handleSocketEvent(.opened, from: socket)
+    await Task.yield()
+
+    XCTAssertTrue(
+      socket.sentMessages.contains { $0.contains(targetEventID) },
+      "A lookup started while connecting must replay its REQ once the socket opens"
+    )
+
+    relay.cancelTextNoteLookup(subscriptionID: firstSubscriptionID)
+    relay.parse(.other(["EOSE", firstSubscriptionID]))
+    relay.parse(.other(["EOSE", secondSubscriptionID]))
+
+    XCTAssertEqual(firstOutcomes, [.cancelled])
+    XCTAssertEqual(secondOutcomes, [.answered])
+    relay.disconnect()
+  }
+
+  @MainActor
+  func testRefusedOlderFeedPageKeepsItemsWithoutAdvancingItsCursor() throws {
+    let schema = Schema([RUserProfile.self])
+    let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
+    let container = try ModelContainer(for: schema, configurations: [configuration])
+    let admission = HomeLiveEventAdmission()
+    let url = try XCTUnwrap(URL(string: "wss://relay.example.com"))
+    let socket = RecordingRelayConnection(url: url)
+    let relay = NostrRelay(
+      urlString: url.absoluteString,
+      modelContainer: container,
+      persistenceActor: RelayPersistenceActor(modelContainer: container),
+      zapReceiptValidator: ZapReceiptValidator(modelContainer: container),
+      eventIngester: RelayEventIngester(store: try makeStore()),
+      homeLiveAdmission: { eventID, createdAt, item in
+        admission.admit(eventID: eventID, createdAt: createdAt, item: item)
+      }
+    )
+    relay.connection = socket
+    relay.connected = true
+    defer { relay.disconnect() }
+
+    let note = try storedNote(
+      by: String(repeating: "1", count: 64),
+      content: "A note from a partial page",
+      at: Date()
+    )
+    var completedPage: FeedPage<FeedItem>?
+    relay.subscribeOlderFeedItems(until: Date(), limit: 10) { completedPage = $0 }
+    let request = try XCTUnwrap(socket.sentMessages.first)
+    let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(request.utf8)) as? [Any])
+    let subscriptionID = try XCTUnwrap(fields.dropFirst().first as? String)
+    relay.parse(.event(subscriptionID, note))
+    relay.parse(.other(["CLOSED", subscriptionID, "restricted"]))
+
+    let page = try XCTUnwrap(completedPage)
+    XCTAssertEqual(page.items.map(\.eventId), [note.id])
+    XCTAssertNil(page.cursor)
+    XCTAssertFalse(page.exhausted)
+  }
+
+  @MainActor
   func testStaleSocketEventsCannotReplaceCurrentConnectionState() throws {
     let schema = Schema([RUserProfile.self])
     let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
@@ -2269,6 +2363,58 @@ final class RelayReconnectBackoffTests: XCTestCase {
     backoff.reset()
 
     XCTAssertEqual(backoff.retryCount, 0)
+  }
+
+  func testCrewWaitsForFollowListOnlyWhenSelectedAccountIsUnresolved() {
+    XCTAssertTrue(
+      CrewFeedReadiness.isWaitingForFollowList(
+        isCrewSection: true,
+        hasSelectedAccount: true,
+        isFollowListResolved: false
+      )
+    )
+    XCTAssertFalse(
+      CrewFeedReadiness.isWaitingForFollowList(
+        isCrewSection: true,
+        hasSelectedAccount: true,
+        isFollowListResolved: true
+      )
+    )
+    XCTAssertFalse(
+      CrewFeedReadiness.isWaitingForFollowList(
+        isCrewSection: false,
+        hasSelectedAccount: true,
+        isFollowListResolved: false
+      )
+    )
+    XCTAssertFalse(
+      CrewFeedReadiness.isWaitingForFollowList(
+        isCrewSection: true,
+        hasSelectedAccount: false,
+        isFollowListResolved: false
+      )
+    )
+  }
+
+  @MainActor
+  func testFollowListActivityTracksLoadingFailureAndReset() {
+    let activity = FollowListActivity()
+    let key = String(repeating: "a", count: 64)
+
+    XCTAssertEqual(activity.state(for: key), .idle)
+
+    activity.began(key.uppercased())
+    XCTAssertEqual(activity.state(for: key), .loading)
+
+    activity.finished(key, resolved: false)
+    XCTAssertEqual(activity.state(for: key), .failed)
+
+    activity.finished(key, resolved: true)
+    XCTAssertEqual(activity.state(for: key), .idle)
+
+    activity.finished(key, resolved: false)
+    activity.resetAll()
+    XCTAssertEqual(activity.state(for: key), .idle)
   }
 }
 

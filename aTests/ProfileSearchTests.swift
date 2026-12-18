@@ -127,6 +127,39 @@ final class ProfileSearchTests: XCTestCase {
     XCTAssertEqual(selected[alicePublicKey]?.id, newAlice.id)
   }
 
+  func testMetadataBatchMergingEmitsOnlyNewOrNewerProfilesPerRelayPage() throws {
+    let oldAlice = try metadataEvent(
+      id: "1",
+      publicKey: alicePublicKey,
+      createdAt: 10,
+      metadata: ["name": "Alice Old"]
+    )
+    let newerAlice = try metadataEvent(
+      id: "2",
+      publicKey: alicePublicKey,
+      createdAt: 20,
+      metadata: ["name": "Alice New"]
+    )
+    let bob = try metadataEvent(
+      id: "3",
+      publicKey: bobPublicKey,
+      createdAt: 15,
+      metadata: ["name": "Bob"]
+    )
+    var newest: [String: Event] = [:]
+    let keys: Set<String> = [alicePublicKey, bobPublicKey]
+
+    let firstDelta = ProfileMetadataBatchFetcher.merging([oldAlice], into: &newest, publicKeys: keys)
+    XCTAssertEqual(firstDelta.mapValues(\.id), [alicePublicKey: oldAlice.id])
+
+    let secondDelta = ProfileMetadataBatchFetcher.merging([oldAlice, bob], into: &newest, publicKeys: keys)
+    XCTAssertEqual(secondDelta.mapValues(\.id), [bobPublicKey: bob.id])
+
+    let thirdDelta = ProfileMetadataBatchFetcher.merging([newerAlice], into: &newest, publicKeys: keys)
+    XCTAssertEqual(thirdDelta.mapValues(\.id), [alicePublicKey: newerAlice.id])
+    XCTAssertEqual(newest.mapValues(\.id), [alicePublicKey: newerAlice.id, bobPublicKey: bob.id])
+  }
+
   func testMetadataHydrationPlanCoversEveryKeyInBoundedBatches() {
     let publicKeys = (1...165).map { String(format: "%064x", $0) }
     let batches = ProfileMetadataHydrationPlan.batches(
@@ -195,6 +228,90 @@ final class ProfileSearchTests: XCTestCase {
     )
 
     XCTAssertEqual(missing, [uncached, blank])
+  }
+
+  func testFollowedByReturnsNilForSelfProfileOrNoMutualFollowers() {
+    let viewerKey = String(repeating: "1", count: 64)
+    let targetKey = String(repeating: "2", count: 64)
+    let strangerKey = String(repeating: "e", count: 64)
+
+    let selfResult = ProfileFollowedByPolicy.makeSummary(
+      targetPublicKey: targetKey,
+      viewerPublicKey: targetKey,
+      viewerFollowingKeys: [alicePublicKey],
+      profileFollowerKeys: [alicePublicKey],
+      storedFollowingMutualKeys: [],
+      blockedKeys: [],
+      profilesByPublicKey: [:]
+    )
+    XCTAssertNil(selfResult.summary)
+    XCTAssertTrue(selfResult.allKeys.isEmpty)
+
+    let noMutualResult = ProfileFollowedByPolicy.makeSummary(
+      targetPublicKey: targetKey,
+      viewerPublicKey: viewerKey,
+      viewerFollowingKeys: [alicePublicKey],
+      profileFollowerKeys: [strangerKey],
+      storedFollowingMutualKeys: [],
+      blockedKeys: [],
+      profilesByPublicKey: [:]
+    )
+    XCTAssertNil(noMutualResult.summary)
+  }
+
+  func testFollowedByPrioritizesProfilesWithAvatarAndFormatsOneTwoAndManyMutuals() {
+    let viewerKey = String(repeating: "1", count: 64)
+    let targetKey = String(repeating: "2", count: 64)
+    let carolKey = String(repeating: "c", count: 64)
+    let daveKey = String(repeating: "d", count: 64)
+    let strangerKey = String(repeating: "e", count: 64)
+    let blockedKey = String(repeating: "f", count: 64)
+    let avatarURL = URL(string: "https://example.com/avatar.png")!
+    let snapshots: [String: ProfileFollowedByPolicy.Snapshot] = [
+      alicePublicKey: .init(name: "Alice", avatarURL: avatarURL, hasDisplayMetadata: true),
+      bobPublicKey: .init(name: "Bob", avatarURL: nil, hasDisplayMetadata: true),
+      carolKey: .init(name: "Carol", avatarURL: avatarURL, hasDisplayMetadata: true),
+    ]
+
+    let one = ProfileFollowedByPolicy.makeSummary(
+      targetPublicKey: targetKey,
+      viewerPublicKey: viewerKey,
+      viewerFollowingKeys: [alicePublicKey],
+      profileFollowerKeys: [alicePublicKey, strangerKey],
+      storedFollowingMutualKeys: [],
+      blockedKeys: [],
+      profilesByPublicKey: snapshots
+    )
+    XCTAssertEqual(one.summary?.accessibilityText, "Followed by Alice")
+    XCTAssertEqual(one.summary?.people.count, 1)
+
+    let two = ProfileFollowedByPolicy.makeSummary(
+      targetPublicKey: targetKey,
+      viewerPublicKey: viewerKey,
+      viewerFollowingKeys: [alicePublicKey, carolKey],
+      profileFollowerKeys: [carolKey],
+      storedFollowingMutualKeys: [alicePublicKey],
+      blockedKeys: [],
+      profilesByPublicKey: snapshots
+    )
+    XCTAssertEqual(two.summary?.accessibilityText, "Followed by Alice and Carol")
+    XCTAssertEqual(two.summary?.people.map(\.publicKey), [alicePublicKey, carolKey])
+
+    let four = ProfileFollowedByPolicy.makeSummary(
+      targetPublicKey: targetKey,
+      viewerPublicKey: viewerKey,
+      viewerFollowingKeys: [alicePublicKey, bobPublicKey, carolKey, daveKey, blockedKey],
+      profileFollowerKeys: [bobPublicKey, daveKey, blockedKey, strangerKey],
+      storedFollowingMutualKeys: [alicePublicKey, carolKey],
+      blockedKeys: [blockedKey],
+      profilesByPublicKey: snapshots
+    )
+    XCTAssertEqual(four.summary?.totalCount, 4)
+    XCTAssertEqual(four.summary?.people.count, 3)
+    // Avatar+name (Alice, Carol) rank ahead of name-only (Bob) and unhydrated (Dave).
+    XCTAssertEqual(four.allKeys, [alicePublicKey, carolKey, bobPublicKey, daveKey])
+    XCTAssertEqual(four.summary?.accessibilityText, "Followed by Alice, Carol and 2 others")
+    XCTAssertEqual(four.missingMetadataKeys, [daveKey])
   }
 
   func testTextSearchDropsResultsThatDoNotMatchMetadata() throws {

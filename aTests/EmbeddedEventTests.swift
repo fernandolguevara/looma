@@ -1010,6 +1010,124 @@ final class EmbeddedEventTests: XCTestCase {
     let object = try JSONSerialization.jsonObject(with: Data(json.utf8))
     return try XCTUnwrap(object as? [String: Any])
   }
+
+  @MainActor
+  func testRememberFeedNotesStoresStandaloneOriginalFromResolvedRepost() {
+    let data = NostrData.shared
+    let originalID = String(repeating: "7", count: 64)
+    let repostID = String(repeating: "8", count: 64)
+    let reposted = FeedItem(
+      id: repostID,
+      eventId: originalID,
+      pubkey: alice,
+      createdAt: Date(timeIntervalSince1970: 200),
+      createdAtTimestamp: 200,
+      content: "Original body",
+      tags: [],
+      replyTo: nil,
+      rootEventId: nil,
+      hashtags: [],
+      isSensitiveContent: false,
+      sensitiveContentReason: "",
+      repost: FeedRepost(
+        eventId: repostID,
+        publicKey: bob,
+        createdAt: Date(timeIntervalSince1970: 200),
+        createdAtTimestamp: 200
+      )
+    )
+
+    data.rememberFeedNotes([reposted])
+    defer { data.forgetTextNote(eventID: originalID) }
+
+    let remembered = data.rememberedTextNote(eventID: originalID)
+    XCTAssertEqual(remembered?.id, originalID)
+    XCTAssertEqual(remembered?.eventId, originalID)
+    XCTAssertEqual(remembered?.content, "Original body")
+    XCTAssertNil(remembered?.repost)
+  }
+
+  func testQuotedExcerptResolvesProfileMentionToDisplayName() throws {
+    let mentioned = alice
+    let npub = try XCTUnwrap(bech32_pubkey(mentioned))
+    let raw = "Yesterday, nostr:\(npub) asked for ideas."
+    let model = EventViewModel(
+      feedItem: FeedItem(
+        id: String(repeating: "9", count: 64),
+        pubkey: bob,
+        createdAt: .now,
+        createdAtTimestamp: 300,
+        content: raw,
+        tags: [],
+        replyTo: nil,
+        rootEventId: nil,
+        hashtags: [],
+        isSensitiveContent: false,
+        sensitiveContentReason: ""
+      )
+    )
+    let presentation = EventRenderCache.shared.rendered(for: model)
+
+    let unresolved = try XCTUnwrap(
+      EventReferenceExcerpt.attributedString(from: presentation, mentionNames: [:])
+    )
+    XCTAssertFalse(String(unresolved.characters).contains("nostr:"))
+    XCTAssertTrue(String(unresolved.characters).contains("@\(npub.accordionString(index: 8))"))
+
+    let resolved = try XCTUnwrap(
+      EventReferenceExcerpt.attributedString(
+        from: presentation,
+        mentionNames: [mentioned: "Kieran"]
+      )
+    )
+    XCTAssertEqual(String(resolved.characters), "Yesterday, @Kieran asked for ideas.")
+    XCTAssertTrue(resolved.runs.contains { $0.link == NostrInlineText.profileURL(for: mentioned) })
+  }
+
+  func testPreviewPlainTextAndChatBubbleResolveProfileMentionsAndCacheInvalidation() throws {
+    let mentioned = alice
+    let npub = try XCTUnwrap(bech32_pubkey(mentioned))
+    let raw = "Ping nostr:\(npub) now"
+
+    XCTAssertEqual(
+      EventReferenceExcerpt.plainText(id: "activity:1", content: raw, mentionNames: [:]),
+      "Ping @\(npub.accordionString(index: 8)) now"
+    )
+    XCTAssertEqual(
+      EventReferenceExcerpt.plainText(
+        id: "activity:1",
+        content: raw,
+        mentionNames: [mentioned: "Kieran"]
+      ),
+      "Ping @Kieran now"
+    )
+
+    let message = ChatMessage(
+      id: "chat-mention-\(UUID().uuidString)",
+      authorPublicKey: bob,
+      content: raw,
+      createdAt: .now
+    )
+    let first = ChatMessageTextCache.shared.text(
+      for: message,
+      isFromCurrentUser: false,
+      mentionProfileNames: [:]
+    )
+    XCTAssertEqual(
+      String(first.attributedContent.characters),
+      "Ping @\(npub.accordionString(index: 8)) now"
+    )
+
+    let second = ChatMessageTextCache.shared.text(
+      for: message,
+      isFromCurrentUser: false,
+      mentionProfileNames: [mentioned: "Kieran"]
+    )
+    XCTAssertEqual(String(second.attributedContent.characters), "Ping @Kieran now")
+    XCTAssertTrue(
+      second.attributedContent.runs.contains { $0.link == NostrInlineText.profileURL(for: mentioned) }
+    )
+  }
 }
 
 /// The Search video grid: which notes are videos, how far a load reads, how

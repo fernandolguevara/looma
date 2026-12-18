@@ -138,6 +138,8 @@ enum SkeletonTone {
   static let strong = Color.primary.opacity(0.34)
   static let medium = Color.primary.opacity(0.28)
   static let soft = Color.primary.opacity(0.22)
+  /// Effective resting fill of `strong` under `SkeletonShimmer`'s resting mask (`0.34 * 0.55`).
+  static let resting = Color.primary.opacity(0.187)
 }
 
 struct SkeletonShimmer: ViewModifier {

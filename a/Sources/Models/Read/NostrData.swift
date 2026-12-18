@@ -30,6 +30,11 @@ struct MuteListFetchPage: Sendable {
   let completedByEOSE: Bool
 }
 
+struct FeedPageProgress: Equatable, Sendable {
+  let completedSources: Int
+  let totalSources: Int
+}
+
 enum HomeLiveCollectionState: Equatable, Sendable {
   case inactive(needsRebase: Bool)
   case collecting
@@ -309,6 +314,60 @@ enum CachedQuote: Equatable {
   case lookupOnly(LookupOnlyEvent)
 }
 
+/// The keys whose followers are being scanned right now. Observed on its
+/// own, so a scan starting or ending redraws only the views that read it: a
+/// profile header shows a count of "N+" shimmering while its scan runs.
+@Observable
+final class FollowerScanActivity {
+  private(set) var ownerPublicKeys = Set<String>()
+
+  func isScanning(_ publicKey: String) -> Bool {
+    ownerPublicKeys.contains(publicKey.lowercased())
+  }
+
+  fileprivate func began(_ publicKey: String) {
+    ownerPublicKeys.insert(publicKey.lowercased())
+  }
+
+  fileprivate func ended(_ publicKey: String) {
+    ownerPublicKeys.remove(publicKey.lowercased())
+  }
+
+  fileprivate func endedAll() {
+    ownerPublicKeys.removeAll()
+  }
+}
+
+enum FollowListLoadState: Equatable {
+  case idle
+  case loading
+  case failed
+}
+
+/// Tracks active and failed NIP-02 follow-list refreshes per account so Crew
+/// never misreports an unresolved follow list as following zero people.
+@Observable
+final class FollowListActivity {
+  private(set) var statesByPublicKey: [String: FollowListLoadState] = [:]
+
+  func state(for publicKey: String?) -> FollowListLoadState {
+    guard let publicKey else { return .idle }
+    return statesByPublicKey[publicKey.lowercased()] ?? .idle
+  }
+
+  func began(_ publicKey: String) {
+    statesByPublicKey[publicKey.lowercased()] = .loading
+  }
+
+  func finished(_ publicKey: String, resolved: Bool) {
+    statesByPublicKey[publicKey.lowercased()] = resolved ? .idle : .failed
+  }
+
+  func resetAll() {
+    statesByPublicKey.removeAll()
+  }
+}
+
 class NostrData: ObservableObject {
 
   static let lastSeenDefaultsKey = "lastSeenDefaultsKey"
@@ -323,6 +382,11 @@ class NostrData: ObservableObject {
   @Published private(set) var isNetworkEnabled =
     UserDefaults.standard.object(forKey: NostrData.networkEnabledDefaultsKey) as? Bool ?? true
 
+  /// Incremented synchronously when local data is wiped so screens clear stale in-memory rows.
+  @Published private(set) var localDataResetToken = 0
+  /// Incremented once the wipe has emptied the event store and re-bootstrapped relays.
+  @Published private(set) var localDataEpoch = 0
+
   @Published var lastSeenDate = Date(
     timeIntervalSince1970: Double(
       UserDefaults.standard.integer(forKey: NostrData.lastSeenDefaultsKey)))
@@ -333,6 +397,9 @@ class NostrData: ObservableObject {
   private var previewRelayURL: String?
   private var contactListFetchDates: [String: Date] = [:]
   private var followerRefreshes: [String: FollowerRefreshSession] = [:]
+  let followerScanActivity = FollowerScanActivity()
+  let followListActivity = FollowListActivity()
+  private var isWipingLocalData = false
   private var followerRefreshTimeouts: [String: DispatchWorkItem] = [:]
   /// Partial follower sets are written at most once per interval, so a scan
   /// that pages quickly does not rewrite and save the list on every page.
@@ -362,9 +429,10 @@ class NostrData: ObservableObject {
   }
   private let lookedUpTextNotes: NSCache<NSString, LookedUpTextNote> = {
     let cache = NSCache<NSString, LookedUpTextNote>()
-    cache.countLimit = 200
+    cache.countLimit = 500
     return cache
   }()
+  private var rememberedNoteObservers: [String: [UUID: @MainActor () -> Void]] = [:]
   /// A visible unresolved repost can resolve from the note cache before its
   /// persistence batch has inserted the kind 6 shell. Hold that result briefly
   /// and link it as soon as the shell notification arrives.
@@ -591,7 +659,7 @@ class NostrData: ObservableObject {
   }
 
   func bootstrapConfiguredRelays() {
-    guard isNetworkEnabled else { return }
+    guard isNetworkEnabled, !isWipingLocalData else { return }
 
     storedRelays.loadData()
 
@@ -613,7 +681,7 @@ class NostrData: ObservableObject {
   }
 
   func reconnect() {
-    guard isNetworkEnabled else { return }
+    guard isNetworkEnabled, !isWipingLocalData else { return }
 
     storedRelays.loadData()
 
@@ -677,11 +745,16 @@ class NostrData: ObservableObject {
     force: Bool = false,
     rescanFollowers: Bool = false
   ) {
-    guard isNetworkEnabled else { return }
+    guard isNetworkEnabled, !isWipingLocalData else { return }
 
     bootstrapConfiguredRelays()
     let relays = nostrRelays.filter { $0.connected || $0.isConnecting }
-    guard !relays.isEmpty else { return }
+    guard !relays.isEmpty else {
+      if storedContactList(for: publicKey, in: ModelContext(modelContainer))?.hasResolvedFollowing != true {
+        followListActivity.finished(publicKey, resolved: false)
+      }
+      return
+    }
 
     let now = Date()
     if !force,
@@ -693,13 +766,24 @@ class NostrData: ObservableObject {
 
     contactListFetchDates[publicKey] = now
 
+    let normalizedKey = publicKey.lowercased()
+    let requestedDataEpoch = localDataEpoch
+    followListActivity.began(normalizedKey)
     let relayURLs = relays.compactMap { URL(string: $0.urlString) }
-    Task { @MainActor [modelContainer] in
-      _ = await NIP02FollowListCoordinator.shared.refresh(
+    Task { @MainActor [weak self, modelContainer] in
+      let result = await NIP02FollowListCoordinator.shared.refresh(
         publicKey: publicKey,
         relayURLs: relayURLs,
         modelContainer: modelContainer
       )
+      guard let self, !self.isWipingLocalData, self.localDataEpoch == requestedDataEpoch else {
+        return
+      }
+      let resolved = result.snapshot != nil || result.didCompleteAllRelays
+      self.followListActivity.finished(normalizedKey, resolved: resolved)
+      if !resolved {
+        self.contactListFetchDates.removeValue(forKey: publicKey)
+      }
       for relay in self.nostrRelays {
         relay.refreshProfileSubscription()
       }
@@ -755,6 +839,7 @@ class NostrData: ObservableObject {
       relayURLs: Set(relays.map(\.urlString))
     )
     followerRefreshes[publicKey] = session
+    followerScanActivity.began(publicKey)
     armFollowerRefreshTimeout(for: publicKey, refreshID: session.id)
     return NostrRelay.FollowersRequest(refreshID: session.id, since: since)
   }
@@ -820,6 +905,7 @@ class NostrData: ObservableObject {
     followerRefreshTimeouts.removeValue(forKey: ownerPublicKey)?.cancel()
     followerCandidatePublishDates.removeValue(forKey: ownerPublicKey)
     guard let session = followerRefreshes.removeValue(forKey: ownerPublicKey) else { return }
+    followerScanActivity.ended(ownerPublicKey)
 
     let context = ModelContext(modelContainer)
     let contactList = storedOrInsertedContactList(for: ownerPublicKey, in: context)
@@ -927,6 +1013,35 @@ class NostrData: ObservableObject {
 
   func rememberTextNote(_ item: FeedItem) {
     lookedUpTextNotes.setObject(LookedUpTextNote(item), forKey: item.eventId as NSString)
+    let observers = rememberedNoteObservers[item.eventId]?.values
+    observers?.forEach { $0() }
+  }
+
+  func rememberFeedNotes(_ items: [FeedItem]) {
+    for item in items {
+      guard let note = item.standaloneNoteItem else { continue }
+      rememberTextNote(note)
+    }
+  }
+
+  @discardableResult
+  func observeRememberedNote(
+    eventID: String,
+    handler: @escaping @MainActor () -> Void
+  ) -> UUID {
+    let id = UUID()
+    rememberedNoteObservers[eventID, default: [:]][id] = handler
+    return id
+  }
+
+  func removeRememberedNoteObserver(id: UUID, eventID: String) {
+    guard var listeners = rememberedNoteObservers[eventID] else { return }
+    listeners.removeValue(forKey: id)
+    if listeners.isEmpty {
+      rememberedNoteObservers.removeValue(forKey: eventID)
+    } else {
+      rememberedNoteObservers[eventID] = listeners
+    }
   }
 
   /// Eviction, as under memory pressure. A card that already resolved keeps
@@ -1019,32 +1134,46 @@ class NostrData: ObservableObject {
 
     let relays = nostrRelays.filter { $0.connected || $0.isConnecting }
     guard !relays.isEmpty else { return ([], []) }
+    let subscriptionID = UUID().uuidString
 
     return await withCheckedContinuation { continuation in
       let lock = NSLock()
       var sourceOutcomes: [SourceOutcome] = []
       var itemByID: [String: FeedItem] = [:]
+      var hasResumed = false
 
       func relayDidComplete(with page: RelayEventLookupPage) {
         lock.lock()
+        guard !hasResumed else {
+          lock.unlock()
+          return
+        }
         for item in page.items where item.id == eventID {
           itemByID[item.id] = item
         }
         sourceOutcomes.append(page.outcome)
-        let shouldComplete = sourceOutcomes.count == relays.count
+        let shouldComplete = !itemByID.isEmpty || sourceOutcomes.count == relays.count
         let items = Array(itemByID.values)
         let outcomes = sourceOutcomes
+        if shouldComplete {
+          hasResumed = true
+        }
         lock.unlock()
 
         guard shouldComplete else { return }
 
         DispatchQueue.main.async {
+          if !items.isEmpty {
+            for relay in relays {
+              relay.cancelTextNoteLookup(subscriptionID: subscriptionID)
+            }
+          }
           continuation.resume(returning: (items, outcomes))
         }
       }
 
       for relay in relays {
-        relay.subscribeTextNoteEvent(eventID: eventID) { page in
+        relay.subscribeTextNoteEvent(eventID: eventID, subscriptionID: subscriptionID) { page in
           relayDidComplete(with: page)
         }
       }
@@ -1259,13 +1388,31 @@ class NostrData: ObservableObject {
     }
   }
 
+  nonisolated private static func reportFeedProgress(
+    completedSources: Int,
+    totalSources: Int,
+    to onProgress: (@MainActor @Sendable (FeedPageProgress) -> Void)?
+  ) {
+    guard let onProgress else { return }
+    let progress = FeedPageProgress(
+      completedSources: completedSources,
+      totalSources: totalSources
+    )
+    DispatchQueue.main.async {
+      MainActor.assumeIsolated {
+        onProgress(progress)
+      }
+    }
+  }
+
   /// `allowsExternalRelayReads` decides whether a profile page may also read the
   /// author's NIP-65 write relays outside the configured set; Crew always does.
   func fetchOlderFeedPage(
     scope: FeedScope,
     cursor: FeedCursor?,
     limit: Int,
-    allowsExternalRelayReads: Bool
+    allowsExternalRelayReads: Bool,
+    onProgress: (@MainActor @Sendable (FeedPageProgress) -> Void)? = nil
   ) async -> FeedPage<FeedItem> {
     guard isNetworkEnabled else {
       return FeedPage(items: [], cursor: cursor, exhausted: true)
@@ -1295,6 +1442,12 @@ class NostrData: ObservableObject {
       var allRelaysExhausted = true
       let expectedPageCount = relays.count + (usesAuthorOutbox ? 1 : 0)
 
+      Self.reportFeedProgress(
+        completedSources: 0,
+        totalSources: expectedPageCount,
+        to: onProgress
+      )
+
       func relayDidComplete(with relayPage: FeedPage<FeedItem>) {
         lock.lock()
         for item in relayPage.items where scope.accepts(item) {
@@ -1305,7 +1458,8 @@ class NostrData: ObservableObject {
         }
         allRelaysExhausted = allRelaysExhausted && relayPage.exhausted
         completedCount += 1
-        let shouldComplete = completedCount == expectedPageCount
+        let currentCompleted = completedCount
+        let shouldComplete = currentCompleted == expectedPageCount
         let mergedItems = itemsByID.values.sorted {
           if $0.createdAtTimestamp == $1.createdAtTimestamp {
             return $0.id < $1.id
@@ -1314,6 +1468,12 @@ class NostrData: ObservableObject {
           return $0.createdAtTimestamp > $1.createdAtTimestamp
         }
         lock.unlock()
+
+        Self.reportFeedProgress(
+          completedSources: currentCompleted,
+          totalSources: expectedPageCount,
+          to: onProgress
+        )
 
         guard shouldComplete else { return }
 
@@ -1333,6 +1493,7 @@ class NostrData: ObservableObject {
         )
 
         DispatchQueue.main.async {
+          self.rememberFeedNotes(page.items)
           continuation.resume(returning: page)
         }
       }
@@ -1369,7 +1530,8 @@ class NostrData: ObservableObject {
   func fetchLatestFeedPage(
     scope: FeedScope,
     limit: Int,
-    allowsExternalRelayReads: Bool
+    allowsExternalRelayReads: Bool,
+    onProgress: (@MainActor @Sendable (FeedPageProgress) -> Void)? = nil
   ) async -> FeedPage<FeedItem> {
     guard isNetworkEnabled else {
       return FeedPage(items: [], cursor: nil, exhausted: false)
@@ -1398,6 +1560,12 @@ class NostrData: ObservableObject {
       var allRelaysExhausted = true
       let expectedPageCount = relays.count + (usesAuthorOutbox ? 1 : 0)
 
+      Self.reportFeedProgress(
+        completedSources: 0,
+        totalSources: expectedPageCount,
+        to: onProgress
+      )
+
       func relayDidComplete(with relayPage: FeedPage<FeedItem>) {
         lock.lock()
         for item in relayPage.items where scope.accepts(item) {
@@ -1408,7 +1576,8 @@ class NostrData: ObservableObject {
         }
         allRelaysExhausted = allRelaysExhausted && relayPage.exhausted
         completedCount += 1
-        let shouldComplete = completedCount == expectedPageCount
+        let currentCompleted = completedCount
+        let shouldComplete = currentCompleted == expectedPageCount
         let mergedItems = itemsByID.values.sorted {
           if $0.createdAtTimestamp == $1.createdAtTimestamp {
             return $0.id < $1.id
@@ -1416,6 +1585,12 @@ class NostrData: ObservableObject {
           return $0.createdAtTimestamp > $1.createdAtTimestamp
         }
         lock.unlock()
+
+        Self.reportFeedProgress(
+          completedSources: currentCompleted,
+          totalSources: expectedPageCount,
+          to: onProgress
+        )
 
         guard shouldComplete else { return }
 
@@ -1435,6 +1610,7 @@ class NostrData: ObservableObject {
         )
 
         DispatchQueue.main.async {
+          self.rememberFeedNotes(page.items)
           continuation.resume(returning: page)
         }
       }
@@ -1740,13 +1916,19 @@ class NostrData: ObservableObject {
   @discardableResult
   @MainActor
   func wipeLocalDataPreservingKeysAndRelays() -> Bool {
+    guard !isWipingLocalData else { return false }
+    isWipingLocalData = true
     crewGraph.select(nil)
     disconnect()
     nostrRelays.removeAll()
     contactListFetchDates.removeAll()
+    followListActivity.resetAll()
+    ProfileMetadataHydrator.shared.resetAttempts()
+    lookedUpTextNotes.removeAllObjects()
     followerRefreshTimeouts.values.forEach { $0.cancel() }
     followerRefreshTimeouts.removeAll()
     followerRefreshes.removeAll()
+    followerScanActivity.endedAll()
     followerCandidatePublishDates.removeAll()
     followerCandidateFlushPending.removeAll()
     profileTextNoteFetchDates.removeAll()
@@ -1770,17 +1952,22 @@ class NostrData: ObservableObject {
 
       updateLastSeenDate()
       storedRelays.loadData()
+      localDataResetToken += 1
       // The relays stay disconnected until the event store is empty, so no
       // event they send is lost or kept from before the wipe.
       Task { @MainActor [weak self, ownReactionBackfill] in
         await ownReactionBackfill.waitUntilStopped()
         await RelayEventIngester.shared.removeAll()
         ownReactionBackfill.resume()
-        self?.bootstrapConfiguredRelays()
+        guard let self else { return }
+        self.isWipingLocalData = false
+        self.bootstrapConfiguredRelays()
+        self.localDataEpoch += 1
       }
       return true
     } catch {
       print("Error wiping local data: \(error)")
+      isWipingLocalData = false
       reconnect()
       return false
     }

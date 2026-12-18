@@ -494,6 +494,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
   let urlString: String
   let modelContainer: ModelContainer
   private let persistenceActor: RelayPersistenceActor
+  private let eventIngester: RelayEventIngester
   private let homeLiveAdmission: (String, Int64, FeedItem?) -> HomeLiveAdmissionResult
   var onActivityItemsPersisted: (([ActivityItem]) -> Void)?
   var onProfilesPersisted: (() -> Void)?
@@ -568,11 +569,13 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     modelContainer: ModelContainer,
     persistenceActor: RelayPersistenceActor,
     zapReceiptValidator: ZapReceiptValidator,
+    eventIngester: RelayEventIngester = .shared,
     homeLiveAdmission: @escaping (String, Int64, FeedItem?) -> HomeLiveAdmissionResult
   ) {
     self.urlString = urlString
     self.modelContainer = modelContainer
     self.persistenceActor = persistenceActor
+    self.eventIngester = eventIngester
     self.zapReceiptValidator = zapReceiptValidator
     self.homeLiveAdmission = homeLiveAdmission
   }
@@ -895,9 +898,9 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     let feedItems = sortedEvents.compactMap {
       FeedItem(networkEvent: $0, includeReplies: sub.includeReplies)
     }
-    let cursor = sortedEvents.last.map {
+    let cursor = reason == "eose" ? sortedEvents.last.map {
       FeedCursor(until: max(0, Int64($0.createdAt.timestamp) - 1))
-    }
+    } : nil
     logRelay(
       "PAGE-END purpose=\(sub.purpose.logValue) reason=\(reason) sub=\(subscriptionID) scope=\(sub.scope.debugDescription) receivedEvents=\(sortedEvents.count) feedItems=\(feedItems.count)"
     )
@@ -905,7 +908,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
       FeedPage(
         items: feedItems,
         cursor: cursor,
-        exhausted: sortedEvents.isEmpty
+        exhausted: reason == "eose" && sortedEvents.isEmpty
       )
     )
   }
@@ -916,7 +919,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
 
     for sub in subs {
       unsubscribe(subscriptionID: sub.subscription.id)
-      sub.completion(FeedPage(items: [], cursor: nil, exhausted: true))
+      sub.completion(FeedPage(items: [], cursor: nil, exhausted: false))
     }
   }
 
@@ -1554,6 +1557,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
   /// EOSE, the watchdog, or a dropped connection.
   func subscribeTextNoteEvent(
     eventID: String,
+    subscriptionID: String = UUID().uuidString,
     completion: @escaping (RelayEventLookupPage) -> Void
   ) {
     let subscription = Subscription(
@@ -1564,7 +1568,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
           limit: 1
         )
       ],
-      id: UUID().uuidString
+      id: subscriptionID
     )
     let lookupSub = EventLookupSub(
       subscription: subscription,
@@ -1576,6 +1580,12 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     eventLookupSubs.append(lookupSub)
     sendSubscribe(subscription)
     scheduleEventLookupTimeout(subscriptionID: subscription.id)
+  }
+
+  /// Stops this caller's lookup after another source has supplied the event.
+  /// Other cards can still have their own subscriptions to the same event.
+  func cancelTextNoteLookup(subscriptionID: String) {
+    completeEventLookup(withId: subscriptionID, outcome: .cancelled)
   }
 
   private func scheduleEventLookupTimeout(subscriptionID: String) {
@@ -2190,6 +2200,9 @@ final class NostrRelay: NSObject, @unchecked Sendable {
       for sub in self.threadEventLookupSubs {
         self.sendSubscribe(sub.subscription)
       }
+      for sub in self.eventLookupSubs {
+        self.sendSubscribe(sub.subscription)
+      }
       for sub in self.profileSearchSubs {
         self.sendProfileSearchSubscribe(sub)
       }
@@ -2240,7 +2253,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     muteListSubs.removeAll()
 
     pendingTextNotePages.forEach {
-      $0.completion(FeedPage(items: [], cursor: nil, exhausted: true))
+      $0.completion(FeedPage(items: [], cursor: nil, exhausted: false))
     }
     pendingActivityPages.forEach { $0.completion([]) }
     pendingEventLookups.forEach {
@@ -2359,6 +2372,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
       isConnecting = false
       connection = nil
       socket.close()
+      finishPendingRequestsForDisconnect()
       logRelay("CLOSE code=\(closeCode)")
       if shouldReconnect && closeCode != .normalClosure && closeCode != .goingAway {
         retryConnect()
@@ -2381,6 +2395,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
 
     connection = nil
     socket.close()
+    finishPendingRequestsForDisconnect()
     retryConnect()
   }
 
@@ -2786,7 +2801,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     case .event(let id, let event):
       // Every event also goes to the device's event store, written in
       // batches off the main thread. Events reach `parse` already verified.
-      RelayEventIngester.shared.submit(event)
+      eventIngester.submit(event)
       if event.kind == .textNote,
         !TextNoteFeedPolicy.accepts(content: event.content)
       {
@@ -3020,11 +3035,48 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     case .notice(let notice):
       print(notice)
     case .other(let others):
-      ()
-      if others.count == 2 {
+      if others.count >= 2 {
         let op = others[0]
         let subscriptionId = others[1]
-        if op == "EOSE" {
+        if op == "CLOSED" {
+          if let contactSub = self.contactListSubs.first(where: {
+            $0.subscription.id == subscriptionId
+          }) {
+            if contactSub.subType == "followedBy" {
+              self.onFollowersPage?(
+                contactSub.publicKey,
+                contactSub.refreshID,
+                contactSub.publicKeys,
+                false
+              )
+            }
+            self.unsubscribeContactList(withId: subscriptionId)
+          }
+          if self.textNotePageSubs.contains(where: { $0.subscription.id == subscriptionId }) {
+            self.completeOlderTextNotePage(withId: subscriptionId, reason: "closed")
+          }
+          if self.eventLookupSubs.contains(where: { $0.subscription.id == subscriptionId }) {
+            self.completeEventLookup(withId: subscriptionId, outcome: .refused)
+          }
+          if self.threadPageSubs.contains(where: { $0.subscriptionID == subscriptionId }) {
+            self.completeThreadPage(subscriptionID: subscriptionId, reason: "closed")
+          }
+          if self.threadEventLookupSubs.contains(where: { $0.subscription.id == subscriptionId }) {
+            self.completeThreadEventLookup(subscriptionID: subscriptionId, reason: "closed")
+          }
+          if self.profileSearchSubs.contains(where: { $0.subscriptionID == subscriptionId }) {
+            self.completeProfileSearch(subscriptionID: subscriptionId, reason: "closed")
+          }
+          if self.muteListSubs.contains(where: { $0.subscription.id == subscriptionId }) {
+            self.completeMuteList(subscriptionID: subscriptionId, reason: "closed")
+          }
+          if self.repostLookupSubs.contains(where: { $0.subscription.id == subscriptionId }) {
+            self.completeRepostLookup(withId: subscriptionId)
+          }
+          if self.activityPageSubs.contains(where: { $0.subscription.id == subscriptionId }) {
+            self.completeActivityPage(withId: subscriptionId, force: true)
+          }
+        } else if op == "EOSE" {
 
           // MARK: - Handle contact list EOSE
           if let contactSub = self.contactListSubs.first(where: {

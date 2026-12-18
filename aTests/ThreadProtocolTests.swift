@@ -796,6 +796,29 @@ final class ThreadConversationContextTests: XCTestCase {
     XCTAssertEqual(nested?.answersNoteInThread, true)
   }
 
+  func testSingleParticipantTagProvidesParentAuthorWhenEventTagOmitsIt() {
+    let onlyAuthor = String(repeating: "d", count: 64)
+    let secondAuthor = String(repeating: "e", count: 64)
+
+    let single = ThreadReplyContext(
+      tags: [
+        NostrTag(id: "e", values: ["root", "", "root"]),
+        NostrTag(id: "p", values: [onlyAuthor]),
+      ]
+    )
+    XCTAssertEqual(single?.parentAuthorPublicKey, onlyAuthor)
+    XCTAssertEqual(single?.parentEventReference?.publicKey, onlyAuthor)
+
+    let multiple = ThreadReplyContext(
+      tags: [
+        NostrTag(id: "e", values: ["parent", "", "reply"]),
+        NostrTag(id: "p", values: [onlyAuthor]),
+        NostrTag(id: "p", values: [secondAuthor]),
+      ]
+    )
+    XCTAssertNil(multiple?.parentAuthorPublicKey)
+  }
+
   func testCachedFeedRowsWithoutTagsStillAnswerTheirParent() {
     let root = String(repeating: "a", count: 64)
     let parent = String(repeating: "b", count: 64)

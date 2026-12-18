@@ -219,18 +219,51 @@ struct BubblesView: View {
   @EnvironmentObject private var contentSafety: ContentSafetyStore
   @EnvironmentObject private var mediaPresenter: EventMediaPresenter
   @EnvironmentObject private var coordinator: Coordinator
+  @EnvironmentObject private var keyManager: KeyManager
   @State private var selectedMessageInfo: ChatMessage?
   @State private var previewedAttachmentURL: URL?
+  @State private var mentionProfileRevision = 0
 
   private var rows: [ChatBubbleRow] {
     ChatBubbleRow.rows(for: messages, currentUserPublicKey: currentUserPublicKey)
   }
 
+  private var mentionProfileNames: [String: String] {
+    _ = mentionProfileRevision
+    return EventReferenceExcerpt.cachedMentionNames(
+      forContents: messages.map(\.content),
+      in: ModelContext(nostrData.modelContainer)
+    )
+  }
+
+  private var missingMentionProfilePublicKeys: [String] {
+    let names = mentionProfileNames
+    var ordered: [String] = []
+    var seen = Set<String>()
+    for message in messages {
+      for key in NostrInlineText.profileMentionPublicKeys(in: message.content).prefix(8) {
+        let lowered = key.lowercased()
+        guard seen.insert(lowered).inserted else { continue }
+        let cachedName = names[lowered]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if cachedName.isEmpty {
+          ordered.append(lowered)
+        }
+      }
+    }
+    return ordered
+  }
+
+  private var mentionProfileHydrationKey: String {
+    "\(peerPublicKey)|\(missingMentionProfilePublicKeys.joined(separator: ","))"
+  }
+
   private var transcriptRows: [ChatTranscriptRow] {
-    rows.map { row in
+    let names = mentionProfileNames
+    return rows.map { row in
       let text = ChatMessageTextCache.shared.text(
         for: row.message,
-        isFromCurrentUser: row.isFromCurrentUser
+        isFromCurrentUser: row.isFromCurrentUser,
+        mentionProfileNames: names
       )
       return ChatTranscriptRow(
         row: row,
@@ -284,6 +317,17 @@ struct BubblesView: View {
       onTopVisibleRowChange: onTopVisibleMessageChange
     )
     .quickLookPreview($previewedAttachmentURL)
+    .task(id: mentionProfileHydrationKey) {
+      let missing = missingMentionProfilePublicKeys
+      guard !missing.isEmpty else { return }
+      ProfileMetadataHydrator.shared.requestMissingProfiles(
+        publicKeys: missing,
+        nostrData: nostrData,
+        allowsExternalRelayReads: !keyManager.requiresAuthenticationForExternalRelayReads
+      ) {
+        mentionProfileRevision += 1
+      }
+    }
     .onChange(of: previewedAttachmentURL) { previousURL, url in
       if let url, UTType(filenameExtension: url.pathExtension)?.conforms(to: .audiovisualContent) == true {
         try? ChatMediaAudioSession.activateForPlayback(mode: .moviePlayback)
@@ -435,10 +479,12 @@ final class ChatMessageTextCache: @unchecked Sendable {
 
   private final class Entry {
     let content: String
+    let mentionProfileNames: [String: String]
     let text: ChatMessageText
 
-    init(content: String, text: ChatMessageText) {
+    init(content: String, mentionProfileNames: [String: String], text: ChatMessageText) {
       self.content = content
+      self.mentionProfileNames = mentionProfileNames
       self.text = text
     }
   }
@@ -449,24 +495,41 @@ final class ChatMessageTextCache: @unchecked Sendable {
     entries.countLimit = 1_000
   }
 
-  func text(for message: ChatMessage, isFromCurrentUser: Bool) -> ChatMessageText {
+  func text(
+    for message: ChatMessage,
+    isFromCurrentUser: Bool,
+    mentionProfileNames: [String: String] = [:]
+  ) -> ChatMessageText {
     let key = "\(message.id)|\(isFromCurrentUser)" as NSString
-    if let entry = entries.object(forKey: key), entry.content == message.content {
+    if let entry = entries.object(forKey: key),
+      entry.content == message.content,
+      entry.mentionProfileNames == mentionProfileNames
+    {
       return entry.text
     }
 
-    let text = Self.derive(message: message)
-    entries.setObject(Entry(content: message.content, text: text), forKey: key)
+    let text = Self.derive(message: message, mentionProfileNames: mentionProfileNames)
+    entries.setObject(
+      Entry(content: message.content, mentionProfileNames: mentionProfileNames, text: text),
+      forKey: key
+    )
     return text
   }
 
-  private static func derive(message: ChatMessage) -> ChatMessageText {
+  private static func derive(
+    message: ChatMessage,
+    mentionProfileNames: [String: String]
+  ) -> ChatMessageText {
     let presentation = EventRenderCache.shared.rendered(id: message.id, content: message.content)
     let parsed = presentation.contentFormatted
       ?? AttributedString(NostrInlineText.displayContent(message.content))
     let withoutPreview = removingLink(presentation.linkPreview?.sourceURL.absoluteURL, from: parsed)
+    let resolvedMentions = NostrInlineText.resolvingProfileMentions(
+      in: withoutPreview,
+      displayNamesByPublicKey: mentionProfileNames
+    )
     let attributedContent = ChatNostrEventLinks.attributedContent(
-      NostrInlineText.trimmingBoundaryWhitespace(from: withoutPreview),
+      NostrInlineText.trimmingBoundaryWhitespace(from: resolvedMentions),
       linkColor: .accentColor
     )
 

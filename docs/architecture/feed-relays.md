@@ -23,6 +23,8 @@
 - A late callback from the active query cannot be silently discarded after its
   cursor range has been skipped.
 - Empty completed pages are successful `upToDate` results, not failures.
+- A feed relay page that times out or is refused may contribute verified items.
+  It supplies neither an exhausted result nor a cursor for that source.
 
 ## Relay connections
 

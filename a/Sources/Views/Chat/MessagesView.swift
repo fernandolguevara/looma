@@ -290,6 +290,8 @@ struct MessagingConversationRow: View {
   let lastMessage: String
   let lastDate: Date
 
+  @Environment(\.modelContext) private var modelContext
+
   var body: some View {
     HStack(spacing: 12) {
       AvatarView(publicKey: publicKey, url: profile?.avatarURL, size: 46)
@@ -324,12 +326,17 @@ struct MessagingConversationRow: View {
 
   private var parsedLastMessage: String {
     let cacheID = "conversation:\(publicKey):\(lastDate.timeIntervalSince1970)"
-    let presentation = EventRenderCache.shared.rendered(id: cacheID, content: lastMessage)
-    let parsed = presentation.contentFormatted.map { String($0.characters) }
-      ?? NostrInlineText.displayContent(lastMessage)
-    return parsed
-      .split(whereSeparator: \.isNewline)
-      .joined(separator: " ")
+    let mentionNames = EventReferenceExcerpt.cachedMentionNames(
+      forContent: lastMessage,
+      in: modelContext
+    )
+    return EventReferenceExcerpt.plainText(
+      id: cacheID,
+      content: lastMessage,
+      mentionNames: mentionNames
+    )
+    .split(whereSeparator: \.isNewline)
+    .joined(separator: " ")
   }
 
   private var dateLabel: String {

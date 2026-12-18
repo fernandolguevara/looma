@@ -460,7 +460,8 @@ enum ProfileMetadataBatchFetcher {
 
   static func fetch(
     publicKeys: [String],
-    relayURLs: [URL]
+    relayURLs: [URL],
+    onBatch: (@MainActor ([String: Event]) -> Void)? = nil
   ) async -> [String: Event] {
     let normalizedPublicKeys = Array(
       Set(
@@ -483,6 +484,7 @@ enum ProfileMetadataBatchFetcher {
           normalizedPublicKeys[$0..<min($0 + publicKeysPerRequest, normalizedPublicKeys.count)]
         )
       }
+    let targetPublicKeys = Set(normalizedPublicKeys)
 
     return await withTaskGroup(of: [Event].self) { group in
       for relayURL in relays {
@@ -502,11 +504,14 @@ enum ProfileMetadataBatchFetcher {
         }
       }
 
-      var events: [Event] = []
+      var newestByPublicKey: [String: Event] = [:]
       for await page in group {
-        events.append(contentsOf: page)
+        let changed = merging(page, into: &newestByPublicKey, publicKeys: targetPublicKeys)
+        if !changed.isEmpty, let onBatch {
+          await onBatch(changed)
+        }
       }
-      return newestEvents(in: events, publicKeys: Set(normalizedPublicKeys))
+      return newestByPublicKey
     }
   }
 
@@ -515,6 +520,16 @@ enum ProfileMetadataBatchFetcher {
     publicKeys: Set<String>
   ) -> [String: Event] {
     var newestByPublicKey: [String: Event] = [:]
+    _ = merging(events, into: &newestByPublicKey, publicKeys: publicKeys)
+    return newestByPublicKey
+  }
+
+  static func merging(
+    _ events: [Event],
+    into newestByPublicKey: inout [String: Event],
+    publicKeys: Set<String>
+  ) -> [String: Event] {
+    var changedByPublicKey: [String: Event] = [:]
 
     for event in events {
       let publicKey = event.publicKey.lowercased()
@@ -535,9 +550,10 @@ enum ProfileMetadataBatchFetcher {
         }
       }
       newestByPublicKey[publicKey] = event
+      changedByPublicKey[publicKey] = event
     }
 
-    return newestByPublicKey
+    return changedByPublicKey
   }
 }
 
@@ -602,6 +618,14 @@ final class ProfileMetadataHydrator {
   }
   private var lastAttempts: [String: Attempt] = [:]
   private var inFlightPublicKeys = Set<String>()
+  private var attemptEpoch = 0
+
+  /// Clears cooldown history after Wipe Local Data so wiped profiles are
+  /// requested again immediately once relays reconnect.
+  func resetAttempts() {
+    attemptEpoch += 1
+    lastAttempts.removeAll()
+  }
 
   /// Hydrates an arbitrary number of profiles without applying a total cap.
   /// Batches run serially so opening a large contact list does not create an
@@ -647,7 +671,8 @@ final class ProfileMetadataHydrator {
   func requestMissingProfiles(
     publicKeys: [String],
     nostrData: NostrData,
-    allowsExternalRelayReads: Bool
+    allowsExternalRelayReads: Bool,
+    onUpdate: (@MainActor () -> Void)? = nil
   ) {
     let missing = Self.publicKeysMissingDisplayMetadata(
       publicKeys,
@@ -661,7 +686,8 @@ final class ProfileMetadataHydrator {
         await self.hydrate(
           publicKeys: batch,
           nostrData: nostrData,
-          fallsBackToAuthorWriteRelays: allowsExternalRelayReads
+          fallsBackToAuthorWriteRelays: allowsExternalRelayReads,
+          onUpdate: onUpdate
         )
       }
     }
@@ -694,7 +720,8 @@ final class ProfileMetadataHydrator {
     nostrData: NostrData,
     force: Bool = false,
     asksAuthorWriteRelays: Bool = false,
-    fallsBackToAuthorWriteRelays: Bool = false
+    fallsBackToAuthorWriteRelays: Bool = false,
+    onUpdate: (@MainActor () -> Void)? = nil
   ) async {
     let now = Date()
     var requested = Array(
@@ -712,8 +739,18 @@ final class ProfileMetadataHydrator {
     let stored = await nostrData.loadStoredProfiles(
       publicKeys: requested.filter { !inFlightPublicKeys.contains($0) }
     )
+    if !stored.isEmpty {
+      onUpdate?()
+    }
     let servedFromStore = !force && !asksAuthorWriteRelays
-      ? Set(stored.map { $0.publicKey.lowercased() })
+      ? Set(
+        stored.compactMap { event -> String? in
+          guard RUserProfile.create(with: event)?.hasFeedDisplayMetadata == true else {
+            return nil
+          }
+          return event.publicKey.lowercased()
+        }
+      )
       : []
     requested.removeAll { servedFromStore.contains($0) }
     guard nostrData.isNetworkEnabled else { return }
@@ -727,11 +764,17 @@ final class ProfileMetadataHydrator {
     }
     guard !due.isEmpty else { return }
 
+    let epoch = attemptEpoch
     inFlightPublicKeys.formUnion(due)
     due.forEach {
       lastAttempts[$0] = Attempt(date: now, couldAskAuthorWriteRelays: canAskAuthorWriteRelays)
     }
-    defer { inFlightPublicKeys.subtract(due) }
+    defer {
+      inFlightPublicKeys.subtract(due)
+      if attemptEpoch != epoch {
+        due.forEach { lastAttempts.removeValue(forKey: $0) }
+      }
+    }
 
     let relayURLs = ProfileMetadataHydrationPlan.sharedRelayURLs(
       active: nostrData.storedRelays.activeRelayAddresses.compactMap(URL.init(string:)),
@@ -740,15 +783,21 @@ final class ProfileMetadataHydrator {
     )
 
     if asksAuthorWriteRelays {
-      await fetchFromAuthorWriteRelays(due, sharedRelayURLs: relayURLs, nostrData: nostrData)
+      await fetchFromAuthorWriteRelays(
+        due,
+        sharedRelayURLs: relayURLs,
+        nostrData: nostrData,
+        onUpdate: onUpdate
+      )
     } else {
       let eventsByPublicKey = await ProfileMetadataBatchFetcher.fetch(
         publicKeys: due,
         relayURLs: relayURLs
-      )
-      for event in eventsByPublicKey.values {
-        _ = nostrData.persistPublishedProfileMetadata(event)
+      ) { [weak nostrData] batchEvents in
+        guard let nostrData, self.attemptEpoch == epoch else { return }
+        self.persistAndNotify(batchEvents, nostrData: nostrData, onUpdate: onUpdate)
       }
+      guard attemptEpoch == epoch else { return }
 
       let unanswered = due.filter { eventsByPublicKey[$0] == nil }
       if Task.isCancelled {
@@ -758,12 +807,31 @@ final class ProfileMetadataHydrator {
         await fetchFromAuthorWriteRelays(
           Array(unanswered.prefix(Self.maximumAuthorWriteRelayFallbacks)),
           sharedRelayURLs: relayURLs,
-          nostrData: nostrData
+          nostrData: nostrData,
+          onUpdate: onUpdate
         )
       }
     }
 
+    guard attemptEpoch == epoch else { return }
     verifyNIP05Identifiers(of: Set(due), nostrData: nostrData)
+  }
+
+  private func persistAndNotify(
+    _ eventsByPublicKey: [String: Event],
+    nostrData: NostrData,
+    onUpdate: (@MainActor () -> Void)?
+  ) {
+    var updatedKeys = Set<String>()
+    for (publicKey, event) in eventsByPublicKey {
+      if nostrData.persistPublishedProfileMetadata(event) {
+        updatedKeys.insert(publicKey)
+      }
+    }
+    if !updatedKeys.isEmpty {
+      verifyNIP05Identifiers(of: updatedKeys, nostrData: nostrData)
+      onUpdate?()
+    }
   }
 
   /// Cache rows may already contain an identifier. Verification is
@@ -797,7 +865,8 @@ final class ProfileMetadataHydrator {
   private func fetchFromAuthorWriteRelays(
     _ publicKeys: [String],
     sharedRelayURLs: [URL],
-    nostrData: NostrData
+    nostrData: NostrData,
+    onUpdate: (@MainActor () -> Void)? = nil
   ) async {
     for (index, publicKey) in publicKeys.enumerated() {
       guard !Task.isCancelled else {
@@ -817,9 +886,7 @@ final class ProfileMetadataHydrator {
           shared: sharedRelayURLs
         )
       )
-      for event in eventsByPublicKey.values {
-        _ = nostrData.persistPublishedProfileMetadata(event)
-      }
+      persistAndNotify(eventsByPublicKey, nostrData: nostrData, onUpdate: onUpdate)
     }
   }
 }

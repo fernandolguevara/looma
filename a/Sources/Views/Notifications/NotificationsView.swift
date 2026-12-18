@@ -697,6 +697,8 @@ private struct ActivityNotificationRow: View {
   let item: ActivityItem
   let actorProfile: UserProfileSnapshot?
 
+  @Environment(\.modelContext) private var modelContext
+
   var body: some View {
     HStack(alignment: .top, spacing: 12) {
       ZStack(alignment: .bottomTrailing) {
@@ -731,7 +733,7 @@ private struct ActivityNotificationRow: View {
           .font(.subheadline)
           .foregroundStyle(.secondary)
 
-        if let detail = item.detail, !detail.isEmpty {
+        if let detail = formattedDetail, !detail.isEmpty {
           Text(detail)
             .font(.body)
             .lineLimit(2)
@@ -739,6 +741,26 @@ private struct ActivityNotificationRow: View {
       }
     }
     .padding(.vertical, 4)
+  }
+
+  private var formattedDetail: String? {
+    guard let detail = item.detail, !detail.isEmpty else { return nil }
+    switch item.kind {
+    case .reply, .mention:
+      let mentionNames = EventReferenceExcerpt.cachedMentionNames(
+        forContent: detail,
+        in: modelContext
+      )
+      return EventReferenceExcerpt.plainText(
+        id: "activity:\(item.id)",
+        content: detail,
+        mentionNames: mentionNames
+      )
+      .split(whereSeparator: \.isNewline)
+      .joined(separator: " ")
+    case .reaction, .zap, .follow:
+      return detail
+    }
   }
 
   private var displayName: String {
