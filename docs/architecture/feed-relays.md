@@ -101,9 +101,13 @@
   too. A repost counts for the note its first `e` tag names, a like (a NIP-25
   reaction of `+` or a heart) for the note its last `e` tag names, a reply
   for the note it answers directly: a note by NIP-10, a NIP-22 comment by its
-  parent `e` tag. Each stored key's own reactions are fetched from its relays
-  once, so notes it liked before the store kept its events stay liked. A card reads again only when the store adds a repost or reply
-  that points at it, and reads asynchronously.
+  parent `e` tag. Older reactions are backfilled from each stored key's own
+  active configured relays. Each account/relay pair pages independently and
+  commits verified events and its checkpoint together. A relay failure keeps
+  that source pending, even if another relay answered. An empty EOSE completes
+  a source; a full page that cannot move past a timestamp stays pending after
+  a bounded larger retry. Wipe Local Data clears these checkpoints with the
+  event store. A card reads again asynchronously when a matching event is added.
 - The main thread reads the event store through its own read-only
   connection; every other thread reads through the pool. A synchronous read
   on the main thread (a cached page, a lookup) therefore never waits for a

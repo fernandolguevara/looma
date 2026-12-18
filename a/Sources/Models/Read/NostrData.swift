@@ -378,6 +378,7 @@ class NostrData: ObservableObject {
   private lazy var zapReceiptValidator = ZapReceiptValidator(modelContainer: modelContainer)
   private var profileCacheMaintenanceTask: Task<Void, Never>?
   @MainActor lazy var crewGraph = CrewGraphCoordinator(container: modelContainer)
+  @MainActor private lazy var ownReactionBackfill = OwnReactionBackfill()
   static let shared = NostrData()
 
   private init() {
@@ -1129,51 +1130,16 @@ class NostrData: ObservableObject {
     }
   }
 
-  /// Likes a stored key gave before the event store kept the key's own
-  /// events are only on the relays. Each key's are fetched once
-  /// (`NostrOneShotQuery` hands every verified event it receives to the
-  /// store), so its hearts show on older notes; later likes are stored when a
-  /// relay accepts them. A key counts as done once a relay finished its
-  /// answer; otherwise it is asked again next time.
+  /// Recovers older likes from each account's local relay configuration.
   @MainActor
   func backfillOwnReactionsIfNeeded(publicKeys: [String]) async {
     guard isNetworkEnabled else { return }
-    let relays = storedRelays.activeRelayAddresses.compactMap(URL.init(string:))
-    guard !relays.isEmpty else { return }
-
-    for publicKey in Set(publicKeys.map { $0.lowercased() }) {
-      let defaultsKey = Self.ownReactionsFetchedDefaultsKeyPrefix + publicKey
-      guard !UserDefaults.standard.bool(forKey: defaultsKey),
-        let filterJSON = Self.ownReactionsFilterJSON(publicKey: publicKey)
-      else {
-        continue
-      }
-      let result = await EmbeddedEventLookup.query(
-        filterJSON: filterJSON,
-        relays: relays,
-        stopsAtFirstEvent: false
-      )
-      guard !Task.isCancelled else { return }
-      if result.sourceOutcomes.contains(.answered) {
-        UserDefaults.standard.set(true, forKey: defaultsKey)
-      }
+    let sources = publicKeys.map { $0.lowercased() }.flatMap { publicKey in
+      storedRelays.activeRelayAddresses(for: publicKey)
+        .compactMap(URL.init(string:))
+        .map { OwnReactionBackfill.Source(publicKey: publicKey, relayURL: $0) }
     }
-  }
-
-  private static let ownReactionsFetchedDefaultsKeyPrefix = "eventStore.ownReactionsFetched."
-  static let ownReactionsFetchLimit = 500
-
-  /// The key's own reactions, newest first: the filter of the one-time fetch.
-  static func ownReactionsFilterJSON(publicKey: String) -> String? {
-    let object: [String: Any] = [
-      "kinds": [7],
-      "authors": [publicKey],
-      "limit": ownReactionsFetchLimit,
-    ]
-    guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) else {
-      return nil
-    }
-    return String(data: data, encoding: .utf8)
+    await ownReactionBackfill.run(sources: sources)
   }
 
   private func profile(for publicKey: String, in context: ModelContext) -> RUserProfile? {
@@ -1800,19 +1766,16 @@ class NostrData: ObservableObject {
       try deleteAll(AppConsole.self, in: context)
       try deleteAll(PendingPost.self, in: context)
       try context.save()
-      // The store is emptied below, so the keys' own reactions are fetched
-      // again.
-      for key in UserDefaults.standard.dictionaryRepresentation().keys
-      where key.hasPrefix(Self.ownReactionsFetchedDefaultsKeyPrefix) {
-        UserDefaults.standard.removeObject(forKey: key)
-      }
+      ownReactionBackfill.suspend()
 
       updateLastSeenDate()
       storedRelays.loadData()
       // The relays stay disconnected until the event store is empty, so no
       // event they send is lost or kept from before the wipe.
-      Task { @MainActor [weak self] in
+      Task { @MainActor [weak self, ownReactionBackfill] in
+        await ownReactionBackfill.waitUntilStopped()
         await RelayEventIngester.shared.removeAll()
+        ownReactionBackfill.resume()
         self?.bootstrapConfiguredRelays()
       }
       return true

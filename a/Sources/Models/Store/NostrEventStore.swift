@@ -117,10 +117,64 @@ final class NostrEventStore: @unchecked Sendable {
         ) WITHOUT ROWID;
         """)
     }
+    migrator.registerMigration("own-reaction-backfill") { db in
+      try db.execute(sql: """
+        CREATE TABLE own_reaction_backfill(
+          pubkey TEXT NOT NULL,
+          relay_url TEXT NOT NULL,
+          until_timestamp INTEGER,
+          PRIMARY KEY(pubkey, relay_url)
+        ) WITHOUT ROWID
+        """)
+    }
     return migrator
   }
 
   // MARK: Writing
+
+  func ownReactionBackfillProgress(
+    for source: OwnReactionBackfill.Source
+  ) async throws -> OwnReactionBackfill.Progress {
+    try await writer.read { db in
+      guard let row = try Row.fetchOne(
+        db,
+        sql: "SELECT until_timestamp FROM own_reaction_backfill WHERE pubkey = ? AND relay_url = ?",
+        arguments: [source.publicKey, source.relayURL.absoluteString]
+      ) else { return .start }
+      let until: Int? = row["until_timestamp"]
+      return until.map(OwnReactionBackfill.Progress.through) ?? .finished
+    }
+  }
+
+  /// A cursor only survives if the page was committed in the same transaction.
+  func storeOwnReactionPage(
+    _ events: [Event],
+    from source: OwnReactionBackfill.Source,
+    advancingTo progress: OwnReactionBackfill.Progress?
+  ) async throws -> [Event] {
+    let verified = Self.verified(events)
+    guard verified.count == events.count,
+      verified.allSatisfy({ $0.kind.integerValue == 7 && $0.publicKey == source.publicKey })
+    else { throw OwnReactionBackfill.PageError.unverifiedReaction }
+    return try await writer.write { db in
+      let added = try verified.filter { try Self.insert($0, in: db) }
+      if let progress {
+        switch progress {
+        case .start:
+          break
+        case .through, .finished:
+          try db.execute(
+            sql: """
+              INSERT INTO own_reaction_backfill(pubkey, relay_url, until_timestamp) VALUES (?, ?, ?)
+              ON CONFLICT(pubkey, relay_url) DO UPDATE SET until_timestamp = excluded.until_timestamp
+              """,
+            arguments: [source.publicKey, source.relayURL.absoluteString, progress.until]
+          )
+        }
+      }
+      return added
+    }
+  }
 
   /// Verifies and stores `events`, applying the replaceable, addressable and
   /// deletion rules. Returns the ids that were stored; an event that is
@@ -309,7 +363,7 @@ final class NostrEventStore: @unchecked Sendable {
   /// Removes every stored event and deletion record, for Wipe Local Data.
   func removeAll() async throws {
     try await writer.write { db in
-      try db.execute(sql: "DELETE FROM tags; DELETE FROM events; DELETE FROM deletions")
+      try db.execute(sql: "DELETE FROM tags; DELETE FROM events; DELETE FROM deletions; DELETE FROM own_reaction_backfill")
     }
   }
 

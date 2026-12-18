@@ -317,9 +317,10 @@ Each stage ships on its own and keeps the app working.
       which also counts NIP-22 comments.
    3. *(Done.)* Reactions (`RReaction`) are read from the store: like counts
       and the viewer's like on cards, videos, notifications and profile
-      search. Each stored key's own reactions are fetched once
-      (`NostrData.backfillOwnReactionsIfNeeded`), so its hearts stay shown on
-      notes liked before the store kept its own events. Zap receipts
+      search. `OwnReactionBackfill` restores signed history in pages from each
+      stored key's configured relays. Progress is durable per key and relay,
+      keeping failed sources eligible for retry and completed sources quiet.
+      Zap receipts
       (`RZapReceipt`) stay in SwiftData: each is the result of checking the
       receipt against the recipient's Lightning provider over the network,
       derived data like the Circle of Trust snapshot, not a copy of an

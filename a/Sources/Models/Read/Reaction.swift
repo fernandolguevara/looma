@@ -4,6 +4,154 @@ import Foundation
 import NostrKit
 import SwiftData
 
+/// Recovers signed reactions from each stored identity's configured relays.
+/// Each source resumes from its own durable checkpoint.
+@MainActor
+final class OwnReactionBackfill {
+  struct Source: Hashable, Sendable {
+    let publicKey: String
+    let relayURL: URL
+  }
+
+  enum Progress: Equatable, Sendable {
+    case start
+    case through(Int)
+    case finished
+
+    var until: Int? {
+      if case .through(let timestamp) = self { return timestamp }
+      return nil
+    }
+  }
+
+  enum PageError: Error {
+    case unverifiedReaction
+  }
+
+  typealias FetchPage = (String, URL) async -> NostrOneShotResult
+
+  nonisolated static let defaultPageSize = 500
+  private static let pagesPerPass = 20
+
+  private let store: NostrEventStore
+  private let ingester: RelayEventIngester
+  private let pageSize: Int
+  private let fetchPage: FetchPage
+  private var running: Task<Void, Never>?
+  private var isSuspended = false
+
+  init(
+    store: NostrEventStore = .shared,
+    ingester: RelayEventIngester = .shared,
+    pageSize: Int = OwnReactionBackfill.defaultPageSize,
+    fetchPage: @escaping FetchPage = { filter, relay in
+      await NostrOneShotQuery.events(
+        matchingFilterJSON: filter,
+        from: relay,
+        timeout: EmbeddedEventLookup.requestTimeout,
+        ingestReceivedEvents: false
+      )
+    }
+  ) {
+    self.store = store
+    self.ingester = ingester
+    self.pageSize = pageSize
+    self.fetchPage = fetchPage
+  }
+
+  func run(sources: [Source]) async {
+    while let running, !Task.isCancelled, !isSuspended {
+      await running.value
+    }
+    guard !Task.isCancelled, !isSuspended, !sources.isEmpty else { return }
+
+    let task = Task {
+      defer { running = nil }
+      var seen = Set<Source>()
+      for source in sources where seen.insert(source).inserted {
+        guard !Task.isCancelled else { return }
+        await scan(source)
+      }
+    }
+    running = task
+    await withTaskCancellationHandler {
+      await task.value
+    } onCancel: {
+      task.cancel()
+    }
+  }
+
+  func suspend() {
+    isSuspended = true
+    running?.cancel()
+  }
+
+  func waitUntilStopped() async {
+    await running?.value
+  }
+
+  func resume() {
+    isSuspended = false
+  }
+
+  private func scan(_ source: Source) async {
+    do {
+      var progress = try await store.ownReactionBackfillProgress(for: source)
+      var limit = pageSize
+      for _ in 0..<Self.pagesPerPass {
+        guard !Task.isCancelled, progress != .finished,
+          let filter = Self.filterJSON(publicKey: source.publicKey, until: progress.until, limit: limit)
+        else { return }
+
+        let page = await fetchPage(filter, source.relayURL)
+        guard !Task.isCancelled else { return }
+
+        let reactions = page.events.filter { event in
+          event.kind.integerValue == 7
+            && event.publicKey == source.publicKey
+            && event.createdAt.timestamp >= 0
+            && (progress.until.map { event.createdAt.timestamp <= $0 } ?? true)
+        }
+        let answered = page.didComplete && reactions.count == page.events.count
+        let next = answered ? nextProgress(after: reactions, current: progress, limit: limit) : nil
+        try await ingester.storeOwnReactionPage(reactions, from: source, advancingTo: next)
+        guard let next else {
+          // A burst in the same second can fill a page without advancing the
+          // timestamp. Try a larger bounded page before leaving it pending.
+          guard answered, limit < 4 * pageSize else { return }
+          limit *= 2
+          continue
+        }
+        progress = next
+        limit = pageSize
+      }
+    } catch {
+      print("[ReactionBackfill] Page not committed: \(error)")
+    }
+  }
+
+  private func nextProgress(after events: [Event], current: Progress, limit: Int) -> Progress? {
+    guard let oldest = events.map(\.createdAt.timestamp).min() else { return .finished }
+
+    // NIP-01 bounds are inclusive. Re-read the boundary second, as a page
+    // may end in the middle of its events. A full page stuck at that second
+    // is ambiguous and must stay pending rather than skip unseen reactions.
+    if oldest == current.until {
+      guard events.count < limit else { return nil }
+      return oldest == 0 ? .finished : .through(oldest - 1)
+    }
+    return .through(oldest)
+  }
+
+  static func filterJSON(publicKey: String, until: Int?, limit: Int) -> String? {
+    var filter: [String: Any] = ["kinds": [7], "authors": [publicKey], "limit": limit]
+    if let until { filter["until"] = until }
+    guard let data = try? JSONSerialization.data(withJSONObject: filter, options: [.sortedKeys])
+    else { return nil }
+    return String(data: data, encoding: .utf8)
+  }
+}
+
 enum ActivityKind: String, Hashable, Sendable {
   case reaction
   case zap

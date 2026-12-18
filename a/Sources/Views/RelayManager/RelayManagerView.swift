@@ -161,6 +161,15 @@ class StoredRelays: ObservableObject {
       .compactMap { normalizedRelayAddress($0.address) }
   }
 
+  /// Reads another account's saved configuration without switching identities.
+  func activeRelayAddresses(for publicKey: String) -> [String] {
+    guard let owner = normalizedOwnerPublicKey(publicKey) else { return [] }
+    if owner == activeOwnerPublicKey { return activeRelayAddresses }
+    return (loadPersistedRelayItems(for: owner) ?? [])
+      .filter { $0.state != Self.inactiveState }
+      .compactMap { normalizedRelayAddress($0.address) }
+  }
+
   var activeRelayCount: Int {
     activeRelayAddresses.count
   }
