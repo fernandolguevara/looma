@@ -1136,7 +1136,8 @@ enum NostrOneShotQuery {
   static func events(
     matchingFilterJSON filterJSON: String,
     from relayURL: URL,
-    timeout: TimeInterval
+    timeout: TimeInterval,
+    ingestReceivedEvents: Bool = true
   ) async -> NostrOneShotResult {
     let subscriptionID = UUID().uuidString
     return await run(
@@ -1145,7 +1146,8 @@ enum NostrOneShotQuery {
         closeMessage: "[\"CLOSE\",\"\(subscriptionID)\"]",
         subscriptionID: subscriptionID,
         relayURL: relayURL,
-        timeout: timeout
+        timeout: timeout,
+        ingestReceivedEvents: ingestReceivedEvents
       )
     )
   }
@@ -1168,6 +1170,7 @@ private final class NostrOneShotRequest: @unchecked Sendable {
   private let subscriptionID: String
   private let relayURL: URL
   private let timeout: TimeInterval
+  private let ingestReceivedEvents: Bool
   private let queue = DispatchQueue(label: "nostr.one-shot.\(UUID().uuidString)")
 
   private var continuation: CheckedContinuation<NostrOneShotResult, Never>?
@@ -1180,13 +1183,15 @@ private final class NostrOneShotRequest: @unchecked Sendable {
     closeMessage: String,
     subscriptionID: String,
     relayURL: URL,
-    timeout: TimeInterval
+    timeout: TimeInterval,
+    ingestReceivedEvents: Bool = true
   ) {
     self.requestMessage = requestMessage
     self.closeMessage = closeMessage
     self.subscriptionID = subscriptionID
     self.relayURL = relayURL
     self.timeout = timeout
+    self.ingestReceivedEvents = ingestReceivedEvents
   }
 
   func start(_ continuation: CheckedContinuation<NostrOneShotResult, Never>) {
@@ -1236,7 +1241,7 @@ private final class NostrOneShotRequest: @unchecked Sendable {
           // What one-shot queries find (outbox pages, lookups, profiles) also
           // reaches the event store. Follow lists stay out: the Crew graph
           // reads thousands of them and keeps what it needs itself.
-          if event.kind.integerValue != 3 {
+          if ingestReceivedEvents && event.kind.integerValue != 3 {
             RelayEventIngester.shared.submit(event)
           }
         }

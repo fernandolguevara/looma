@@ -900,7 +900,7 @@ struct NewEventView: View {
         case .hashtag:
             peopleSearch.cancel()
             if cachedHashtagCounts == nil {
-                cachedHashtagCounts = HashtagCompletion.cachedCounts(in: modelContext)
+                cachedHashtagCounts = HashtagCompletion.cachedCounts()
             }
         }
     }
@@ -2589,15 +2589,13 @@ struct HashtagSuggestion: Identifiable, Equatable {
 
 /// Hashtags offered while typing `#`, in the composer and a watcher's filters.
 /// Nostr has no way to ask relays which hashtags exist or how often they are
-/// used, so they come from notes already cached from the person's relays.
+/// used, so they come from notes the event store already holds.
 enum HashtagCompletion {
     static let suggestionLimit = 8
 
-    /// How many of the most recent cached notes use each hashtag: the newest
-    /// `noteLimit` notes in the event store, read from its tag index, and when
-    /// the store holds fewer, older notes only SwiftData holds.
+    /// How many of the most recent stored notes use each hashtag: the newest
+    /// `noteLimit` notes in the event store, read from its tag index.
     static func cachedCounts(
-        in modelContext: ModelContext,
         noteLimit: Int = 1_000,
         store: NostrEventStore = .shared
     ) -> [String: Int] {
@@ -2606,21 +2604,6 @@ enum HashtagCompletion {
             let hashtag = String(value.drop(while: { $0 == "#" }))
             guard !hashtag.isEmpty else { continue }
             hashtagsByNote[eventID, default: []].insert(hashtag)
-        }
-
-        let storedNoteIDs = store.recentEventSummariesNow(kinds: [1], limit: noteLimit).map(\.id)
-        if storedNoteIDs.count < noteLimit {
-            var descriptor = FetchDescriptor<RTextNote>(
-                sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
-            )
-            descriptor.fetchLimit = noteLimit
-            let storedIDs = Set(storedNoteIDs)
-            let legacyNotes = ((try? modelContext.fetch(descriptor)) ?? [])
-                .filter { !storedIDs.contains($0.eventId) }
-                .prefix(noteLimit - storedNoteIDs.count)
-            for note in legacyNotes {
-                hashtagsByNote[note.eventId, default: []].formUnion(note.taggedHashtags)
-            }
         }
 
         var counts: [String: Int] = [:]

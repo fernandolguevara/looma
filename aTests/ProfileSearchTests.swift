@@ -523,7 +523,7 @@ final class ProfileSearchTests: XCTestCase {
   }
 
   func testRelayIngestStoresTheBannerAndFillsItInForAnAlreadyCachedProfile() async throws {
-    let schema = Schema([RTextNote.self, RUserProfile.self])
+    let schema = Schema([RUserProfile.self])
     let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
     let container = try ModelContainer(for: schema, configurations: [configuration])
     let persistence = RelayPersistenceActor(modelContainer: container)

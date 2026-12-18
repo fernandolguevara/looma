@@ -121,42 +121,8 @@ struct RelayPersistenceResult: Sendable {
 actor RelayPersistenceActor {
   private static let maxStoredActivityItems = 1_000
   private static let pruneBatchSize = 150
-  private var didPruneTechnicalTransportTextNotes = false
-  private var reactionInsertionsSincePrune = 0
   private var zapReceiptInsertionsSincePrune = 0
   private var followInsertionsSincePrune = 0
-  private var threadActivityInsertionsSincePrune = 0
-
-  func pruneTechnicalTransportTextNotes() -> Int {
-    guard !didPruneTechnicalTransportTextNotes else { return 0 }
-    didPruneTechnicalTransportTextNotes = true
-
-    let descriptor = FetchDescriptor<RTextNote>(
-      predicate: #Predicate {
-        $0.content.starts(with: "channel:__roster")
-      }
-    )
-
-    do {
-      let notes = try modelContext.fetch(descriptor)
-      let rejectedNotes = notes.filter {
-        TextNoteFeedPolicy.isTechnicalTransportEnvelope($0.content)
-      }
-      for note in rejectedNotes {
-        modelContext.delete(note)
-      }
-      if !rejectedNotes.isEmpty {
-        try modelContext.save()
-      }
-      return rejectedNotes.count
-    } catch {
-      modelContext.rollback()
-      #if DEBUG
-        print("[TextNoteFeedPolicy] cache prune failed error=\(error.localizedDescription)")
-      #endif
-      return 0
-    }
-  }
 
   func ingest(_ batch: RelayPersistenceBatch) -> RelayPersistenceResult {
     guard !batch.isEmpty else {
@@ -171,20 +137,21 @@ actor RelayPersistenceActor {
     var profileCache: [String: RUserProfile] = [:]
     var activityItems: [ActivityItem] = []
     var didPersistProfiles = false
-    var insertedReactionCount = 0
     var insertedZapReceiptCount = 0
     var insertedFollowCount = 0
-    var insertedThreadActivityCount = 0
 
-    for data in batch.profileEvents {
-      guard let event = try? decoder.decode(Event.self, from: data) else { continue }
-      didPersistProfiles = upsertProfileEvent(event, profileCache: &profileCache)
-        || didPersistProfiles
+    // Every profile write uses the one rule `RUserProfile.apply` follows, as
+    // the search and the event store's profiles do.
+    let profileEvents = batch.profileEvents.compactMap { try? decoder.decode(Event.self, from: $0) }
+    if RUserProfile.apply(profileEvents, in: modelContext) > 0 {
+      didPersistProfiles = true
     }
 
+    // Reactions are kept by the event store like every relay event; here
+    // they only become activity for the open screens.
     for data in batch.reactionEvents {
       guard let event = try? decoder.decode(Event.self, from: data),
-        let reaction = insertReactionEvent(event),
+        let reaction = NostrReaction(event: event),
         let activityItem = ActivityItem(
           event: event,
           targetPublicKey: reaction.targetPublicKey,
@@ -197,7 +164,6 @@ actor RelayPersistenceActor {
         continue
       }
       activityItems.append(activityItem)
-      insertedReactionCount += 1
     }
 
     for receipt in batch.zapReceipts {
@@ -240,9 +206,11 @@ actor RelayPersistenceActor {
       insertedFollowCount += 1
     }
 
+    // Replies and mentions are kept by the event store like every relay
+    // event; here they only become activity for the open screens.
     for pendingEvent in batch.threadActivityEvents {
       guard let event = try? decoder.decode(Event.self, from: pendingEvent.encodedEvent),
-        let item = insertThreadActivityEvent(
+        let item = threadActivityItem(
           event,
           targetPublicKey: pendingEvent.targetPublicKey,
           profileCache: &profileCache
@@ -251,16 +219,10 @@ actor RelayPersistenceActor {
         continue
       }
       activityItems.append(item)
-      insertedThreadActivityCount += 1
     }
 
     do {
       try modelContext.save()
-      reactionInsertionsSincePrune += insertedReactionCount
-      if reactionInsertionsSincePrune >= Self.pruneBatchSize {
-        pruneStoredReactions()
-        reactionInsertionsSincePrune = 0
-      }
       zapReceiptInsertionsSincePrune += insertedZapReceiptCount
       if zapReceiptInsertionsSincePrune >= Self.pruneBatchSize {
         pruneStoredZapReceipts()
@@ -270,11 +232,6 @@ actor RelayPersistenceActor {
       if followInsertionsSincePrune >= Self.pruneBatchSize {
         pruneStoredFollowNotifications()
         followInsertionsSincePrune = 0
-      }
-      threadActivityInsertionsSincePrune += insertedThreadActivityCount
-      if threadActivityInsertionsSincePrune >= Self.pruneBatchSize {
-        pruneStoredThreadActivityEvents()
-        threadActivityInsertionsSincePrune = 0
       }
       return RelayPersistenceResult(
         activityItems: activityItems,
@@ -289,69 +246,6 @@ actor RelayPersistenceActor {
         errorDescription: error.localizedDescription
       )
     }
-  }
-
-  private func upsertProfileEvent(
-    _ event: Event,
-    profileCache: inout [String: RUserProfile]
-  ) -> Bool {
-    guard let data = event.content.data(using: .utf8),
-      let metadata = try? JSONDecoder().decode(NostrProfileMetadata.self, from: data)
-    else {
-      return false
-    }
-
-    let profile = profileForMetadataPublicKey(
-      event.publicKey,
-      profileCache: &profileCache
-    )
-    let eventDate = Date(timeIntervalSince1970: Double(event.createdAt.timestamp))
-    let isPlaceholder = profile.createdAt == .distantPast
-    guard isPlaceholder || eventDate >= profile.createdAt else { return false }
-
-    let nextName = metadata.preferredName
-    let nextAbout = metadata.about ?? ""
-    let nextPicture = metadata.picture ?? ""
-    let nextBanner = metadata.normalizedBanner
-    let nextNIP05 = metadata.normalizedNIP05
-    let nextLUD06 = metadata.normalizedLUD06
-    let nextLUD16 = metadata.normalizedLUD16
-    let metadataChanged =
-      isPlaceholder
-      || profile.name != nextName
-      || profile.about != nextAbout
-      || profile.picture != nextPicture
-      || profile.banner != nextBanner
-      || profile.nip05 != nextNIP05
-      || profile.lud06 != nextLUD06
-      || profile.lud16 != nextLUD16
-
-    guard metadataChanged || eventDate > profile.createdAt else { return false }
-
-    let shouldResetNIP05 = profile.nip05 != nextNIP05
-
-    profile.name = nextName
-    profile.about = nextAbout
-    profile.picture = nextPicture
-    profile.banner = nextBanner
-    profile.nip05 = nextNIP05
-    profile.lud06 = nextLUD06
-    profile.lud16 = nextLUD16
-    if shouldResetNIP05 {
-      profile.resetNIP05Verification()
-    }
-    profile.createdAt = eventDate
-    return metadataChanged
-  }
-
-  private func insertReactionEvent(_ event: Event) -> RReaction? {
-    guard !exists(RReaction.self, eventID: event.id),
-      let reaction = RReaction.create(with: event)
-    else {
-      return nil
-    }
-    modelContext.insert(reaction)
-    return reaction
   }
 
   private func insertZapReceipt(_ receipt: ValidatedZapReceipt) -> RZapReceipt? {
@@ -426,41 +320,23 @@ actor RelayPersistenceActor {
     return notification
   }
 
-  private func insertThreadActivityEvent(
+  private func threadActivityItem(
     _ event: Event,
     targetPublicKey: String,
     profileCache: inout [String: RUserProfile]
   ) -> ActivityItem? {
-    guard let threadItem = ThreadItem(event: event),
-      let activityItem = ActivityItem(
-        threadItem: threadItem,
-        targetPublicKey: targetPublicKey,
-        actorProfile: existingProfileForPublicKey(
-          event.publicKey,
-          profileCache: &profileCache
-        )
+    guard let threadItem = ThreadItem(event: event) else { return nil }
+    return ActivityItem(
+      threadItem: threadItem,
+      targetPublicKey: targetPublicKey,
+      actorProfile: existingProfileForPublicKey(
+        event.publicKey,
+        profileCache: &profileCache
       )
-    else {
-      return nil
-    }
-
-    if !exists(RThreadEvent.self, eventID: event.id),
-      let storedEvent = RThreadEvent(item: threadItem)
-    {
-      modelContext.insert(storedEvent)
-    }
-    return activityItem
+    )
   }
 
   private func exists<Model: PersistentModel>(_ type: Model.Type, eventID: String) -> Bool {
-    if type == RReaction.self {
-      let targetEventID = eventID
-      var descriptor = FetchDescriptor<RReaction>(
-        predicate: #Predicate { $0.eventId == targetEventID }
-      )
-      descriptor.fetchLimit = 1
-      return ((try? modelContext.fetch(descriptor)) ?? []).isEmpty == false
-    }
     if type == RZapReceipt.self {
       let targetEventID = eventID
       var descriptor = FetchDescriptor<RZapReceipt>(
@@ -472,14 +348,6 @@ actor RelayPersistenceActor {
     if type == RFollowNotification.self {
       let targetEventID = eventID
       var descriptor = FetchDescriptor<RFollowNotification>(
-        predicate: #Predicate { $0.eventId == targetEventID }
-      )
-      descriptor.fetchLimit = 1
-      return ((try? modelContext.fetch(descriptor)) ?? []).isEmpty == false
-    }
-    if type == RThreadEvent.self {
-      let targetEventID = eventID
-      var descriptor = FetchDescriptor<RThreadEvent>(
         predicate: #Predicate { $0.eventId == targetEventID }
       )
       descriptor.fetchLimit = 1
@@ -507,39 +375,6 @@ actor RelayPersistenceActor {
     }
 
     return nil
-  }
-
-  private func profileForMetadataPublicKey(
-    _ publicKey: String,
-    profileCache: inout [String: RUserProfile]
-  ) -> RUserProfile {
-    if let existing = existingProfileForPublicKey(
-      publicKey,
-      profileCache: &profileCache
-    ) {
-      return existing
-    }
-
-    let profile = RUserProfile.createEmpty(withPublicKey: publicKey)
-    modelContext.insert(profile)
-    profileCache[publicKey] = profile
-    return profile
-  }
-
-  private func pruneStoredReactions() {
-    var descriptor = FetchDescriptor<RReaction>(
-      sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
-    )
-    descriptor.fetchLimit = Self.maxStoredActivityItems + Self.pruneBatchSize
-    guard let reactions = try? modelContext.fetch(descriptor),
-      reactions.count > Self.maxStoredActivityItems
-    else {
-      return
-    }
-    for reaction in reactions.dropFirst(Self.maxStoredActivityItems) {
-      modelContext.delete(reaction)
-    }
-    try? modelContext.save()
   }
 
   private func pruneStoredFollowNotifications() {
@@ -570,22 +405,6 @@ actor RelayPersistenceActor {
     }
     for receipt in receipts.dropFirst(Self.maxStoredActivityItems) {
       modelContext.delete(receipt)
-    }
-    try? modelContext.save()
-  }
-
-  private func pruneStoredThreadActivityEvents() {
-    var descriptor = FetchDescriptor<RThreadEvent>(
-      sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
-    )
-    descriptor.fetchLimit = Self.maxStoredActivityItems + Self.pruneBatchSize
-    guard let events = try? modelContext.fetch(descriptor),
-      events.count > Self.maxStoredActivityItems
-    else {
-      return
-    }
-    for event in events.dropFirst(Self.maxStoredActivityItems) {
-      modelContext.delete(event)
     }
     try? modelContext.save()
   }
@@ -839,7 +658,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
       } else if nostrEvent.kind.integerValue == 6 {
         // A repost's embedded note is verified here as well, so the main
         // thread finds its signature already checked.
-        _ = RRepost.embeddedTextNoteEvent(from: nostrEvent)
+        _ = NIP18.embeddedTextNoteEvent(from: nostrEvent)
       }
     }
     DispatchQueue.main.sync { self.handleDecodedFrame(message, from: socket) }
@@ -2955,7 +2774,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     // that names its note without the author's key cannot become a reference
     // row, so its note is looked up on this relay, unless the store has it;
     // the store is asked off the main thread.
-    guard feedItem == nil, let targetEventID = RRepost.targetEventID(from: event) else { return }
+    guard feedItem == nil, let targetEventID = NIP18.repostTargetEventID(from: event) else { return }
     Task { @MainActor [weak self] in
       guard await NostrEventStore.shared.hasEvent(id: targetEventID, kind: 1) == false else { return }
       self?.enqueueRepostOriginalLookup(repostEvent: event, targetEventID: targetEventID)

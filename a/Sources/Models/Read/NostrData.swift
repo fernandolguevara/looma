@@ -3,7 +3,7 @@
 
  1. **Singleton**: It uses a shared instance (`NostrData.shared`) to manage all data globally.
 
- 2. **SwiftData ModelContainer**: Initializes a `ModelContainer` with all SwiftData models like `RTextNote`, `RUserProfile`, etc., for local storage and queries.
+ 2. **SwiftData ModelContainer**: Initializes a `ModelContainer` with all SwiftData models like `RUserProfile`, `RDirectMessage`, etc., for local storage and queries.
 
  3. **Stored Relays**: Uses `StoredRelays` (backed by SwiftData) to manage relay information.
 
@@ -378,6 +378,7 @@ class NostrData: ObservableObject {
   private lazy var zapReceiptValidator = ZapReceiptValidator(modelContainer: modelContainer)
   private var profileCacheMaintenanceTask: Task<Void, Never>?
   @MainActor lazy var crewGraph = CrewGraphCoordinator(container: modelContainer)
+  @MainActor private lazy var ownReactionBackfill = OwnReactionBackfill()
   static let shared = NostrData()
 
   private init() {
@@ -394,16 +395,6 @@ class NostrData: ObservableObject {
     let container = Self.makeModelContainer()
     self.modelContainer = container
     self.storedRelays = StoredRelays(modelContainer: container)
-
-    let persistenceActor = relayPersistenceActor
-    Task {
-      let removedCount = await persistenceActor.pruneTechnicalTransportTextNotes()
-      #if DEBUG
-        if removedCount > 0 {
-          print("[TextNoteFeedPolicy] removed cached technical notes=\(removedCount)")
-        }
-      #endif
-    }
   }
 
   private static func resetLocalStoreIfNeeded() {
@@ -431,13 +422,10 @@ class NostrData: ObservableObject {
 
   private static func configuredModelContainer() throws -> ModelContainer {
     try ModelContainer(
-      for: RTextNote.self,
-      RUserProfile.self,
+      for: RUserProfile.self,
       RContactList.self,
       RCrewSnapshot.self,
-      RReaction.self,
       RZapReceipt.self,
-      RRepost.self,
       RFollowNotification.self,
       RDirectMessage.self,
       RMessagingRelayCheckpoint.self,
@@ -445,11 +433,9 @@ class NostrData: ObservableObject {
       RMessagingHistoryCursor.self,
       RMessagingGiftWrapReceipt.self,
       RPublishedRelayObservation.self,
-      RThreadEvent.self,
       VerseWatcher.self,
       RelayItem.self,
       AppConsole.self,
-      SwiftDataEvent.self,
       PendingPost.self
     )
   }
@@ -965,9 +951,8 @@ class NostrData: ObservableObject {
     return EmbeddedEventLookup.cachedLookupOnlyEvent(for: reference).map(CachedQuote.lookupOnly)
   }
 
-  /// A note by id: the session cache, the device's event store, notes
-  /// SwiftData cached before the store existed, then this device's
-  /// relays, then, like the thread screen, the reference's relay hints and its
+  /// A note by id: the session cache, the device's event store, then this
+  /// device's relays, then, like the thread screen, the reference's relay hints and its
   /// author's write relays. A note found on those external relays is written
   /// to the event store.
   ///
@@ -984,11 +969,6 @@ class NostrData: ObservableObject {
       stored.kind == .textNote,
       let item = NostrRelay.lookedUpItems([stored], eventID: reference.id).first
     {
-      rememberTextNote(item)
-      return .found(item)
-    }
-    // Notes cached before the event store existed.
-    if let item = cachedTextNoteEvent(eventID: reference.id) {
       rememberTextNote(item)
       return .found(item)
     }
@@ -1135,26 +1115,9 @@ class NostrData: ObservableObject {
     }
   }
 
-  func cachedTextNoteEvent(eventID: String) -> FeedItem? {
-    let context = ModelContext(modelContainer)
-    let targetEventID = eventID
-    var descriptor = FetchDescriptor<RTextNote>(
-      predicate: #Predicate { $0.eventId == targetEventID }
-    )
-    descriptor.fetchLimit = 1
-
-    guard let textNote = try? context.fetch(descriptor).first else {
-      return nil
-    }
-
-    guard TextNoteFeedPolicy.accepts(content: textNote.content) else { return nil }
-    return FeedItem(textNote: textNote)
-  }
-
   /// A repost row's card found its note: every feed showing the row
   /// completes it in place, with the same id, so resolving never adds a
-  /// second row. Nothing is written; the note is already in the event store
-  /// or, for history from before the store existed, in SwiftData.
+  /// second row. Nothing is written; the note is already in the event store.
   @MainActor
   func announceResolvedRepost(eventID repostEventID: String, with original: FeedItem) {
     guard original.repost == nil,
@@ -1167,55 +1130,16 @@ class NostrData: ObservableObject {
     }
   }
 
+  /// Recovers older likes from each account's local relay configuration.
   @MainActor
-  @discardableResult
-  func persistPublishedReaction(_ event: Event) -> Bool {
-    let context = ModelContext(modelContainer)
-    let eventID = event.id
-    var descriptor = FetchDescriptor<RReaction>(
-      predicate: #Predicate { $0.eventId == eventID }
-    )
-    descriptor.fetchLimit = 1
-
-    do {
-      let reaction: RReaction
-      if let existingReaction = try context.fetch(descriptor).first {
-        reaction = existingReaction
-      } else {
-        guard let createdReaction = RReaction.create(with: event) else {
-          return false
-        }
-        reaction = createdReaction
-        context.insert(reaction)
-        try context.save()
-      }
-
-      notifyPersistedActivityItems([ActivityItem(reaction: reaction)])
-      return true
-    } catch {
-      print("Error saving published reaction: \(error)")
-      return false
+  func backfillOwnReactionsIfNeeded(publicKeys: [String]) async {
+    guard isNetworkEnabled else { return }
+    let sources = publicKeys.map { $0.lowercased() }.flatMap { publicKey in
+      storedRelays.activeRelayAddresses(for: publicKey)
+        .compactMap(URL.init(string:))
+        .map { OwnReactionBackfill.Source(publicKey: publicKey, relayURL: $0) }
     }
-  }
-
-  @MainActor
-  func removePublishedReaction(eventID: String) {
-    let context = ModelContext(modelContainer)
-    let targetEventID = eventID
-    var descriptor = FetchDescriptor<RReaction>(
-      predicate: #Predicate { $0.eventId == targetEventID }
-    )
-    descriptor.fetchLimit = 1
-
-    do {
-      guard let reaction = try context.fetch(descriptor).first else { return }
-      let invalidationItem = ActivityItem(reaction: reaction)
-      context.delete(reaction)
-      try context.save()
-      notifyPersistedActivityItems([invalidationItem])
-    } catch {
-      print("Error removing published reaction: \(error)")
-    }
+    await ownReactionBackfill.run(sources: sources)
   }
 
   private func profile(for publicKey: String, in context: ModelContext) -> RUserProfile? {
@@ -1834,26 +1758,24 @@ class NostrData: ObservableObject {
     let context = ModelContext(modelContainer)
 
     do {
-      try deleteAll(RTextNote.self, in: context)
-      try deleteAll(RThreadEvent.self, in: context)
       try deleteAll(RContactList.self, in: context)
       try deleteAll(RCrewSnapshot.self, in: context)
-      try deleteAll(RReaction.self, in: context)
       try deleteAll(RZapReceipt.self, in: context)
-      try deleteAll(RRepost.self, in: context)
       try deleteAll(RFollowNotification.self, in: context)
       try deleteAll(RUserProfile.self, in: context)
       try deleteAll(AppConsole.self, in: context)
-      try deleteAll(SwiftDataEvent.self, in: context)
       try deleteAll(PendingPost.self, in: context)
       try context.save()
+      ownReactionBackfill.suspend()
 
       updateLastSeenDate()
       storedRelays.loadData()
       // The relays stay disconnected until the event store is empty, so no
       // event they send is lost or kept from before the wipe.
-      Task { @MainActor [weak self] in
+      Task { @MainActor [weak self, ownReactionBackfill] in
+        await ownReactionBackfill.waitUntilStopped()
         await RelayEventIngester.shared.removeAll()
+        ownReactionBackfill.resume()
         self?.bootstrapConfiguredRelays()
       }
       return true

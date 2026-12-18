@@ -1808,7 +1808,6 @@ struct FeedEventView: View, Equatable {
         isPublishingReaction = true
       }
       UIImpactFeedbackGenerator(style: .light).impactOccurred()
-      cacheReactionEvent(reactionEvent.event)
       publishReaction(reactionEvent, to: relayUrls)
     } catch {
       EfimerousManager.shared.showMessage("Could not create reaction")
@@ -1923,9 +1922,6 @@ struct FeedEventView: View, Equatable {
     }
 
     guard failedCount < relayCount else {
-      if let pendingReactionEventID {
-        removeCachedReaction(eventID: pendingReactionEventID)
-      }
       withAnimation(.easeOut(duration: 0.15)) {
         pendingReactionEventID = nil
       }
@@ -1933,15 +1929,9 @@ struct FeedEventView: View, Equatable {
       return
     }
 
+    // The like stays shown as pending until the event store has it and the
+    // card reads it back (`isLiked`).
     nostrData.storeAcceptedEvent(published)
-  }
-
-  private func cacheReactionEvent(_ event: Event) {
-    _ = nostrData.persistPublishedReaction(event)
-  }
-
-  private func removeCachedReaction(eventID: String) {
-    nostrData.removePublishedReaction(eventID: eventID)
   }
 
   private func publishReport(type: NIP56.ReportType, note: String = "") {
@@ -3207,13 +3197,8 @@ struct EventActionBar: View {
   private let onComment: (() -> Void)?
   private let onInteractionRequiresKey: (() -> Void)?
 
-  @Query private var reactions: [RReaction]
   @Query private var zapReceipts: [RZapReceipt]
-  @Query private var reposts: [RRepost]
-  @Query private var comments: [RTextNote]
-  @Query private var cachedThreadReplies: [RThreadEvent]
-  /// Reposts and replies from the event store; the queries above only add
-  /// older rows SwiftData still holds.
+  /// Reposts, replies and likes from the event store.
   @StateObject private var storedEngagement = StoredEngagementModel()
 
   @State private var isPublishingReaction = false
@@ -3235,14 +3220,6 @@ struct EventActionBar: View {
     self.onComment = onComment
     self.onInteractionRequiresKey = onInteractionRequiresKey
 
-    let reactedEventID = event.id
-    var descriptor = FetchDescriptor<RReaction>(
-      predicate: #Predicate { $0.reactedEventId == reactedEventID },
-      sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
-    )
-    descriptor.fetchLimit = 100
-    _reactions = Query(descriptor)
-
     let zappedEventID = event.id
     var zapDescriptor = FetchDescriptor<RZapReceipt>(
       predicate: #Predicate { $0.targetEventId == zappedEventID },
@@ -3250,33 +3227,6 @@ struct EventActionBar: View {
     )
     zapDescriptor.fetchLimit = 200
     _zapReceipts = Query(zapDescriptor)
-
-    let repostedEventID = event.id
-    var repostDescriptor = FetchDescriptor<RRepost>(
-      predicate: #Predicate { $0.targetEventId == repostedEventID },
-      sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
-    )
-    repostDescriptor.fetchLimit = 100
-    _reposts = Query(repostDescriptor)
-
-    let commentedEventID = event.id
-    var commentsDescriptor = FetchDescriptor<RTextNote>(
-      predicate: #Predicate { note in
-        note.eventId != commentedEventID
-          && note.replyEventId == commentedEventID
-      },
-      sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
-    )
-    commentsDescriptor.fetchLimit = 120
-    _comments = Query(commentsDescriptor)
-
-    let parentKey = event.threadTarget.focused.canonicalKey
-    var threadRepliesDescriptor = FetchDescriptor<RThreadEvent>(
-      predicate: #Predicate { $0.parentKey == parentKey },
-      sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
-    )
-    threadRepliesDescriptor.fetchLimit = 120
-    _cachedThreadReplies = Query(threadRepliesDescriptor)
   }
 
   var body: some View {
@@ -3301,11 +3251,8 @@ struct EventActionBar: View {
 
   private var isLiked: Bool {
     guard let selectedPublicKeyHex else { return false }
-    return reactions.contains {
-      $0.reactedEventId == event.id
-        && $0.reactorPublicKey == selectedPublicKeyHex
-        && $0.isLike
-    }
+    return storedEngagement.engagement.likerPublicKeys(of: event.id)
+      .contains(selectedPublicKeyHex.lowercased())
   }
 
   private var isVisuallyLiked: Bool {
@@ -3314,9 +3261,7 @@ struct EventActionBar: View {
 
   private var isReposted: Bool {
     guard let selectedPublicKeyHex else { return false }
-    return reposts.contains {
-      $0.targetEventId == event.id && $0.publicKey == selectedPublicKeyHex
-    } || storedEngagement.engagement.reposterPublicKeys(of: event.id)
+    return storedEngagement.engagement.reposterPublicKeys(of: event.id)
       .contains(selectedPublicKeyHex.lowercased())
   }
 
@@ -3326,15 +3271,7 @@ struct EventActionBar: View {
 
   private var isCommentedByCurrentUser: Bool {
     guard let selectedPublicKeyHex else { return false }
-    let key = selectedPublicKeyHex.lowercased()
-    if comments.contains(where: { $0.publicKey.lowercased() == key })
-      || storedEngagement.engagement.hasReply(to: event.id, by: key)
-    {
-      return true
-    }
-    return cachedThreadReplies.contains {
-      $0.threadItem()?.publicKey.lowercased() == key
-    }
+    return storedEngagement.engagement.hasReply(to: event.id, by: selectedPublicKeyHex)
   }
 
   private var isZappedByCurrentUser: Bool {
@@ -3346,29 +3283,19 @@ struct EventActionBar: View {
   }
 
   private var likeCount: Int {
-    var likerPublicKeys = Set<String>()
-
-    for reaction in reactions where reaction.isLike {
-      likerPublicKeys.insert(reaction.reactorPublicKey)
-    }
-
+    var likerPublicKeys = storedEngagement.engagement.likerPublicKeys(of: event.id)
     if let selectedPublicKeyHex, pendingReactionEventID != nil {
-      likerPublicKeys.insert(selectedPublicKeyHex)
+      likerPublicKeys.insert(selectedPublicKeyHex.lowercased())
     }
-
     return likerPublicKeys.count
   }
 
   private var commentCount: Int {
-    var commentIDs = Set(comments.map(\.eventId))
-    commentIDs.formUnion(cachedThreadReplies.map(\.eventId))
-    commentIDs.formUnion(storedEngagement.engagement.replyIDs(to: event.id))
-    return commentIDs.count
+    storedEngagement.engagement.replyIDs(to: event.id).count
   }
 
   private var repostCount: Int {
-    var keys = Set(reposts.map { $0.publicKey.lowercased() })
-    keys.formUnion(storedEngagement.engagement.reposterPublicKeys(of: event.id))
+    var keys = storedEngagement.engagement.reposterPublicKeys(of: event.id)
     if let selectedPublicKeyHex, pendingRepostEventID != nil {
       keys.insert(selectedPublicKeyHex.lowercased())
     }
@@ -3607,7 +3534,6 @@ struct EventActionBar: View {
         isPublishingReaction = true
       }
       UIImpactFeedbackGenerator(style: .light).impactOccurred()
-      cacheReactionEvent(reactionEvent.event)
       publishReaction(reactionEvent, to: relayUrls)
     } catch {
       EfimerousManager.shared.showMessage("Could not create reaction")
@@ -3722,9 +3648,6 @@ struct EventActionBar: View {
     }
 
     guard failedCount < relayCount else {
-      if let pendingReactionEventID {
-        removeCachedReaction(eventID: pendingReactionEventID)
-      }
       withAnimation(.easeOut(duration: 0.15)) {
         pendingReactionEventID = nil
       }
@@ -3732,15 +3655,9 @@ struct EventActionBar: View {
       return
     }
 
+    // The like stays shown as pending until the event store has it and the
+    // card reads it back (`isLiked`).
     nostrData.storeAcceptedEvent(published)
-  }
-
-  private func cacheReactionEvent(_ event: Event) {
-    _ = nostrData.persistPublishedReaction(event)
-  }
-
-  private func removeCachedReaction(eventID: String) {
-    nostrData.removePublishedReaction(eventID: eventID)
   }
 
   private func selectedRelayURLs() -> [URL] {
@@ -6002,10 +5919,6 @@ final class EventRenderCache: @unchecked Sendable {
         _ = self.rendered(id: input.id, content: input.content, tags: input.tags)
       }
     }
-  }
-
-  func rendered(for textNote: RTextNote) -> EventPresentationModel {
-    rendered(id: textNote.eventId, content: textNote.content)
   }
 
   func rendered(for event: EventViewModel) -> EventPresentationModel {

@@ -266,7 +266,7 @@ struct RootView: View {
       }
     }
     .task(
-      id: "\(scenePhase == .active)|\(nostrData.isNetworkEnabled)|\(networkPathMonitor.isConnected)|\(keyManager.storedKeys.joined(separator: ","))"
+      id: "\(scenePhase == .active)|\(nostrData.isNetworkEnabled)|\(networkPathMonitor.isConnected)|\(keyManager.storedPublicKeyHexes.joined(separator: ","))|\(storedRelays.activeRelayAddresses.joined(separator: ","))"
     ) {
       // At launch, on returning to the app, when the network comes back and
       // when a key is added: the sidebar lists every stored key, not only the
@@ -281,6 +281,10 @@ struct RootView: View {
       await NostrEventStore.shared.pruneIfDue(
         keepingAuthors: Set(keyManager.storedPublicKeyHexes)
       )
+      // Continue recovering each key's older likes from its own relays.
+      if networkPathMonitor.isConnected {
+        await nostrData.backfillOwnReactionsIfNeeded(publicKeys: keyManager.storedPublicKeyHexes)
+      }
     }
     .onChange(of: storedRelays.activeRelayAddresses) { _, _ in
       activateMessagingInbox(forceRefresh: true)

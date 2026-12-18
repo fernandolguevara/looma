@@ -2843,24 +2843,4 @@ class PostEventContent {
       completion: { result in completion?(result) }
     ).start()
   }
-
-  func saveToSwiftData(modelContainer: ModelContainer) {
-    let swiftDataEvent = SwiftDataEvent()
-    swiftDataEvent.id = event.id
-    swiftDataEvent.content = content
-    swiftDataEvent.timestamp = timestamp
-
-    let context = ModelContext(modelContainer)
-    context.insert(swiftDataEvent)
-    try? context.save()
-  }
-}
-
-@Model
-class SwiftDataEvent {
-  @Attribute(.unique) var id: String = ""
-  var content: String = ""
-  var timestamp: Date = Date()
-  
-  init() {}
 }

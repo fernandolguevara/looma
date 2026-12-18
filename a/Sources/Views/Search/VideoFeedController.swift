@@ -160,10 +160,9 @@ final class VideoFeedController: ObservableObject {
   /// Cached videos already checked (their poster is on disk) show at once;
   /// the others join in one update once their check is done.
   private func showCachedVideos() {
-    guard let nostrData else { return }
+    guard nostrData != nil else { return }
     let cached = VideoNoteDetection.videoItems(
       in: HomeFeedController.cachedItems(
-        in: nostrData.modelContainer,
         scope: source.scope,
         through: Date().addingTimeInterval(TextNoteFeedPolicy.maximumFutureSkew),
         limit: Self.cacheScanLimit,
@@ -377,14 +376,13 @@ final class VideoReelFeedController: ObservableObject {
   /// Each stage's cached videos. Those already checked (their poster is on
   /// disk) join at once; the others are checked like relay results.
   private func showCachedVideos() {
-    guard let nostrData else { return }
+    guard nostrData != nil else { return }
     let cutoff = Date().addingTimeInterval(TextNoteFeedPolicy.maximumFutureSkew)
     var pending: [(videos: [VideoFeedItem], stage: Int)] = []
 
     for (index, stage) in stages.enumerated() {
       let videos = VideoNoteDetection.videoItems(
         in: HomeFeedController.cachedItems(
-          in: nostrData.modelContainer,
           scope: scope(for: stage),
           through: cutoff,
           limit: Self.cacheScanLimit,

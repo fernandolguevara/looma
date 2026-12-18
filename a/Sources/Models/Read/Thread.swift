@@ -275,48 +275,6 @@ struct ThreadItem: Identifiable, Hashable, Sendable {
     guard let parsed = ThreadProtocolStrategies.parse(event) else { return nil }
     self = parsed
   }
-
-  init(textNote: RTextNote) {
-    let reference = ThreadReference.event(
-      id: textNote.eventId,
-      kind: 1,
-      publicKey: textNote.publicKey,
-      relayHints: []
-    )
-    let rootReference = textNote.rootEventId.isEmpty
-      ? reference
-      : ThreadReference.event(
-        id: textNote.rootEventId,
-        kind: 1,
-        publicKey: nil,
-        relayHints: []
-      )
-    let parentReference = textNote.replyEventId.isEmpty
-      ? nil
-      : ThreadReference.event(
-        id: textNote.replyEventId,
-        kind: 1,
-        publicKey: nil,
-        relayHints: []
-      )
-
-    self.init(
-      id: textNote.eventId,
-      reference: reference,
-      root: rootReference,
-      parent: parentReference,
-      commentProtocol: .nip10,
-      publicKey: textNote.publicKey,
-      kind: 1,
-      createdAt: textNote.createdAt,
-      content: textNote.content,
-      tags: textNote.taggedHashtags.map { NostrTag(id: "t", values: [$0]) },
-      participantPublicKeys: [],
-      isSensitiveContent: textNote.isSensitiveContent,
-      sensitiveContentReason: textNote.sensitiveContentReason,
-      rawEventJSON: nil
-    )
-  }
 }
 
 /// What a feed row says about the conversation its note belongs to: the note it
@@ -864,54 +822,6 @@ struct NIP22ThreadStrategy: ThreadProtocolStrategy {
   }
 }
 
-@Model
-final class RThreadEvent {
-  @Attribute(.unique) var eventId: String
-  var kind: Int
-  var createdAt: Date
-  var rootKey: String
-  var parentKey: String
-  var rawEventJSON: String
-
-  init(
-    eventId: String,
-    kind: Int,
-    createdAt: Date,
-    rootKey: String,
-    parentKey: String,
-    rawEventJSON: String
-  ) {
-    self.eventId = eventId
-    self.kind = kind
-    self.createdAt = createdAt
-    self.rootKey = rootKey
-    self.parentKey = parentKey
-    self.rawEventJSON = rawEventJSON
-  }
-
-  convenience init?(item: ThreadItem) {
-    guard let rawEventJSON = item.rawEventJSON else { return nil }
-    self.init(
-      eventId: item.id,
-      kind: item.kind,
-      createdAt: item.createdAt,
-      rootKey: item.root.canonicalKey,
-      parentKey: item.parent?.canonicalKey ?? "",
-      rawEventJSON: rawEventJSON
-    )
-  }
-
-  func threadItem() -> ThreadItem? {
-    guard let data = rawEventJSON.data(using: .utf8),
-      let event = try? JSONDecoder().decode(Event.self, from: data)
-    else {
-      return nil
-    }
-
-    return ThreadItem(event: event)
-  }
-}
-
 extension EventKind {
   var integerValue: Int {
     switch self {
@@ -970,7 +880,6 @@ struct ThreadProcessedRelayPage {
 }
 
 final class NostrThreadRepository: ThreadRepositoryProtocol {
-  private static let maximumCachedThreadEvents = 1_000
   private static let maximumSummarizedReplies = 600
   private let nostrData: NostrData
   private(set) var allowsExternalRelayReads: Bool
@@ -992,140 +901,56 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
 
   func cachedFocusedItem(for target: ThreadTarget) -> ThreadItem? {
     guard let eventID = target.focused.eventID else { return nil }
-
-    if let item = cachedThreadEvent(eventID: eventID) {
-      return item
-    }
-
     // Any event the app has seen and verified, from the feed or elsewhere.
-    if let item = NostrEventStore.shared.eventNow(id: eventID).flatMap(ThreadItem.init(event:)) {
-      return item
-    }
-
-    // A note cached before the event store existed.
-    guard target.focused.nostrKind == 1 else { return nil }
-    let context = ModelContext(nostrData.modelContainer)
-    var descriptor = FetchDescriptor<RTextNote>(
-      predicate: #Predicate { $0.eventId == eventID }
-    )
-    descriptor.fetchLimit = 1
-    return (try? context.fetch(descriptor).first).map(ThreadItem.init(textNote:))
+    return NostrEventStore.shared.eventNow(id: eventID).flatMap(ThreadItem.init(event:))
   }
 
+  /// Replies the app received anywhere (feed, profiles, other threads), read
+  /// from the event store by the same tag a relay would be asked for.
   func cachedReplies(for target: ThreadTarget, limit: Int) -> [ThreadItem] {
-    let context = ModelContext(nostrData.modelContainer)
-    let parentKey = target.focused.canonicalKey
-    var descriptor = FetchDescriptor<RThreadEvent>(
-      predicate: #Predicate { $0.parentKey == parentKey },
-      sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
-    )
-    descriptor.fetchLimit = max(1, limit)
-    var items = ((try? context.fetch(descriptor)) ?? []).compactMap { $0.threadItem() }
-
-    if target.commentProtocol == .nip10,
-      let parentEventID = target.focused.eventID
-    {
-      var noteDescriptor = FetchDescriptor<RTextNote>(
-        predicate: #Predicate { $0.replyEventId == parentEventID },
-        sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
-      )
-      noteDescriptor.fetchLimit = max(1, limit)
-      items.append(contentsOf: ((try? context.fetch(noteDescriptor)) ?? []).map(ThreadItem.init))
+    let strategy = ThreadProtocolStrategies.strategy(for: target)
+    guard let query = try? strategy.replyQuery(for: target, cursor: nil, limit: max(1, limit)) else {
+      return []
     }
-
-    // Replies the app received anywhere (feed, profiles, other threads), by
-    // the same tag a relay would be asked for.
-    if let query = try? ThreadProtocolStrategies.strategy(for: target)
-      .replyQuery(for: target, cursor: nil, limit: max(1, limit))
-    {
-      let stored = NostrEventStore.shared.eventsNow(matching: StoreFilter(
-        kinds: [query.eventKind],
-        tags: [query.indexedTag: [query.indexedValue]],
-        limit: query.limit
-      ))
-      items.append(contentsOf: stored.compactMap(ThreadItem.init(event:)))
-    }
-
+    let stored = NostrEventStore.shared.eventsNow(matching: StoreFilter(
+      kinds: [query.eventKind],
+      tags: [query.indexedTag: [query.indexedValue]],
+      limit: query.limit
+    ))
     return Array(
-      items
-        .filter { ThreadProtocolStrategies.strategy(for: target).isDirectChild($0, of: target) }
+      stored.compactMap(ThreadItem.init(event:))
+        .filter { strategy.isDirectChild($0, of: target) }
         .uniqued(by: \.id)
         .sorted(by: Self.oldestItemFirst)
         .suffix(max(1, limit))
     )
   }
 
+  /// Direct replies the event store holds for each comment, NIP-10 notes and
+  /// NIP-22 comments alike, found by the `e` tag that names the comment they
+  /// answer.
   func cachedReplySummaries(for replies: [ThreadItem]) -> [String: ThreadReplySummary] {
-    guard !replies.isEmpty else { return [:] }
-
-    let context = ModelContext(nostrData.modelContainer)
     let parentKeys = Set(replies.map { $0.reference.canonicalKey })
-    var stored: [ThreadStoredReply] = []
+    let parentIDs = replies.compactMap { $0.reference.eventID }
+    guard !parentIDs.isEmpty else { return [:] }
 
-    var eventDescriptor = FetchDescriptor<RThreadEvent>(
-      predicate: #Predicate { parentKeys.contains($0.parentKey) },
-      sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
-    )
-    eventDescriptor.fetchLimit = Self.maximumSummarizedReplies
-    for event in (try? context.fetch(eventDescriptor)) ?? [] {
-      guard let item = event.threadItem() else { continue }
-      stored.append(
-        ThreadStoredReply(
-          parentKey: event.parentKey,
-          reply: ThreadReplyStub(id: item.id, publicKey: item.publicKey, createdAt: item.createdAt)
-        )
+    let events = NostrEventStore.shared.eventsNow(matching: StoreFilter(
+      kinds: [1, 1111],
+      tags: ["e": parentIDs],
+      limit: Self.maximumSummarizedReplies
+    ))
+    let stored = events.compactMap { event -> ThreadStoredReply? in
+      guard let item = ThreadItem(event: event),
+        let parentKey = item.parent?.canonicalKey,
+        parentKeys.contains(parentKey)
+      else {
+        return nil
+      }
+      return ThreadStoredReply(
+        parentKey: parentKey,
+        reply: ThreadReplyStub(id: item.id, publicKey: item.publicKey, createdAt: item.createdAt)
       )
     }
-
-    let noteParentIDs = Set(
-      replies
-        .filter { $0.commentProtocol == .nip10 }
-        .compactMap { $0.reference.eventID }
-    )
-    if !noteParentIDs.isEmpty {
-      var noteDescriptor = FetchDescriptor<RTextNote>(
-        predicate: #Predicate { noteParentIDs.contains($0.replyEventId) },
-        sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
-      )
-      noteDescriptor.fetchLimit = Self.maximumSummarizedReplies
-      for note in (try? context.fetch(noteDescriptor)) ?? [] {
-        stored.append(
-          ThreadStoredReply(
-            parentKey: "e:\(note.replyEventId)",
-            reply: ThreadReplyStub(
-              id: note.eventId,
-              publicKey: note.publicKey,
-              createdAt: note.createdAt
-            )
-          )
-        )
-      }
-    }
-
-    // Direct replies the event store holds; the same reply from both stores
-    // counts once.
-    if !noteParentIDs.isEmpty {
-      let storedReplies = NostrEventStore.shared.eventsNow(matching: StoreFilter(
-        kinds: [1],
-        tags: ["e": Array(noteParentIDs)],
-        limit: Self.maximumSummarizedReplies
-      ))
-      for note in storedReplies {
-        let parentID = RTextNote.replyTargets(from: note).reply
-        guard noteParentIDs.contains(parentID) else { continue }
-        stored.append(
-          ThreadStoredReply(
-            parentKey: "e:\(parentID)",
-            reply: ThreadReplyStub(
-              id: note.id,
-              publicKey: note.publicKey,
-              createdAt: Date(timeIntervalSince1970: TimeInterval(note.createdAt.timestamp))
-            )
-          )
-        )
-      }
-    }
-
     return Self.replySummaries(for: replies, stored: stored)
   }
 
@@ -1282,15 +1107,6 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
     return request
   }
 
-  private func cachedThreadEvent(eventID: String) -> ThreadItem? {
-    let context = ModelContext(nostrData.modelContainer)
-    var descriptor = FetchDescriptor<RThreadEvent>(
-      predicate: #Predicate { $0.eventId == eventID }
-    )
-    descriptor.fetchLimit = 1
-    return (try? context.fetch(descriptor).first)?.threadItem()
-  }
-
   static func processRelayPage(
     events: [Event],
     relayCounts: [Int],
@@ -1325,47 +1141,13 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
     )
   }
 
+  /// Thread pages from relays outside the shared connections (author outbox,
+  /// relay hints) reach the event store here; the shared connections store
+  /// what they receive themselves.
   private func persist(_ items: [ThreadItem]) {
     guard !items.isEmpty else { return }
-
-    let context = ModelContext(nostrData.modelContainer)
-    for item in items {
-      let eventID = item.id
-      var descriptor = FetchDescriptor<RThreadEvent>(
-        predicate: #Predicate { $0.eventId == eventID }
-      )
-      descriptor.fetchLimit = 1
-
-      if let existing = try? context.fetch(descriptor).first {
-        existing.kind = item.kind
-        existing.createdAt = item.createdAt
-        existing.rootKey = item.root.canonicalKey
-        existing.parentKey = item.parent?.canonicalKey ?? ""
-        if let rawEventJSON = item.rawEventJSON {
-          existing.rawEventJSON = rawEventJSON
-        }
-      } else if let storedItem = RThreadEvent(item: item) {
-        context.insert(storedItem)
-      }
-    }
-
-    var cacheDescriptor = FetchDescriptor<RThreadEvent>(
-      sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
-    )
-    cacheDescriptor.fetchLimit = Self.maximumCachedThreadEvents + items.count
-    if let cachedEvents = try? context.fetch(cacheDescriptor),
-      cachedEvents.count > Self.maximumCachedThreadEvents
-    {
-      for cachedEvent in cachedEvents.dropFirst(Self.maximumCachedThreadEvents) {
-        context.delete(cachedEvent)
-      }
-    }
-
-    try? context.save()
     nostrData.nostrRelays.forEach { $0.subscribeProfiles() }
 
-    // Pages from relays outside the shared connections (author outbox, relay
-    // hints) reach the event store here.
     let decoder = JSONDecoder()
     let events = items.compactMap { item in
       item.rawEventJSON.flatMap { try? decoder.decode(Event.self, from: Data($0.utf8)) }

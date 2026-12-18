@@ -72,6 +72,15 @@ final class RelayEventIngester: @unchecked Sendable {
     await enqueueWrite(takePending())?.value
   }
 
+  func storeOwnReactionPage(
+    _ events: [Event],
+    from source: OwnReactionBackfill.Source,
+    advancingTo progress: OwnReactionBackfill.Progress?
+  ) async throws {
+    let added = try await store.storeOwnReactionPage(events, from: source, advancingTo: progress)
+    await notify(added)
+  }
+
   /// Empties the event store, for Wipe Local Data: what was waiting is
   /// dropped, writes already taken finish first, and ids seen before can be
   /// stored again. Returns once the store is empty.
@@ -155,7 +164,7 @@ final class RelayEventIngester: @unchecked Sendable {
   /// reposted note is on the device even when no relay sent it on its own.
   private static func withEmbeddedNotes(_ batch: [Event]) -> [Event] {
     batch + batch.compactMap {
-      $0.kind.integerValue == 6 ? RRepost.embeddedTextNoteEvent(from: $0) : nil
+      $0.kind.integerValue == 6 ? NIP18.embeddedTextNoteEvent(from: $0) : nil
     }
   }
 

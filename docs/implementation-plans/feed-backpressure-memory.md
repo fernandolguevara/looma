@@ -6,7 +6,7 @@ Implementation notes:
 
 - Home saturation, bounded latest rebase, stale-session rebase, immutable feed pages, serialized off-main relay persistence, card/media budgets, and native memory-warning recovery are active.
 - Per-card comment network subscriptions were removed. Existing bounded local engagement queries remain until engagement presentation is moved app-wide; Home no longer creates one relay request per mounted card.
-- Automatic `RTextNote`/`RRepost` deletion remains intentionally disabled. Profile and thread destinations still have SwiftData-backed paths, so enabling retention before protected-ID ownership is complete could invalidate a model being rendered. This gate is part of the design, not a cache-growth workaround.
+- `RTextNote` and `RRepost` no longer exist (local-relay stage 7, step 1). Notes and reposts live in the event store, whose 30-day retention removes rows by id from SQLite; no view holds a model that pruning could invalidate.
 - The full simulator test suite passes. Instruments/device profiling and protected-ID persistent retention remain the follow-up verification phase.
 
 ## 1. Objective

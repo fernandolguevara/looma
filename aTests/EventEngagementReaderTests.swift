@@ -1,6 +1,7 @@
 import Foundation
 import GRDB
 import NostrKit
+import SwiftData
 import XCTest
 
 @testable import a
@@ -53,13 +54,241 @@ final class EventEngagementReaderTests: XCTestCase {
     XCTAssertFalse(engagement.hasReply(to: root.id, by: nested.publicKey))
   }
 
-  func testOnlyRepostsAndRepliesOfShownNotesTouchThem() throws {
+  func testNIP22CommentsCountForTheEventOrCommentTheyAnswer() async throws {
+    let store = try NostrEventStore(writer: DatabaseQueue())
+    let picture = try event(alice, kind: 20, content: "picture", at: 100)
+    let pictureReference = ThreadReference.event(
+      id: picture.id, kind: 20, publicKey: picture.publicKey, relayHints: []
+    )
+    let comment = try PostEventContent(
+      privateKeyHex: bob,
+      draft: NIP22ThreadStrategy().makeReplyDraft(
+        content: "comment",
+        target: ThreadTarget(
+          focused: pictureReference, root: pictureReference,
+          commentProtocol: .nip22, participantPublicKeys: [picture.publicKey]
+        ),
+        parseProfileMentions: false
+      )
+    ).event
+    let commentReference = ThreadReference.event(
+      id: comment.id, kind: 1111, publicKey: comment.publicKey, relayHints: []
+    )
+    let nested = try PostEventContent(
+      privateKeyHex: carol,
+      draft: NIP22ThreadStrategy().makeReplyDraft(
+        content: "nested",
+        target: ThreadTarget(
+          focused: commentReference, root: pictureReference,
+          commentProtocol: .nip22, participantPublicKeys: [picture.publicKey, comment.publicKey]
+        ),
+        parseProfileMentions: false
+      )
+    ).event
+    try await store.insert([picture, comment, nested])
+
+    let engagement = await EventEngagementReader.engagement(for: [picture.id, comment.id], store: store)
+
+    XCTAssertEqual(engagement.replyIDs(to: picture.id), [comment.id], "Not the nested comment")
+    XCTAssertEqual(engagement.replyIDs(to: comment.id), [nested.id])
+    XCTAssertTrue(EventEngagementReader.touches([nested], eventIDs: [comment.id]))
+  }
+
+  func testLikesCountForTheNoteTheirLastETagNames() async throws {
+    let store = try NostrEventStore(writer: DatabaseQueue())
+    let note = try event(alice, kind: 1, content: "note", at: 100)
+    let other = try event(alice, kind: 1, content: "other", at: 101)
+    let like = try event(bob, kind: 7, tags: [
+      eTag(other.id), eTag(note.id), EventTag(id: "p", otherInformation: note.publicKey),
+    ], content: "+", at: 110)
+    let heart = try event(carol, kind: 7, tags: [eTag(note.id)], content: "\u{2764}\u{FE0F}", at: 120)
+    let emoji = try event(carol, kind: 7, tags: [eTag(other.id)], content: "🤙", at: 130)
+    try await store.insert([note, other, like, heart, emoji])
+
+    let engagement = await EventEngagementReader.engagement(for: [note.id, other.id], store: store)
+
+    XCTAssertEqual(
+      engagement.likerPublicKeys(of: note.id),
+      [like.publicKey.lowercased(), heart.publicKey.lowercased()]
+    )
+    XCTAssertTrue(engagement.likerPublicKeys(of: other.id).isEmpty, "Only `+` and hearts are likes")
+    XCTAssertEqual(NostrReaction(event: like)?.reactedEventId, note.id)
+    XCTAssertEqual(NostrReaction(event: like)?.targetPublicKey, note.publicKey)
+    XCTAssertTrue(EventEngagementReader.touches([heart], eventIDs: [note.id]))
+  }
+
+  @MainActor
+  func testOwnReactionPagesUseAnInclusiveBoundForOneAuthor() throws {
+    let json = try XCTUnwrap(OwnReactionBackfill.filterJSON(publicKey: alice, until: 90, limit: 20))
+    let filter = try XCTUnwrap(
+      JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any]
+    )
+    XCTAssertEqual(filter["kinds"] as? [Int], [7])
+    XCTAssertEqual(filter["authors"] as? [String], [alice])
+    XCTAssertEqual(filter["limit"] as? Int, 20)
+    XCTAssertEqual(filter["until"] as? Int, 90)
+  }
+
+  @MainActor
+  func testMigratesTwoAccountsAndResumesOnlyTheFailedReactionSource() async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let notes = try (0..<6).map { index in
+      try event(carol, kind: 1, content: "note \(index)", at: 100 + index)
+    }
+    let timestamps = [210, 209, 209, 209, 200, 190]
+    let likes = try notes.enumerated().map { index, note in
+      try event(
+        index == 5 ? bob : alice, kind: 7, tags: [eTag(note.id)],
+        content: "+", at: timestamps[index]
+      )
+    }
+    let aliceKey = likes[0].publicKey
+    let bobKey = likes[5].publicKey
+    let swiftDataURL = directory.appendingPathComponent("legacy.store")
+    let currentSchema = Schema([RUserProfile.self, RDirectMessage.self, RelayItem.self])
+    try writeLegacyReactionStore(at: swiftDataURL, notes: notes, likes: likes)
+    let migrated = try ModelContainer(
+      for: currentSchema,
+      configurations: [ModelConfiguration(schema: currentSchema, url: swiftDataURL)]
+    )
+    let context = ModelContext(migrated)
+    XCTAssertEqual(Set(try context.fetch(FetchDescriptor<RUserProfile>()).map(\.publicKey)), [aliceKey, bobKey])
+    XCTAssertEqual(try context.fetch(FetchDescriptor<RDirectMessage>()).map(\.content), ["Existing conversation"])
+
+    let aliceRelay = try XCTUnwrap(URL(string: "wss://alice.example"))
+    let flakyRelay = try XCTUnwrap(URL(string: "wss://flaky.example"))
+    let bobRelay = try XCTUnwrap(URL(string: "wss://bob.example"))
+    let aliceStable = OwnReactionBackfill.Source(publicKey: aliceKey, relayURL: aliceRelay)
+    let aliceFlaky = OwnReactionBackfill.Source(publicKey: aliceKey, relayURL: flakyRelay)
+    let bobStable = OwnReactionBackfill.Source(publicKey: bobKey, relayURL: bobRelay)
+    let sources = try configuredReactionSources(
+      alice: aliceStable, flaky: aliceFlaky, bob: bobStable, container: migrated
+    )
+    let fixture = ReactionRelayFixture(events: [
+      aliceStable: [likes[4]], aliceFlaky: Array(likes[0...3]), bobStable: [likes[5]],
+    ], failingSource: aliceFlaky)
+    let eventStorePath = directory.appendingPathComponent("events.sqlite").path
+    let targets = Set(notes.map(\.id))
+
+    do {
+      let store = try NostrEventStore(writer: DatabaseQueue(path: eventStorePath))
+      let backfill = OwnReactionBackfill(
+        store: store, ingester: RelayEventIngester(store: store), pageSize: 2, fetchPage: fixture.fetch
+      )
+      await backfill.run(sources: sources)
+      let aliceProgress = try await store.ownReactionBackfillProgress(for: aliceStable)
+      let flakyProgress = try await store.ownReactionBackfillProgress(for: aliceFlaky)
+      let bobProgress = try await store.ownReactionBackfillProgress(for: bobStable)
+      XCTAssertEqual(aliceProgress, .finished)
+      XCTAssertEqual(flakyProgress, .through(209), "A disconnect after a partial page must not move its cursor")
+      XCTAssertEqual(bobProgress, .finished)
+      let engagement = await EventEngagementReader.engagement(for: targets, store: store)
+      XCTAssertEqual(engagement.likerPublicKeys(of: notes[4].id), [aliceKey])
+      XCTAssertEqual(engagement.likerPublicKeys(of: notes[5].id), [bobKey])
+      XCTAssertEqual(notes[0...3].filter { engagement.likerPublicKeys(of: $0.id).isEmpty }.count, 1)
+    }
+
+    // Reopen the on-disk event store as an app restart would.
+    let reopened = try NostrEventStore(writer: DatabaseQueue(path: eventStorePath))
+    fixture.requests.removeAll()
+    fixture.isFailing = false
+    let backfill = OwnReactionBackfill(
+      store: reopened, ingester: RelayEventIngester(store: reopened), pageSize: 2, fetchPage: fixture.fetch
+    )
+    await backfill.run(sources: sources)
+    XCTAssertEqual(Set(fixture.requests.map(\.source)), [aliceFlaky])
+    XCTAssertEqual(fixture.requests.first?.until, 209)
+    XCTAssertTrue(fixture.requests.contains { $0.until == 209 && $0.limit > 2 }, "A full boundary second needs another page")
+    let engagement = await EventEngagementReader.engagement(for: targets, store: reopened)
+    for (note, like) in zip(notes, likes) {
+      XCTAssertEqual(engagement.likerPublicKeys(of: note.id), [like.publicKey])
+    }
+    let finalProgress = try await reopened.ownReactionBackfillProgress(for: aliceFlaky)
+    let storedCount = try await reopened.count(matching: StoreFilter(kinds: [7]))
+    XCTAssertEqual(finalProgress, .finished)
+    XCTAssertEqual(storedCount, likes.count, "Overlapping pages must not duplicate reactions")
+
+    fixture.requests.removeAll()
+    await backfill.run(sources: sources)
+    XCTAssertTrue(fixture.requests.isEmpty)
+    try await reopened.removeAll()
+    let cleared = try await reopened.ownReactionBackfillProgress(for: aliceFlaky)
+    XCTAssertEqual(cleared, .start)
+  }
+
+  @MainActor
+  private func writeLegacyReactionStore(at url: URL, notes: [Event], likes: [Event]) throws {
+    let schema = Schema([RUserProfile.self, RDirectMessage.self, RelayItem.self, RReaction.self])
+    let container = try ModelContainer(for: schema, configurations: [ModelConfiguration(schema: schema, url: url)])
+    let context = ModelContext(container)
+    for (note, like) in zip(notes, likes) {
+      context.insert(RReaction(note: note, like: like))
+    }
+    let aliceKey = likes[0].publicKey
+    let bobKey = likes[5].publicKey
+    context.insert(RUserProfile(publicKey: aliceKey, name: "Alice"))
+    context.insert(RUserProfile(publicKey: bobKey, name: "Bob"))
+    context.insert(RDirectMessage(
+      id: "legacy-message",
+      conversationID: "legacy-conversation",
+      senderPublicKey: aliceKey,
+      recipientPublicKey: bobKey,
+      content: "Existing conversation",
+      createdAt: Date(timeIntervalSince1970: 120)
+    ))
+    try context.save()
+  }
+
+  @MainActor
+  private func configuredReactionSources(
+    alice: OwnReactionBackfill.Source,
+    flaky: OwnReactionBackfill.Source,
+    bob: OwnReactionBackfill.Source,
+    container: ModelContainer
+  ) throws -> [OwnReactionBackfill.Source] {
+    let defaults = UserDefaults.standard
+    let keys = [
+      "storedRelays.items.v1.owner",
+      "storedRelays.activeOwner.v2",
+      "storedRelays.adoptedPublishedRelayOwners.v1",
+      "storedRelays.items.v2.\(alice.publicKey)",
+      "storedRelays.items.v2.\(bob.publicKey)",
+    ]
+    let original = keys.map { (key: $0, value: defaults.object(forKey: $0)) }
+    keys.forEach(defaults.removeObject(forKey:))
+    defaults.set(alice.publicKey, forKey: keys[0])
+    defer {
+      for entry in original { defaults.set(entry.value, forKey: entry.key) }
+    }
+    let relays = StoredRelays(modelContainer: container)
+    relays.activate(ownerPublicKey: alice.publicKey)
+    XCTAssertTrue(relays.activateOrAdd(address: alice.relayURL.absoluteString))
+    XCTAssertTrue(relays.activateOrAdd(address: flaky.relayURL.absoluteString))
+    relays.activate(ownerPublicKey: bob.publicKey)
+    XCTAssertTrue(relays.activateOrAdd(address: bob.relayURL.absoluteString))
+
+    let sources = try [alice.publicKey, bob.publicKey].flatMap { key in
+      try relays.activeRelayAddresses(for: key).map { address in
+        let url = try XCTUnwrap(URL(string: address))
+        return OwnReactionBackfill.Source(publicKey: key, relayURL: url)
+      }
+    }
+    XCTAssertEqual(Set(sources), [alice, flaky, bob])
+    XCTAssertEqual(relays.activeOwnerPublicKey, bob.publicKey)
+    return sources
+  }
+
+  func testOnlyRepostsRepliesAndReactionsOfShownNotesTouchThem() throws {
     let note = try event(alice, kind: 1, content: "note", at: 100)
     let reply = try event(bob, kind: 1, tags: [eTag(note.id)], content: "reply", at: 110)
     let reaction = try event(bob, kind: 7, tags: [eTag(note.id)], content: "+", at: 120)
+    let report = try event(bob, kind: 1984, tags: [eTag(note.id)], content: "", at: 130)
 
     XCTAssertTrue(EventEngagementReader.touches([reply], eventIDs: [note.id]))
-    XCTAssertFalse(EventEngagementReader.touches([reaction], eventIDs: [note.id]))
+    XCTAssertTrue(EventEngagementReader.touches([reaction], eventIDs: [note.id]))
+    XCTAssertFalse(EventEngagementReader.touches([report], eventIDs: [note.id]))
     XCTAssertFalse(EventEngagementReader.touches([reply], eventIDs: ["other"]))
   }
 
@@ -80,5 +309,70 @@ final class EventEngagementReaderTests: XCTestCase {
     await model.pendingRead?.value
 
     XCTAssertEqual(model.engagement.replyIDs(to: note.id), [reply.id])
+  }
+}
+
+/// The removed SwiftData entity, with the pre-PR's persisted fields.
+@Model
+private final class RReaction {
+  @Attribute(.unique) var eventId: String
+  var reactedEventId: String
+  var reactorPublicKey: String
+  var targetPublicKey: String
+  var content: String
+  var createdAt: Date
+
+  init(note: Event, like: Event) {
+    eventId = like.id
+    reactedEventId = note.id
+    reactorPublicKey = like.publicKey
+    targetPublicKey = note.publicKey
+    content = like.content
+    createdAt = Date(timeIntervalSince1970: Double(like.createdAt.timestamp))
+  }
+}
+
+@MainActor
+private final class ReactionRelayFixture {
+  struct Request {
+    let source: OwnReactionBackfill.Source
+    let until: Int?
+    let limit: Int
+  }
+
+  private let events: [OwnReactionBackfill.Source: [Event]]
+  private let failingSource: OwnReactionBackfill.Source
+  var isFailing = true
+  var requests: [Request] = []
+
+  init(events: [OwnReactionBackfill.Source: [Event]], failingSource: OwnReactionBackfill.Source) {
+    self.events = events
+    self.failingSource = failingSource
+  }
+
+  func fetch(_ json: String, _ relay: URL) async -> NostrOneShotResult {
+    guard let filter = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any],
+      let authors = filter["authors"] as? [String], authors.count == 1,
+      let author = authors.first,
+      let limit = filter["limit"] as? Int,
+      (filter["kinds"] as? [Int]) == [7]
+    else {
+      XCTFail("Unexpected reaction request")
+      return NostrOneShotResult(outcome: .failed, events: [])
+    }
+    let source = OwnReactionBackfill.Source(publicKey: author, relayURL: relay)
+    let until = filter["until"] as? Int
+    requests.append(Request(source: source, until: until, limit: limit))
+    let page = (events[source] ?? [])
+      .filter { event in until.map { event.createdAt.timestamp <= $0 } ?? true }
+      .sorted { lhs, rhs in
+        lhs.createdAt.timestamp == rhs.createdAt.timestamp
+          ? lhs.id < rhs.id : lhs.createdAt.timestamp > rhs.createdAt.timestamp
+      }
+      .prefix(limit)
+    if isFailing, source == failingSource, until != nil {
+      return NostrOneShotResult(outcome: .failed, events: Array(page.suffix(1)))
+    }
+    return NostrOneShotResult(outcome: .answered, events: Array(page))
   }
 }

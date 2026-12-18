@@ -7,10 +7,29 @@ import XCTest
 
 @testable import a
 
-final class HomeFeedBackpressureTests: XCTestCase {
-  /// Cache tests read SwiftData rows only, never the app's shared event store.
-  private let emptyStore = try! NostrEventStore(writer: DatabaseQueue())
+/// Cache tests keep their notes in their own in-memory event store, never in
+/// the app's.
+private func makeStore() throws -> NostrEventStore {
+  try NostrEventStore(writer: DatabaseQueue())
+}
 
+/// A signed note for those stores; keys are small test scalars.
+private func storedNote(
+  by privateKey: String,
+  content: String,
+  at date: Date,
+  tags: [EventTag] = []
+) throws -> Event {
+  try NostrEventFactory.signedEvent(
+    privateKeyHex: privateKey,
+    kind: .textNote,
+    tags: tags,
+    content: content,
+    createdAt: Timestamp(date: date)
+  )
+}
+
+final class HomeFeedBackpressureTests: XCTestCase {
   func testAuthorOutboxAppliesToCrewAlwaysAndToProfilesOnlyWhenExternalReadsAreAllowed() {
     let alice = String(repeating: "a", count: 64)
     let bob = String(repeating: "b", count: 64)
@@ -255,18 +274,6 @@ final class HomeFeedBackpressureTests: XCTestCase {
     XCTAssertEqual(item.unresolvedRepostReference?.publicKey, originalAuthor)
     XCTAssertEqual(item.unresolvedRepostReference?.kind, 1)
     XCTAssertEqual(item.unresolvedRepostReference?.relayHints, [relayHint])
-
-    let storedShell = RRepost(
-      eventId: repostID,
-      publicKey: reposter,
-      createdAt: Date(timeIntervalSince1970: 1_700_000_000),
-      targetEventId: originalID,
-      targetPublicKey: originalAuthor
-    )
-    let restored = try XCTUnwrap(FeedItem(repost: storedShell))
-    XCTAssertEqual(restored.id, repostID)
-    XCTAssertEqual(restored.unresolvedRepostReference?.id, originalID)
-    XCTAssertEqual(restored.unresolvedRepostReference?.publicKey, originalAuthor)
   }
 
   func testProfileFeedFiltersExposeAllAndSeparateNotesRepliesRepostsAndMentions() {
@@ -321,25 +328,20 @@ final class HomeFeedBackpressureTests: XCTestCase {
     XCTAssertNotNil(FeedItem(networkEvent: quote))
   }
 
-  func testCachedReplyIsNotEligibleForFeed() {
-    let note = RTextNote(
-      eventId: String(repeating: "1", count: 64),
-      publicKey: String(repeating: "a", count: 64),
+  func testStoredReplyIsNotEligibleForFeed() throws {
+    let reply = try storedNote(
+      by: String(repeating: "1", count: 64),
       content: "A reply",
-      createdAt: Date(),
-      replyEventId: String(repeating: "b", count: 64)
+      at: Date(),
+      tags: [EventTag(id: "e", otherInformation: String(repeating: "b", count: 64), "", "reply")]
     )
 
-    let item = FeedItem(textNote: note)
+    let item = try XCTUnwrap(FeedItem(networkEvent: reply, includeReplies: true))
     XCTAssertTrue(item.isReply)
     XCTAssertFalse(item.isEligibleForFeed)
   }
 
-  @MainActor
-  func testCachedAndStoredNotesKeepTheReplyContextOfTheirParent() throws {
-    let schema = Schema([RTextNote.self, RRepost.self, RUserProfile.self])
-    let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
-    let container = try ModelContainer(for: schema, configurations: [configuration])
+  func testStoredNotesKeepTheReplyContextOfTheirParent() throws {
     let parent = String(repeating: "b", count: 64)
     let parentAuthor = String(repeating: "c", count: 64)
     let hint = "wss://relay.example.com"
@@ -357,116 +359,66 @@ final class HomeFeedBackpressureTests: XCTestCase {
       from: JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
     )
 
-    // A row SwiftData cached before the event store keeps the answered
-    // note's author and hint in its `e` tags.
-    let tagsJSON = String(
-      decoding: try JSONEncoder().encode([["e", parent, hint, "reply", parentAuthor]]),
-      as: UTF8.self
+    let context = ThreadReplyContext(
+      feedItem: try XCTUnwrap(FeedItem(networkEvent: event, includeReplies: true))
     )
-    let context = ModelContext(container)
-    context.insert(RTextNote(
-      eventId: event.id,
-      publicKey: event.publicKey,
-      content: event.content,
-      createdAt: Date(timeIntervalSince1970: 1_700_000_000),
-      replyEventId: parent,
-      eventTagsJSON: tagsJSON
-    ))
-    try context.save()
-    let eventID = event.id
-    let stored = try XCTUnwrap(
-      ModelContext(container).fetch(
-        FetchDescriptor<RTextNote>(predicate: #Predicate { $0.eventId == eventID })
-      ).first
-    )
-    XCTAssertEqual(stored.eventTags, [NostrTag(id: "e", values: [parent, hint, "reply", parentAuthor])])
-    let reference = ThreadReplyContext(feedItem: FeedItem(textNote: stored))?.parentEventReference
-    XCTAssertEqual(reference?.id, parent)
-    XCTAssertEqual(reference?.publicKey, parentAuthor)
-    XCTAssertEqual(reference?.relayHints, [hint])
-
-    // The same note from the event store reads the context from its tags.
-    let fresh = ThreadReplyContext(feedItem: try XCTUnwrap(FeedItem(networkEvent: event, includeReplies: true)))
-    XCTAssertEqual(fresh?.parentAuthorPublicKey, parentAuthor)
+    XCTAssertEqual(context?.parentEventReference?.id, parent)
+    XCTAssertEqual(context?.parentEventReference?.publicKey, parentAuthor)
+    XCTAssertEqual(context?.parentEventReference?.relayHints, [hint])
+    XCTAssertEqual(context?.parentAuthorPublicKey, parentAuthor)
   }
 
   @MainActor
-  func testCachedFeedKeepsReplyStoredButOmitsItFromTimeline() throws {
-    let schema = Schema([RTextNote.self, RRepost.self, RUserProfile.self])
-    let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
-    let container = try ModelContainer(for: schema, configurations: [configuration])
-    let context = ModelContext(container)
+  func testCachedFeedKeepsReplyStoredButOmitsItFromTimeline() async throws {
+    let store = try makeStore()
     let now = Date()
     let rootID = String(repeating: "b", count: 64)
-
-    context.insert(
-      RTextNote(
-        eventId: "reply",
-        publicKey: String(repeating: "a", count: 64),
-        content: "A reply",
-        createdAt: now,
-        rootEventId: rootID,
-        replyEventId: rootID
-      )
+    let reply = try storedNote(
+      by: String(repeating: "1", count: 64),
+      content: "A reply",
+      at: now,
+      tags: [EventTag(id: "e", otherInformation: rootID, "", "reply")]
     )
-    context.insert(
-      RTextNote(
-        eventId: "root",
-        publicKey: String(repeating: "c", count: 64),
-        content: "A root post",
-        createdAt: now.addingTimeInterval(-1)
-      )
+    let root = try storedNote(
+      by: String(repeating: "2", count: 64), content: "A root post", at: now.addingTimeInterval(-1)
     )
-    try context.save()
+    try await store.insert([reply, root])
 
     let items = HomeFeedController.cachedItems(
-      in: container,
       scope: .global,
       through: now,
       limit: 12,
       fetchLimit: 96,
-      store: emptyStore
+      store: store
     )
 
-    XCTAssertEqual(items.map(\.id), ["root"])
-    XCTAssertEqual(try context.fetchCount(FetchDescriptor<RTextNote>()), 2)
+    XCTAssertEqual(items.map(\.id), [root.id])
+    let storedCount = try await store.count(matching: StoreFilter(kinds: [1]))
+    XCTAssertEqual(storedCount, 2)
   }
 
   @MainActor
-  func testWaitingPostsAreReadBackFromTheCacheWithTheScopeRules() throws {
-    let schema = Schema([RTextNote.self, RRepost.self, RUserProfile.self])
-    let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
-    let container = try ModelContainer(for: schema, configurations: [configuration])
-    let context = ModelContext(container)
+  func testWaitingPostsAreReadBackFromTheStoreWithTheScopeRules() async throws {
+    let store = try makeStore()
     let now = Date()
     let rootID = String(repeating: "b", count: 64)
-
-    context.insert(
-      RTextNote(eventId: "waiting", publicKey: String(repeating: "a", count: 64), content: "New post", createdAt: now)
+    let waiting = try storedNote(by: String(repeating: "1", count: 64), content: "New post", at: now)
+    let waitingReply = try storedNote(
+      by: String(repeating: "1", count: 64),
+      content: "A reply",
+      at: now,
+      tags: [EventTag(id: "e", otherInformation: rootID, "", "reply")]
     )
-    context.insert(
-      RTextNote(
-        eventId: "waiting-reply",
-        publicKey: String(repeating: "a", count: 64),
-        content: "A reply",
-        createdAt: now,
-        rootEventId: rootID,
-        replyEventId: rootID
-      )
-    )
-    context.insert(
-      RTextNote(eventId: "other", publicKey: String(repeating: "c", count: 64), content: "Not waiting", createdAt: now)
-    )
-    try context.save()
+    let other = try storedNote(by: String(repeating: "2", count: 64), content: "Not waiting", at: now)
+    try await store.insert([waiting, waitingReply, other])
 
     let items = HomeFeedController.cachedItems(
-      in: container,
       scope: .global,
-      ids: ["waiting", "waiting-reply", "missing"],
-      store: emptyStore
+      ids: [waiting.id, waitingReply.id, "missing"],
+      store: store
     )
 
-    XCTAssertEqual(items.map(\.id), ["waiting"])
+    XCTAssertEqual(items.map(\.id), [waiting.id])
   }
 
   func testRelaySocketsNeverNegotiateCompression() throws {
@@ -478,162 +430,89 @@ final class HomeFeedBackpressureTests: XCTestCase {
   }
 
   @MainActor
-  func testProfileCacheIncludesAuthoredReplies() throws {
-    let schema = Schema([RTextNote.self, RRepost.self, RUserProfile.self])
-    let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
-    let container = try ModelContainer(for: schema, configurations: [configuration])
-    let context = ModelContext(container)
-    let publicKey = String(repeating: "a", count: 64)
+  func testProfileCacheIncludesAuthoredReplies() async throws {
+    let store = try makeStore()
+    let privateKey = String(repeating: "1", count: 64)
+    let publicKey = try XCTUnwrap(privkey_to_pubkey(privkey: privateKey))
     let rootID = String(repeating: "b", count: 64)
-
-    context.insert(
-      RTextNote(
-        eventId: "profile-reply",
-        publicKey: publicKey,
-        content: "An authored reply",
-        createdAt: Date(),
-        rootEventId: rootID,
-        replyEventId: rootID
-      )
+    let reply = try storedNote(
+      by: privateKey,
+      content: "An authored reply",
+      at: Date(),
+      tags: [EventTag(id: "e", otherInformation: rootID, "", "reply")]
     )
-    try context.save()
+    try await store.insert([reply])
 
     let profileItems = HomeFeedController.cachedItems(
-      in: container,
       scope: .profile(pubkey: publicKey),
       through: Date().addingTimeInterval(1),
       limit: 12,
       fetchLimit: 96,
-      store: emptyStore
+      store: store
     )
     let globalItems = HomeFeedController.cachedItems(
-      in: container,
       scope: .global,
       through: Date().addingTimeInterval(1),
       limit: 12,
       fetchLimit: 96,
-      store: emptyStore
+      store: store
     )
 
-    XCTAssertEqual(profileItems.map(\.id), ["profile-reply"])
+    XCTAssertEqual(profileItems.map(\.id), [reply.id])
     XCTAssertTrue(globalItems.isEmpty)
   }
 
   @MainActor
-  func testProfileCacheFiltersByAuthorBeforeApplyingFetchLimit() throws {
-    let schema = Schema([RTextNote.self, RRepost.self, RUserProfile.self])
-    let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
-    let container = try ModelContainer(for: schema, configurations: [configuration])
-    let context = ModelContext(container)
-    let targetPublicKey = String(repeating: "a", count: 64)
+  func testProfileCacheFiltersByAuthorBeforeApplyingFetchLimit() async throws {
+    let store = try makeStore()
+    let targetKey = String(repeating: "1", count: 64)
+    let targetPublicKey = try XCTUnwrap(privkey_to_pubkey(privkey: targetKey))
     let now = Date()
-
-    context.insert(
-      RTextNote(
-        eventId: "target-note",
-        publicKey: targetPublicKey,
-        content: "profile note",
-        createdAt: now.addingTimeInterval(-1_000)
-      )
+    let targetNote = try storedNote(
+      by: targetKey, content: "profile note", at: now.addingTimeInterval(-1_000)
     )
-
-    for index in 0..<320 {
-      context.insert(
-        RTextNote(
-          eventId: "global-\(index)",
-          publicKey: String(repeating: "b", count: 64),
-          content: "global note",
-          createdAt: now.addingTimeInterval(TimeInterval(-index))
-        )
+    let globalNotes = try (0..<320).map { index in
+      try storedNote(
+        by: String(repeating: "2", count: 64),
+        content: "global note \(index)",
+        at: now.addingTimeInterval(TimeInterval(-index))
       )
     }
-    try context.save()
+    try await store.insert([targetNote] + globalNotes)
 
     let items = HomeFeedController.cachedItems(
-      in: container,
       scope: .profile(pubkey: targetPublicKey),
       through: now,
       limit: 12,
       fetchLimit: 288,
-      store: emptyStore
+      store: store
     )
 
-    XCTAssertEqual(items.map(\.id), ["target-note"])
+    XCTAssertEqual(items.map(\.id), [targetNote.id])
   }
 
   @MainActor
-  func testCachedFeedOmitsTechnicalRosterEnvelopes() throws {
-    let schema = Schema([RTextNote.self, RRepost.self, RUserProfile.self])
-    let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
-    let container = try ModelContainer(for: schema, configurations: [configuration])
-    let context = ModelContext(container)
+  func testCachedFeedOmitsTechnicalRosterEnvelopes() async throws {
+    let store = try makeStore()
     let now = Date()
     let payload = String(repeating: "ef", count: 96)
-
-    context.insert(
-      RTextNote(
-        eventId: "technical-note",
-        publicKey: String(repeating: "a", count: 64),
-        content: "channel:__roster\n\(payload)",
-        createdAt: now
-      )
+    let technical = try storedNote(
+      by: String(repeating: "1", count: 64), content: "channel:__roster\n\(payload)", at: now
     )
-    context.insert(
-      RTextNote(
-        eventId: "human-note",
-        publicKey: String(repeating: "b", count: 64),
-        content: "hello",
-        createdAt: now.addingTimeInterval(-1)
-      )
+    let human = try storedNote(
+      by: String(repeating: "2", count: 64), content: "hello", at: now.addingTimeInterval(-1)
     )
-    try context.save()
+    try await store.insert([technical, human])
 
     let items = HomeFeedController.cachedItems(
-      in: container,
       scope: .global,
       through: now,
       limit: 12,
       fetchLimit: 96,
-      store: emptyStore
+      store: store
     )
 
-    XCTAssertEqual(items.map(\.id), ["human-note"])
-  }
-
-  @MainActor
-  func testTechnicalRosterCachePruneRemovesOnlyMachineEnvelopes() async throws {
-    let schema = Schema([RTextNote.self, RRepost.self, RUserProfile.self])
-    let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
-    let container = try ModelContainer(for: schema, configurations: [configuration])
-    let context = ModelContext(container)
-    let payload = String(repeating: "42", count: 96)
-
-    context.insert(
-      RTextNote(
-        eventId: "technical-note",
-        publicKey: String(repeating: "a", count: 64),
-        content: "channel:__roster\n\(payload)",
-        createdAt: Date()
-      )
-    )
-    context.insert(
-      RTextNote(
-        eventId: "human-note",
-        publicKey: String(repeating: "b", count: 64),
-        content: "channel:__roster\nthis is a human-readable note",
-        createdAt: Date()
-      )
-    )
-    try context.save()
-
-    let persistence = RelayPersistenceActor(modelContainer: container)
-    let firstPruneCount = await persistence.pruneTechnicalTransportTextNotes()
-    let secondPruneCount = await persistence.pruneTechnicalTransportTextNotes()
-    XCTAssertEqual(firstPruneCount, 1)
-    XCTAssertEqual(secondPruneCount, 0)
-
-    let remainingNotes = try ModelContext(container).fetch(FetchDescriptor<RTextNote>())
-    XCTAssertEqual(remainingNotes.map(\.eventId), ["human-note"])
+    XCTAssertEqual(items.map(\.id), [human.id])
   }
 
   @MainActor
@@ -687,7 +566,7 @@ final class HomeFeedBackpressureTests: XCTestCase {
   @MainActor
   func testFollowersArePagedThroughARelayAndReportedPageByPage() throws {
     let schema = Schema([
-      RTextNote.self, RRepost.self, RUserProfile.self, RContactList.self, RFollowNotification.self,
+      RUserProfile.self, RContactList.self, RFollowNotification.self,
     ])
     let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
     let container = try ModelContainer(for: schema, configurations: [configuration])
@@ -859,8 +738,8 @@ final class HomeFeedBackpressureTests: XCTestCase {
   @MainActor
   func testFollowNotificationsPersistOneRelationshipWithoutKind3Payload() async throws {
     let schema = Schema([
-      RTextNote.self, RRepost.self, RUserProfile.self, RContactList.self,
-      RFollowNotification.self, RReaction.self, RZapReceipt.self, RThreadEvent.self,
+      RUserProfile.self, RContactList.self,
+      RFollowNotification.self, RZapReceipt.self,
     ])
     let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
     let container = try ModelContainer(for: schema, configurations: [configuration])
@@ -947,8 +826,8 @@ final class HomeFeedBackpressureTests: XCTestCase {
   @MainActor
   func testFollowPersistenceScopesOneKind3ToEachStoredTarget() async throws {
     let schema = Schema([
-      RTextNote.self, RRepost.self, RUserProfile.self, RContactList.self,
-      RFollowNotification.self, RReaction.self, RZapReceipt.self, RThreadEvent.self,
+      RUserProfile.self, RContactList.self,
+      RFollowNotification.self, RZapReceipt.self,
     ])
     let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
     let container = try ModelContainer(for: schema, configurations: [configuration])
@@ -1398,7 +1277,7 @@ final class HomeFeedBackpressureTests: XCTestCase {
 
   @MainActor
   func testContactListRequestIsRetainedWhileRelayConnects() throws {
-    let schema = Schema([RTextNote.self, RRepost.self, RUserProfile.self])
+    let schema = Schema([RUserProfile.self])
     let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
     let container = try ModelContainer(for: schema, configurations: [configuration])
     let persistence = RelayPersistenceActor(modelContainer: container)
@@ -1426,7 +1305,7 @@ final class HomeFeedBackpressureTests: XCTestCase {
 
   @MainActor
   func testDisconnectCompletesPendingTextNoteLookupExactlyOnce() throws {
-    let schema = Schema([RTextNote.self, RRepost.self, RUserProfile.self])
+    let schema = Schema([RUserProfile.self])
     let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
     let container = try ModelContainer(for: schema, configurations: [configuration])
     let persistence = RelayPersistenceActor(modelContainer: container)
@@ -1457,7 +1336,7 @@ final class HomeFeedBackpressureTests: XCTestCase {
 
   @MainActor
   func testStaleSocketEventsCannotReplaceCurrentConnectionState() throws {
-    let schema = Schema([RTextNote.self, RRepost.self, RUserProfile.self])
+    let schema = Schema([RUserProfile.self])
     let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
     let container = try ModelContainer(for: schema, configurations: [configuration])
     let admission = HomeLiveEventAdmission()
@@ -2208,22 +2087,17 @@ final class FeedCollectionScrollingTests: XCTestCase {
   }
 
   func testCrewRefreshPreservesDeepReadingRowAndSkipsRemovedAnchor() async throws {
-    let schema = Schema([RTextNote.self, RRepost.self, RUserProfile.self])
-    let config = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
-    let container = try ModelContainer(for: schema, configurations: [config])
-    let context = ModelContext(container)
+    let store = try makeStore()
     let now = Date()
-    let authors = (0..<50).map { String(format: "%064x", $0 + 1) }
-    for (index, author) in authors.enumerated() {
-      context.insert(RTextNote(
-        eventId: "row-\(index)", publicKey: author, content: "Crew post \(index)",
-        createdAt: now.addingTimeInterval(-Double(index))
-      ))
+    let keys = (0..<50).map { String(format: "%064x", $0 + 1) }
+    let authors = try keys.map { try XCTUnwrap(privkey_to_pubkey(privkey: $0)) }
+    let rows = try keys.enumerated().map { index, key in
+      try storedNote(by: key, content: "Crew post \(index)", at: now.addingTimeInterval(-Double(index)))
     }
-    try context.save()
+    try await store.insert(rows)
 
-    let controller = HomeFeedController()
-    controller.configure(modelContainer: container, nostrData: .shared, allowsExternalRelayReads: false)
+    let controller = HomeFeedController(store: store, ingester: RelayEventIngester(store: store))
+    controller.configure(nostrData: .shared, allowsExternalRelayReads: false)
     var crew = Set(authors.dropFirst())
     controller.setScope(.crew(pubkeys: crew), owner: "alice")
     controller.loadOlder()
@@ -2264,7 +2138,7 @@ final class FeedCollectionScrollingTests: XCTestCase {
     crew.insert(authors[0])
     controller.setScope(.crew(pubkeys: crew), owner: "alice")
     try await settle()
-    XCTAssertEqual(controller.visibleItems.first?.id, "row-0")
+    XCTAssertEqual(controller.visibleItems.first?.id, rows[0].id)
     XCTAssertEqual(try position(retained.id), originalY, accuracy: 0.5)
 
     controller.resetForIdentityChange()
