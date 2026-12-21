@@ -1138,7 +1138,8 @@ enum NostrOneShotQuery {
     matchingFilterJSON filterJSON: String,
     from relayURL: URL,
     timeout: TimeInterval,
-    ingestReceivedEvents: Bool = true
+    ingestReceivedEvents: Bool = true,
+    finishWhen: (@Sendable (Event) -> Bool)? = nil
   ) async -> NostrOneShotResult {
     let subscriptionID = UUID().uuidString
     return await run(
@@ -1148,7 +1149,8 @@ enum NostrOneShotQuery {
         subscriptionID: subscriptionID,
         relayURL: relayURL,
         timeout: timeout,
-        ingestReceivedEvents: ingestReceivedEvents
+        ingestReceivedEvents: ingestReceivedEvents,
+        finishWhen: finishWhen
       )
     )
   }
@@ -1172,6 +1174,7 @@ private final class NostrOneShotRequest: @unchecked Sendable {
   private let relayURL: URL
   private let timeout: TimeInterval
   private let ingestReceivedEvents: Bool
+  private let finishWhen: (@Sendable (Event) -> Bool)?
   private let queue = DispatchQueue(label: "nostr.one-shot.\(UUID().uuidString)")
 
   private var continuation: CheckedContinuation<NostrOneShotResult, Never>?
@@ -1185,7 +1188,8 @@ private final class NostrOneShotRequest: @unchecked Sendable {
     subscriptionID: String,
     relayURL: URL,
     timeout: TimeInterval,
-    ingestReceivedEvents: Bool = true
+    ingestReceivedEvents: Bool = true,
+    finishWhen: (@Sendable (Event) -> Bool)? = nil
   ) {
     self.requestMessage = requestMessage
     self.closeMessage = closeMessage
@@ -1193,6 +1197,7 @@ private final class NostrOneShotRequest: @unchecked Sendable {
     self.relayURL = relayURL
     self.timeout = timeout
     self.ingestReceivedEvents = ingestReceivedEvents
+    self.finishWhen = finishWhen
   }
 
   func start(_ continuation: CheckedContinuation<NostrOneShotResult, Never>) {
@@ -1245,6 +1250,8 @@ private final class NostrOneShotRequest: @unchecked Sendable {
           if ingestReceivedEvents && event.kind.integerValue != 3 {
             RelayEventIngester.shared.submit(event, from: relayURL)
           }
+          // An exact positive match is enough for the caller. The relay did not send EOSE.
+          if finishWhen?(event) == true { finish(.cancelled) }
         }
       case .other(let values):
         if values.count >= 2, values[1] == subscriptionID, values[0] == "EOSE" {

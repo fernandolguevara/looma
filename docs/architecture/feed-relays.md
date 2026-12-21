@@ -5,7 +5,7 @@
 Home requests notes, polls, voice posts, picture posts and reposts (kinds 6
 and 16) through the existing scope and relay plan. Profile and NIP-22 thread
 queries also request standalone voice replies. A repost can refer to a voice
-reply. Cached and live rows apply the same scope and reply rules.
+reply or a NIP-22 comment. Cached and live rows apply the same scope and reply rules.
 
 ## Post deletion delivery
 
@@ -69,17 +69,16 @@ control their own copies.
   (local-relay stage 7); relays serve those notes again when a screen asks.
   Wipe Local Data also empties the event store: the relays stay disconnected
   until it is empty, and ids seen before can be stored again.
-- A bare kind `6` repost is retained as a typed unresolved row instead of being
-  discarded when its original note is absent. A repost whose `e` tag has no
-  author (`p` tag) cannot become a reference row; its note is looked up on the
-  relay that sent it, unless the store already holds it (asked off the main
-  thread). Resolution is visibility-driven:
-  local store and configured relays are tried first. With relay-read
-  protection disabled the row continues automatically through public cache,
-  its relay hint and the author's NIP-65 write relays. Enabled protection presents the
+- A bare repost is retained by original ID, with an author and kind hint when
+  known. A visible unresolved row uses exact-ID lookup. The local store and
+  configured relays are tried first. With relay-read protection disabled the
+  hint, the relay that served the repost and Primal are tried together before
+  discovering the author's NIP-65 write relays. A verified exact match can
+  finish immediately. A miss still needs EOSE. Enabled protection presents the
   same authenticated external-relay action used by quoted notes. Resolving the
   original replaces the row in place and never creates a second feed item
-  (`NostrData.announceResolvedRepost`); nothing is written for it.
+  (`NostrData.announceResolvedRepost`). The transition refreshes the row's
+  supplementary profiles and engagement even when its row ID stays the same.
 - Every relay socket is opened by `RelayTransport`: the long-lived feed
   connection, one-shot queries, publishing and messages. It is the only code
   that creates WebSocket tasks, all on one `URLSession`. Each caller still

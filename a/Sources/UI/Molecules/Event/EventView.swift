@@ -1076,6 +1076,7 @@ struct FeedEventView: View, Equatable {
   let isFollowedByViewer: Bool
   let style: FeedEventStyle
   var onInteractionRequiresKey: (() -> Void)?
+  private let onResolvedRepost: ((FeedItem) -> Void)?
   private let presentation: EventPresentationModel
 
   @State private var isPublishingFollow = false
@@ -1106,7 +1107,8 @@ struct FeedEventView: View, Equatable {
     allowsFollow: Bool = false,
     isFollowedByViewer: Bool = false,
     style: FeedEventStyle = .card,
-    onInteractionRequiresKey: (() -> Void)? = nil
+    onInteractionRequiresKey: (() -> Void)? = nil,
+    onResolvedRepost: ((FeedItem) -> Void)? = nil
   ) {
     self.event = EventViewModel(feedItem: feedItem)
     self.supplement = supplement
@@ -1114,12 +1116,8 @@ struct FeedEventView: View, Equatable {
     self.isFollowedByViewer = isFollowedByViewer
     self.style = style
     self.onInteractionRequiresKey = onInteractionRequiresKey
-    self.presentation = event.unresolvedRepostReference == nil
-      ? EventRenderCache.shared.rendered(for: event)
-      : EventRenderCache.shared.rendered(
-        id: "unresolved-repost:\(feedItem.id)",
-        content: ""
-      )
+    self.onResolvedRepost = onResolvedRepost
+    self.presentation = EventRenderCache.shared.rendered(for: event)
   }
 
   static func == (lhs: FeedEventView, rhs: FeedEventView) -> Bool {
@@ -1128,6 +1126,7 @@ struct FeedEventView: View, Equatable {
       && lhs.allowsFollow == rhs.allowsFollow
       && lhs.isFollowedByViewer == rhs.isFollowedByViewer
       && lhs.style == rhs.style
+      && (lhs.onResolvedRepost == nil) == (rhs.onResolvedRepost == nil)
   }
 
   var body: some View {
@@ -1435,6 +1434,7 @@ struct FeedEventView: View, Equatable {
         role: .repostOriginal,
         onResolvedOriginal: { item in
           nostrData.announceResolvedRepost(eventID: repostEventID, with: item)
+          onResolvedRepost?(item)
         }
       )
     } else {
@@ -5873,6 +5873,42 @@ struct RepostDetailView: View {
   }
 }
 
+private struct RepostReferenceCard: View {
+  let item: FeedItem
+  let onResolvedRepost: (FeedItem) -> Void
+
+  @EnvironmentObject private var nostrData: NostrData
+  @EnvironmentObject private var keyManager: KeyManager
+  @StateObject private var supplementStore = FeedEventSupplementStore(managesVisibleZapReceiptTargets: false)
+
+  private struct SupplementRequest: Equatable {
+    let item: FeedItem
+    let account: String?
+    let allowsExternalRelayReads: Bool
+  }
+
+  var body: some View {
+    let request = SupplementRequest(
+      item: item, account: keyManager.selectedPublicKeyHex,
+      allowsExternalRelayReads: !keyManager.requiresAuthenticationForExternalRelayReads
+    )
+    FeedEventView(
+      feedItem: item, supplement: supplementStore.supplement(for: item),
+      onResolvedRepost: onResolvedRepost
+    )
+    .task(id: request) {
+      supplementStore.configure(modelContainer: nostrData.modelContainer, nostrData: nostrData)
+      supplementStore.update(
+        items: [request.item], selectedPublicKeyHex: request.account,
+        allowsExternalRelayReads: request.allowsExternalRelayReads
+      )
+      if request.item.unresolvedRepostReference == nil {
+        nostrData.requestZapReceipts(forEventID: request.item.eventId)
+      }
+    }
+  }
+}
+
 struct EventReferenceStatus: View {
   let title: String
   let systemImage: String
@@ -6054,7 +6090,7 @@ private struct EventReferenceCard: View {
   }
 
   private var cachedResolvedPhase: Phase? {
-    switch nostrData.cachedQuote(for: reference) {
+    switch nostrData.cachedQuote(for: cachedReference) {
     case .note(let item):
       return .resolved(resolvedPreviewModel(for: item))
     case .lookupOnly(let event):
@@ -6141,9 +6177,13 @@ private struct EventReferenceCard: View {
         if shouldHide(preview.item) {
           statusLabel(configuration.unavailableTitle, systemImage: "eye.slash")
         } else if configuration.role == .repost {
-          FeedEventView(feedItem: preview.item, supplement: nil)
-        } else if preview.item.unresolvedRepostReference != nil {
-          NavigationLink("Open Repost", value: AppNavigation.Route.event(reference: reference))
+          RepostReferenceCard(item: preview.item) { original in
+            if let repost = preview.item.resolvingRepost(with: original) {
+              applyResolvedOriginal(repost)
+            }
+          }
+        } else if preview.item.unresolvedRepostReference != nil, let repost = preview.item.repost {
+          NavigationLink("Open Repost", value: AppNavigation.Route.event(reference: repost.reference))
             .buttonStyle(.inlineAction)
         } else {
           resolvedPreview(preview)
@@ -6177,7 +6217,7 @@ private struct EventReferenceCard: View {
 
     return VStack(alignment: .leading, spacing: QuoteCardLayoutMetrics.contentSpacing) {
       Button {
-        navigation.push(.event(reference: reference))
+        navigation.push(.event(reference: preview.item.repost?.reference ?? reference))
       } label: {
         VStack(alignment: .leading, spacing: QuoteCardLayoutMetrics.contentSpacing) {
           QuotedAuthorHeader(
@@ -6199,7 +6239,11 @@ private struct EventReferenceCard: View {
         .contentShape(Rectangle())
       }
       .buttonStyle(.plain)
-      .accessibilityLabel("Open \(configuration.accessibilityNoun) by \(displayName(for: preview))")
+      .accessibilityLabel(
+        preview.item.repost == nil
+          ? "Open \(configuration.accessibilityNoun) by \(displayName(for: preview))"
+          : "Open repost of \(displayName(for: preview))’s post"
+      )
 
       EventInlineMedia(presentation: quotedPresentation)
 
@@ -6272,6 +6316,7 @@ private struct EventReferenceCard: View {
     // Refresh the author without collapsing the already measured content.
     switch phase {
     case .resolved(let preview):
+      guard configuration.role != .repost else { return }
       applyStoredQuotedProfiles(for: preview.item)
       requestQuotedNoteProfilesIfNeeded(for: preview.item)
       return
@@ -6288,6 +6333,7 @@ private struct EventReferenceCard: View {
       phase = .notFound
       return
     }
+    if promoteFromCachedQuoteIfAvailable() { return }
 
     let resolution = await JobRunner.shared.run(
       EventReferenceLookupJob(
@@ -6342,6 +6388,7 @@ private struct EventReferenceCard: View {
   }
 
   private var resolvedProfileObserverTaskID: String {
+    guard configuration.role != .repost else { return "complete" }
     switch phase {
     case .resolved(let preview) where hasMissingQuotedProfileMetadata(for: preview.item):
       return "resolved:\(preview.item.eventId):\(preview.profile?.name ?? ""):\(preview.mentionProfileNames.count)"
@@ -6353,16 +6400,14 @@ private struct EventReferenceCard: View {
   }
 
   private func hasMissingQuotedProfileMetadata(for item: FeedItem) -> Bool {
-    var keys = [item.pubkey.lowercased()]
-    keys.append(contentsOf: NostrInlineText.profileMentionPublicKeys(in: item.content).prefix(8).map {
-      $0.lowercased()
-    })
+    let keys = quotedProfileKeys(for: item)
     let stored = storedProfilesByPublicKey(for: keys)
     return keys.contains { stored[$0]?.hasFeedDisplayMetadata != true }
   }
 
   @MainActor
   private func observePersistedProfilesWhileMissingMetadata() async {
+    guard configuration.role != .repost else { return }
     let resolvedItem: FeedItem?
     let resolvedLookupKey: String?
     switch phase {
@@ -6408,7 +6453,7 @@ private struct EventReferenceCard: View {
     }
 
     let noteID = reference.id
-    let targetKind = reference.kind
+    let targetKind = cachedReference.kind
     let nostrData = nostrData
     let (stream, continuation) = AsyncStream.makeStream(of: Void.self)
 
@@ -6422,16 +6467,19 @@ private struct EventReferenceCard: View {
         if let targetKind, event.kind.integerValue != targetKind {
           continue
         }
-        if reference.isRepost, EmbeddedEventLookup.matches(event, reference),
+        if configuration.role != .repostOriginal, NIP18.repostKinds.contains(event.kind.integerValue),
+          EmbeddedEventLookup.matches(event, reference),
           let repost = FeedStoreReader.items(from: [event], store: .shared).first
         {
           applyResolvedOriginal(repost)
           continuation.finish()
         } else if event.kind == .textNote || event.kind == .custom(1111),
+          EmbeddedEventLookup.matches(event, cachedReference),
           let item = NostrRelay.lookedUpItems([event], eventID: noteID).first
         {
           nostrData.rememberTextNote(item)
         } else if LookupOnlyEventKind.contains(event.kind.integerValue),
+          EmbeddedEventLookup.matches(event, cachedReference),
           let lookupOnly = LookupOnlyEvent(event: event)
         {
           EmbeddedEventLookup.remember(lookupOnly)
@@ -6461,7 +6509,7 @@ private struct EventReferenceCard: View {
       break
     }
 
-    switch nostrData.cachedQuote(for: reference) {
+    switch nostrData.cachedQuote(for: cachedReference) {
     case .note(let item):
       applyResolvedOriginal(item)
       return true
@@ -6486,7 +6534,7 @@ private struct EventReferenceCard: View {
   private func applyResolvedOriginal(_ item: FeedItem) {
     phase = .resolved(resolvedPreviewModel(for: item))
     configuration.onResolvedOriginal?(item)
-    requestQuotedNoteProfilesIfNeeded(for: item)
+    if configuration.role != .repost { requestQuotedNoteProfilesIfNeeded(for: item) }
   }
 
   @MainActor
@@ -6501,15 +6549,7 @@ private struct EventReferenceCard: View {
 
   @MainActor
   private func requestQuotedNoteProfilesIfNeeded(for item: FeedItem) {
-    var orderedKeys: [String] = [item.pubkey.lowercased()]
-    var seenKeys = Set(orderedKeys)
-    for mentionKey in NostrInlineText.profileMentionPublicKeys(in: item.content).prefix(8) {
-      let key = mentionKey.lowercased()
-      if seenKeys.insert(key).inserted {
-        orderedKeys.append(key)
-      }
-    }
-
+    let orderedKeys = quotedProfileKeys(for: item)
     let stored = storedProfilesByPublicKey(for: orderedKeys)
     let missingKeys = orderedKeys.filter { key in
       stored[key]?.hasFeedDisplayMetadata != true
@@ -6579,6 +6619,9 @@ private struct EventReferenceCard: View {
   }
 
   private func resolvedPreviewModel(for item: FeedItem) -> EventReferencePreviewModel {
+    if configuration.role == .repost {
+      return EventReferencePreviewModel(item: item, profile: nil)
+    }
     let authorKey = item.pubkey.lowercased()
     let mentionKeys = Array(NostrInlineText.profileMentionPublicKeys(in: item.content).prefix(8))
     let stored = storedProfilesByPublicKey(for: [authorKey] + mentionKeys)
@@ -6596,6 +6639,18 @@ private struct EventReferenceCard: View {
       profile: authorSnapshot,
       mentionProfileNames: mentionNames
     )
+  }
+
+  private func quotedProfileKeys(for item: FeedItem) -> [String] {
+    var keys = [item.pubkey]
+    keys.append(contentsOf: NostrInlineText.profileMentionPublicKeys(in: item.content).prefix(8))
+    var seen = Set<String>()
+    return keys.map { $0.lowercased() }.filter { !$0.isEmpty && seen.insert($0).inserted }
+  }
+
+  private var cachedReference: NostrEventReference {
+    guard configuration.role == .repostOriginal else { return reference }
+    return NostrEventReference(id: reference.id, publicKey: reference.publicKey)
   }
 
   private func profileSnapshot(for publicKey: String) -> FeedProfileSnapshot? {
@@ -7116,6 +7171,7 @@ final class EventRenderCache: @unchecked Sendable {
   /// list's prefetch window, which stays well under the cache's count limit.
   func prerender(_ events: [EventViewModel]) {
     let inputs = events.filter { event in
+      guard event.unresolvedRepostReference == nil else { return false }
       switch event.typedContent {
       case .voiceMessage, .picture: return false
       case .poll, nil: return true
@@ -7130,6 +7186,8 @@ final class EventRenderCache: @unchecked Sendable {
   }
 
   func rendered(for event: EventViewModel) -> EventPresentationModel {
+    // An unresolved repost shares the original's ID and has no original content yet.
+    guard event.unresolvedRepostReference == nil else { return Self.emptyPresentation }
     switch event.typedContent {
     case .voiceMessage:
       return Self.emptyPresentation

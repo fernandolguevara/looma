@@ -1,6 +1,7 @@
 import AVFoundation
 import GRDB
 import NostrKit
+import SwiftData
 import SwiftUI
 import XCTest
 
@@ -1359,23 +1360,131 @@ final class EmbeddedEventTests: XCTestCase {
         privateKeyHex: String(repeating: "2", count: 64), kind: draft.kind, tags: draft.tags,
         content: draft.content, createdAt: Timestamp(timestamp: 1_700_000_001)
       )
-      let link = NostrEventReference(id: wrapper.id, kind: 6, publicKey: wrapper.publicKey).canonicalLink
-      guard case .event(let reference)? = NostrPastedIdentifier(link) else {
-        return XCTFail("Expected a pasted repost reference")
-      }
-      XCTAssertTrue(reference.isRepost)
-      XCTAssertTrue(EmbeddedEventLookup.canUsePublicCache(for: reference))
       try await store.insert([wrapper])
-      let result = await JobRunner().run(EventReferenceLookupJob(
-        reference: reference, allowsExternalRelayReads: false, nostrData: .shared, store: store
-      ))
-      guard case .note(let item) = result else { return XCTFail("Expected the cached repost") }
-      XCTAssertEqual(item.id, wrapper.id)
-      XCTAssertEqual(item.repost?.reference.kind, 6)
-      XCTAssertEqual(item.repost?.publicKey, wrapper.publicKey)
-      XCTAssertEqual(item.repost?.originalReference?.id, original.id)
-      XCTAssertEqual(item.unresolvedRepostReference != nil, content.isEmpty)
+      let typed = NostrEventReference(id: wrapper.id, kind: 6, publicKey: wrapper.publicKey)
+      for link in [typed.canonicalLink, try XCTUnwrap(typed.noteIdentifier)] {
+        guard case .event(let reference)? = NostrPastedIdentifier(link) else {
+          return XCTFail("Expected a pasted event reference")
+        }
+        XCTAssertTrue(EmbeddedEventLookup.canUsePublicCache(for: reference))
+        let result = await JobRunner().run(EventReferenceLookupJob(
+          reference: reference, allowsExternalRelayReads: false, nostrData: .shared, store: store
+        ))
+        guard case .note(let item) = result else { return XCTFail("Expected the cached repost") }
+        XCTAssertEqual(item.id, wrapper.id)
+        XCTAssertEqual(item.repost?.reference.kind, 6)
+        XCTAssertEqual(item.repost?.publicKey, wrapper.publicKey)
+        XCTAssertEqual(item.repost?.originalReference?.id, original.id)
+        XCTAssertEqual(item.unresolvedRepostReference != nil, content.isEmpty)
+      }
     }
+  }
+
+  @MainActor
+  func testBareRepostUsesItsHintAndPublicCacheOnlyAfterExternalApproval() async throws {
+    let suite = UUID().uuidString
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    defaults.set(true, forKey: NostrData.networkEnabledDefaultsKey)
+    let config = ModelConfiguration(isStoredInMemoryOnly: true)
+    let container = try ModelContainer(for: RelayItem.self, RPublishedRelayObservation.self, configurations: config)
+    let data = NostrData(modelContainer: container, defaults: defaults)
+    let store = try NostrEventStore(writer: DatabaseQueue())
+    let original = try NostrEventFactory.signedEvent(
+      privateKeyHex: String(repeating: "1", count: 64), kind: .textNote, tags: [],
+      content: "Found by ID", createdAt: Timestamp(timestamp: 1_700_000_000)
+    )
+    let hint = URL(string: "wss://original.example")!
+    let source = URL(string: "wss://source.example")!
+    let wrapper = try NostrEventFactory.signedEvent(
+      privateKeyHex: String(repeating: "2", count: 64), kind: .custom(16), tags: [
+        EventTag(id: "e", otherInformation: original.id, hint.absoluteString),
+        EventTag(id: "p", otherInformation: original.publicKey),
+        EventTag(id: "k", otherInformation: "20"),
+      ], content: "", createdAt: Timestamp(timestamp: 1_700_000_001)
+    )
+    try await store.insertDeliveries([.init(event: wrapper, relayURL: source)])
+    let row = try XCTUnwrap(FeedItem(networkEvent: wrapper))
+    let reference = try XCTUnwrap(row.unresolvedRepostReference)
+    let expectedRelays = Set([hint, source, EmbeddedEventLookup.publicCacheRelay])
+    let blocked = await JobRunner().run(EventReferenceLookupJob(
+      reference: reference, allowsExternalRelayReads: false, nostrData: data,
+      repostEventID: wrapper.id, store: store, exactLookup: { _, _ in
+        XCTFail("External relays require approval")
+        return .couldNotLoad
+      }
+    ))
+    guard case .needsExternalRelayApproval(let relays) = blocked else {
+      return XCTFail("Expected external relay approval")
+    }
+    XCTAssertEqual(Set(relays), expectedRelays)
+    let permitted = await JobRunner().run(EventReferenceLookupJob(
+      reference: reference, allowsExternalRelayReads: true, nostrData: data,
+      repostEventID: wrapper.id, store: store, exactLookup: { target, urls in
+        XCTAssertNil(target.kind, "The wrapper's provisional kind cannot exclude its original")
+        XCTAssertEqual(target.id, original.id)
+        XCTAssertEqual(target.publicKey, original.publicKey)
+        XCTAssertEqual(Set(urls), expectedRelays)
+        return .found(original)
+      }
+    ))
+    guard case .note(let note) = permitted else { return XCTFail("Expected the original") }
+    XCTAssertEqual(row.resolvingRepost(with: note)?.repost?.originalReference?.kind, 1)
+  }
+
+  func testPendingRepostDoesNotCacheBlankContentForTheOriginal() throws {
+    let originalID = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased() + alice.prefix(32)
+    let original = try XCTUnwrap(FeedItem(networkEvent: event(
+      id: originalID, kind: 1, publicKey: alice, content: "The original has text."
+    )))
+    let wrapper = try event(id: bob, kind: 6, publicKey: bob, tags: [["e", originalID], ["p", alice]])
+    let pending = try XCTUnwrap(FeedItem(networkEvent: wrapper))
+    let resolved = try XCTUnwrap(pending.resolvingRepost(with: original))
+    let pendingModel = EventViewModel(feedItem: pending)
+    XCTAssertEqual(pendingModel.id, original.id)
+    XCTAssertNil(EventRenderCache.shared.rendered(for: pendingModel).contentFormatted)
+    for item in [resolved, original] {
+      let presentation = EventRenderCache.shared.rendered(for: EventViewModel(feedItem: item))
+      let text = try XCTUnwrap(presentation.contentWithoutImageLinks)
+      XCTAssertEqual(String(text.characters), original.content)
+    }
+    XCTAssertNil(EventRenderCache.shared.rendered(for: pendingModel).contentFormatted)
+  }
+
+  @MainActor
+  func testRepostSupplementsKeepBothProfilesAndFollowInPlaceResolution() throws {
+    let config = ModelConfiguration(isStoredInMemoryOnly: true)
+    let container = try ModelContainer(for: RUserProfile.self, RZapReceipt.self, RelayItem.self, configurations: config)
+    let suite = UUID().uuidString
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    defaults.set(false, forKey: NostrData.networkEnabledDefaultsKey)
+    let data = NostrData(modelContainer: container, defaults: defaults)
+    let context = ModelContext(container)
+    context.insert(RUserProfile(publicKey: alice, name: "Original author", picture: "https://example.com/author.png"))
+    context.insert(RUserProfile(publicKey: bob, name: "Reposter", picture: "https://example.com/reposter.png"))
+    context.insert(RUserProfile(publicKey: carol, name: "Mentioned person"))
+    try context.save()
+
+    let mention = try XCTUnwrap(bech32_pubkey(carol))
+    let original = try XCTUnwrap(FeedItem(networkEvent: event(
+      kind: 1, publicKey: alice, content: "Hello nostr:\(mention)"
+    )))
+    let wrapper = try event(id: bob, kind: 6, publicKey: bob, tags: [["e", original.id], ["p", alice]])
+    let pending = try XCTUnwrap(FeedItem(networkEvent: wrapper))
+    let resolved = try XCTUnwrap(pending.resolvingRepost(with: original))
+    let supplements = FeedEventSupplementStore(managesVisibleZapReceiptTargets: false)
+    supplements.configure(modelContainer: container, nostrData: data)
+    supplements.update(items: [pending], selectedPublicKeyHex: nil)
+    let before = try XCTUnwrap(supplements.supplement(for: pending))
+    XCTAssertEqual(before.authorProfile?.name, "Original author")
+    XCTAssertEqual(before.authorProfile?.avatarURL?.absoluteString, "https://example.com/author.png")
+    XCTAssertEqual(before.reposterProfile?.name, "Reposter")
+    XCTAssertEqual(before.reposterProfile?.avatarURL?.absoluteString, "https://example.com/reposter.png")
+    XCTAssertTrue(before.mentionProfileNames.isEmpty)
+
+    supplements.update(items: [resolved], selectedPublicKeyHex: nil)
+    XCTAssertEqual(supplements.supplement(for: resolved)?.mentionProfileNames[carol], "Mentioned person")
   }
 
   @MainActor

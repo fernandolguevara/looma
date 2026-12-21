@@ -124,9 +124,14 @@ requested when referenced.
   `LookupOnlyEvent` is the typed result: it keeps the id, kind, author, creation
   time and tags, and is `nil` for an event that does not parse.
   `FeedItem(networkEvent:)` accepts text notes, polls, voice posts and picture
-  posts. Voice replies enter profiles and threads. Kind 6 reposts point to
-  kind 1 notes. Kind 16 reposts of supported typed posts keep the original
-  kind and author and resolve from embedded JSON, the store or a reference.
+  posts. Voice replies enter profiles and threads. Publication uses kind 6 for
+  kind 1 and kind 16 for other supported originals. Reading uses the real kind
+  of a supported original, including NIP-22 comments, even when a client's
+  wrapper or `k` tag says otherwise. An embedded original must verify, match
+  the `e` tag and agree with the `p` tag when present. A comment can appear
+  inside a repost while retaining its NIP-22 target and stays out of the feed
+  as a standalone event. Unresolved reposts bypass the original event's
+  presentation cache, so a placeholder cannot hide resolved text or media.
   Repost publication puts an observed source relay for the original in the
   `e` tag and includes the signed original when it allows embedding. A
   protected original keeps the repost payload empty. Old cache entries can
@@ -146,8 +151,9 @@ requested when referenced.
   addressable events and lookup-only events, at most 200 entries each
   (`EmbeddedEventLookup.bounded`).
 - **Quotes**: a `nevent` that names a supported typed post goes straight to
-  `EmbeddedEventLookup`. A `note` or a `nevent` without a kind is a note until
-  no note answers, then it is tried as lookup-only. `EventReferenceLookupJob`
+  `EmbeddedEventLookup`. A `note` or `nevent` without a kind resolves by ID
+  and uses the returned kind to pick a renderer, including for reposts.
+  `EventReferenceLookupJob`
   runs these steps for quotes, reply parents and repost originals; cards that
   show the same reference at once share one run (`JobRunner`), and the last
   card to go away cancels it, which also stops its relay queries.
@@ -263,7 +269,11 @@ requested when referenced.
   nprofile, hex key, note, nevent or naddr. A person opens their profile; a
   note, event or addressable event shows its card under "Open", and tapping it
   opens it. A repost reference (kind 6 or 16) looks up the wrapper by ID and
-  keeps its attribution and the reference to the original. A completed preview
+  keeps its attribution and the reference to the original. Search uses the
+  resolved wrapper reference to open the repost even if the pasted link did
+  not include its kind. The Repost screen uses the feed's supplement store
+  scoped to that screen to hydrate both profiles and show engagement for the
+  original while preserving the feed's visible receipt targets. A completed preview
   keeps its result while the same lookup is on screen. Names are not searched
   for a pasted identifier.
 

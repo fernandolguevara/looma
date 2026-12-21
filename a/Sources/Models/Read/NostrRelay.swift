@@ -642,9 +642,6 @@ final class NostrRelay: NSObject, @unchecked Sendable {
   private static let maxProfileTextNoteSubscriptions = 8
   private static let profileTextNoteSubscriptionTimeout: TimeInterval = 12
   private static let eventLookupSubscriptionTimeout: TimeInterval = 8
-  private static let maxActiveRepostLookups = 4
-  private static let maxQueuedRepostLookups = 80
-  private static let repostLookupSubscriptionTimeout: TimeInterval = 8
   private static let olderTextNotePageTimeout: TimeInterval = 10
   private static let threadPageTimeout: TimeInterval = 10
   private static let profileSearchTimeout: TimeInterval = 4
@@ -710,10 +707,6 @@ final class NostrRelay: NSObject, @unchecked Sendable {
   private var threadEventLookupSubs: [ThreadEventLookupSub] = []
   private var profileSearchSubs: [ProfileSearchSub] = []
   private var muteListSubs: [MuteListSub] = []
-  private var repostLookupSubs: [RepostLookupSub] = []
-  private var repostLookupQueue: [String] = []
-  private var pendingRepostLookupsByTargetID: [String: [Event]] = [:]
-  private var activeRepostLookupTargetIDs = Set<String>()
   private var textNoteFeedScope: TextNoteFeedScope = .global
   private var pendingProfileEvents: [Event] = []
   private var pendingReactionEvents: [Event] = []
@@ -1719,12 +1712,6 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     return lhs.createdAt.timestamp > rhs.createdAt.timestamp
   }
 
-  private struct RepostLookupSub {
-    let subscription: Subscription
-    let targetEventID: String
-    var receivedEvents: [Event]
-  }
-
   /// Asks this relay for one note or NIP-22 comment by id. The page says how the
   /// relay ended: EOSE, the watchdog, or a dropped connection.
   func subscribeTextNoteEvent(
@@ -1802,104 +1789,6 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     for sub in subs {
       unsubscribe(subscriptionID: sub.subscription.id)
       sub.completion(RelayEventLookupPage(items: [], outcome: .cancelled))
-    }
-  }
-
-  private func enqueueRepostOriginalLookup(repostEvent event: Event, targetEventID: String) {
-    var pendingEvents = pendingRepostLookupsByTargetID[targetEventID] ?? []
-    guard !pendingEvents.contains(where: { $0.id == event.id }) else { return }
-
-    pendingEvents.append(event)
-    pendingRepostLookupsByTargetID[targetEventID] = pendingEvents
-
-    if !activeRepostLookupTargetIDs.contains(targetEventID)
-      && !repostLookupQueue.contains(targetEventID)
-    {
-      repostLookupQueue.append(targetEventID)
-    }
-
-    while repostLookupQueue.count > Self.maxQueuedRepostLookups {
-      let droppedTargetID = repostLookupQueue.removeFirst()
-      pendingRepostLookupsByTargetID.removeValue(forKey: droppedTargetID)
-    }
-
-    drainRepostLookupQueue()
-  }
-
-  private func drainRepostLookupQueue() {
-    guard connected else { return }
-
-    while repostLookupSubs.count < Self.maxActiveRepostLookups,
-      !repostLookupQueue.isEmpty
-    {
-      let targetEventID = repostLookupQueue.removeFirst()
-      guard pendingRepostLookupsByTargetID[targetEventID]?.isEmpty == false,
-        !activeRepostLookupTargetIDs.contains(targetEventID)
-      else {
-        continue
-      }
-
-      startRepostLookup(targetEventID: targetEventID)
-    }
-  }
-
-  private func startRepostLookup(targetEventID: String) {
-    let subscription = Subscription(
-      filters: [
-        .init(
-          ids: [targetEventID],
-          eventKinds: TextNoteFeedPolicy.originalPostKinds.map { $0 == 1 ? .textNote : .custom($0) },
-          limit: 1
-        )
-      ],
-      id: UUID().uuidString
-    )
-
-    let lookupSub = RepostLookupSub(
-      subscription: subscription,
-      targetEventID: targetEventID,
-      receivedEvents: []
-    )
-
-    activeRepostLookupTargetIDs.insert(targetEventID)
-    repostLookupSubs.append(lookupSub)
-    sendSubscribe(subscription)
-    scheduleRepostLookupTimeout(subscriptionID: subscription.id)
-  }
-
-  private func scheduleRepostLookupTimeout(subscriptionID: String) {
-    DispatchQueue.main.asyncAfter(deadline: .now() + Self.repostLookupSubscriptionTimeout) {
-      [weak self] in
-      self?.completeRepostLookup(withId: subscriptionID)
-    }
-  }
-
-  private func completeRepostLookup(withId subscriptionID: String) {
-    guard let index = repostLookupSubs.firstIndex(where: { $0.subscription.id == subscriptionID })
-    else {
-      return
-    }
-
-    let sub = repostLookupSubs.remove(at: index)
-    activeRepostLookupTargetIDs.remove(sub.targetEventID)
-    unsubscribe(subscriptionID: sub.subscription.id)
-    flushPendingEvents()
-
-    // A note the relay sent reached the event store when it was parsed.
-    pendingRepostLookupsByTargetID.removeValue(forKey: sub.targetEventID)
-
-    drainRepostLookupQueue()
-  }
-
-  private func unsubscribeRepostLookupsForAll() {
-    let subs = repostLookupSubs
-    repostLookupSubs.removeAll()
-    repostLookupQueue.removeAll()
-    pendingRepostLookupsByTargetID.removeAll()
-    activeRepostLookupTargetIDs.removeAll()
-
-    for sub in subs {
-      unsubscribe(subscriptionID: sub.subscription.id)
     }
   }
 
@@ -2465,10 +2354,6 @@ final class NostrRelay: NSObject, @unchecked Sendable {
       for sub in self.muteListSubs {
         self.sendSubscribe(sub.subscription)
       }
-      for sub in self.repostLookupSubs {
-        self.sendSubscribe(sub.subscription)
-      }
-      self.drainRepostLookupQueue()
     }
   }
 
@@ -2487,7 +2372,6 @@ final class NostrRelay: NSObject, @unchecked Sendable {
       self.unsubscribeThreadRequestsForAll()
       self.unsubscribeProfileSearchesForAll()
       self.unsubscribeMuteListsForAll()
-      self.unsubscribeRepostLookupsForAll()
     }
   }
 
@@ -2558,10 +2442,6 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     activitySubs.removeAll()
     profileTextNoteSubs.removeAll()
     finishPendingRequestsForDisconnect()
-    repostLookupSubs.removeAll()
-    repostLookupQueue.removeAll()
-    pendingRepostLookupsByTargetID.removeAll()
-    activeRepostLookupTargetIDs.removeAll()
     pingTimer?.invalidate()
     pingTimer = nil
 
@@ -3073,19 +2953,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
       }
     }
 
-    guard NostrEventIngestionGate.shared.claim(event.id) else { return }
-
-    // The repost itself is already on its way to the event store. A repost
-    // that names its note without the author's key cannot become a reference
-    // row, so its note is looked up on this relay, unless the store has it;
-    // the store is asked off the main thread.
-    guard feedItem == nil, let originalKind = NIP18.originalKind(of: event),
-      let targetEventID = NIP18.repostTargetEventID(from: event)
-    else { return }
-    Task { @MainActor [weak self] in
-      guard await NostrEventStore.shared.hasEvent(id: targetEventID, kind: originalKind) == false else { return }
-      self?.enqueueRepostOriginalLookup(repostEvent: event, targetEventID: targetEventID)
-    }
+    _ = NostrEventIngestionGate.shared.claim(event.id)
   }
 
   func parse(_ message: RelayMessage) {
@@ -3170,26 +3038,16 @@ final class NostrRelay: NSObject, @unchecked Sendable {
         let lookupIndex = eventLookupSubs.firstIndex {
           $0.subscription.id == id && $0.eventID == event.id
         }
-        let repostLookupIndex = repostLookupSubs.firstIndex {
-          $0.subscription.id == id && $0.targetEventID == event.id
-        }
         let pageIndex = textNotePageSubs.firstIndex(where: { $0.subscription.id == id })
         let isProfileFetchEvent = profileTextNoteSubs.contains { $0.subscription.id == id }
         let isFeedLiveEvent = textNoteSub?.id == id
         let isEventLookupEvent = lookupIndex != nil
-        let isRepostLookupEvent = repostLookupIndex != nil
         let pageScope = pageIndex.map { textNotePageSubs[$0].scope }
 
         if let lookupIndex,
           !event.content.isEmpty
         {
           eventLookupSubs[lookupIndex].receivedEvents.append(event)
-        }
-
-        if let repostLookupIndex,
-          !event.content.isEmpty
-        {
-          repostLookupSubs[repostLookupIndex].receivedEvents.append(event)
         }
 
         if let pageIndex,
@@ -3210,7 +3068,6 @@ final class NostrRelay: NSObject, @unchecked Sendable {
         let isFeedRequestEvent =
           isProfileFetchEvent
           || isEventLookupEvent
-          || isRepostLookupEvent
           || pageScope?.matches(event) == true
           || (isFeedLiveEvent && textNoteFeedScope.matches(event))
 
@@ -3387,9 +3244,6 @@ final class NostrRelay: NSObject, @unchecked Sendable {
           if self.muteListSubs.contains(where: { $0.subscription.id == subscriptionId }) {
             self.completeMuteList(subscriptionID: subscriptionId, reason: "closed")
           }
-          if self.repostLookupSubs.contains(where: { $0.subscription.id == subscriptionId }) {
-            self.completeRepostLookup(withId: subscriptionId)
-          }
           if self.activityPageSubs.contains(where: { $0.subscription.id == subscriptionId }) {
             self.completeActivityPage(withId: subscriptionId, force: true)
           }
@@ -3476,11 +3330,6 @@ final class NostrRelay: NSObject, @unchecked Sendable {
             $0.subscription.id == subscriptionId
           }) {
             self.completeMuteList(subscriptionID: subscriptionId, reason: "eose")
-          }
-
-          // MARK: - Handle repost original lookup EOSE
-          if self.repostLookupSubs.contains(where: { $0.subscription.id == subscriptionId }) {
-            self.completeRepostLookup(withId: subscriptionId)
           }
 
           // MARK: - Handle profile text notes EOSE
