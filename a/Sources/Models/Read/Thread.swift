@@ -1473,7 +1473,8 @@ final class ThreadController: ObservableObject {
   }
 
   func loadOlderReplies() {
-    guard !isLoadingInitialReplies,
+    guard errorMessage == nil,
+      !isLoadingInitialReplies,
       !isFetchingInitialReplies,
       !isLoadingOlderReplies
     else { return }
@@ -1588,6 +1589,10 @@ final class ThreadController: ObservableObject {
       let repository
     else { return }
 
+    if force {
+      errorMessage = nil
+    }
+
     isFetchingInitialReplies = true
     isLoadingInitialReplies = directReplies.isEmpty
     replyRequest = repository.fetchReplyPage(
@@ -1701,6 +1706,7 @@ final class ThreadController: ObservableObject {
     bufferedReplyIDs.removeAll()
     didReachReplyRepositoryEnd = false
     hasReachedReplyEnd = false
+    errorMessage = nil
     replySummaries = [:]
   }
 

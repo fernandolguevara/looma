@@ -1905,14 +1905,12 @@ struct FeedEventView: View, Equatable {
         if imageUrls.allSatisfy(shouldLoadAttachment) {
           // One frame for every page, shaped by the first picture; each page
           // covers it, as in the other big feeds. Full screen shows each whole.
-          TabView {
-            ForEach(Array(imageUrls.enumerated()), id: \.offset) { _, imageUrl in
-              imageView(for: imageUrl, fillsPage: true)
-            }
+          EventImageCarousel(
+            imageUrls: imageUrls,
+            aspectRatio: mediaAspectRatio(for: imageUrls[0])
+          ) { imageUrl in
+            imageView(for: imageUrl, fillsPage: true)
           }
-          .tabViewStyle(.page(indexDisplayMode: .automatic))
-          .indexViewStyle(.page(backgroundDisplayMode: .always))
-          .aspectRatio(mediaAspectRatio(for: imageUrls[0]), contentMode: .fit)
         } else {
           attachmentPlaceholder(for: imageUrls)
         }
@@ -3222,14 +3220,12 @@ struct EventView: View {
         if imageUrls.allSatisfy(shouldLoadAttachment) {
           // One frame for every page, shaped by the first picture; each page
           // covers it, as in the other big feeds. Full screen shows each whole.
-          TabView {
-            ForEach(Array(imageUrls.enumerated()), id: \.offset) { _, imageUrl in
-              imageView(for: imageUrl, fillsPage: true)
-            }
+          EventImageCarousel(
+            imageUrls: imageUrls,
+            aspectRatio: mediaAspectRatio(for: imageUrls[0])
+          ) { imageUrl in
+            imageView(for: imageUrl, fillsPage: true)
           }
-          .tabViewStyle(.page(indexDisplayMode: .automatic))
-          .indexViewStyle(.page(backgroundDisplayMode: .always))
-          .aspectRatio(mediaAspectRatio(for: imageUrls[0]), contentMode: .fit)
         } else {
           attachmentPlaceholder(for: imageUrls)
         }
@@ -5373,14 +5369,12 @@ private struct EventInlineMedia: View {
       if presentation.imageUrls.allSatisfy(shouldLoadAttachment) {
         // One frame for every page, shaped by the first picture; each page
         // covers it, as in the other big feeds. Full screen shows each whole.
-        TabView {
-          ForEach(Array(presentation.imageUrls.enumerated()), id: \.offset) { _, imageUrl in
-            imageView(for: imageUrl, fillsPage: true)
-          }
+        EventImageCarousel(
+          imageUrls: presentation.imageUrls,
+          aspectRatio: mediaAspectRatio(for: presentation.imageUrls[0])
+        ) { imageUrl in
+          imageView(for: imageUrl, fillsPage: true)
         }
-        .tabViewStyle(.page(indexDisplayMode: .automatic))
-        .indexViewStyle(.page(backgroundDisplayMode: .always))
-        .aspectRatio(mediaAspectRatio(for: presentation.imageUrls[0]), contentMode: .fit)
       } else {
         attachmentPlaceholder(for: presentation.imageUrls)
       }
@@ -7040,6 +7034,31 @@ private struct EventImageAttachment: View {
   private func finishLoading(size: CGSize) {
     onImageSize(size)
     hasLoaded = true
+  }
+}
+
+/// Full-width paged image frame so loading or placeholder pages never collapse
+/// horizontally to the page indicator pill width.
+private struct EventImageCarousel<PageContent: View>: View {
+  let imageUrls: [URL]
+  let aspectRatio: CGFloat
+  @ViewBuilder let pageContent: (URL) -> PageContent
+
+  var body: some View {
+    Color.clear
+      .aspectRatio(aspectRatio, contentMode: .fit)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .overlay {
+        TabView {
+          ForEach(Array(imageUrls.enumerated()), id: \.offset) { _, imageUrl in
+            pageContent(imageUrl)
+          }
+        }
+        .tabViewStyle(.page(indexDisplayMode: .automatic))
+        .indexViewStyle(.page(backgroundDisplayMode: .always))
+      }
+      .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+      .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
   }
 }
 

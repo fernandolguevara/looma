@@ -684,6 +684,41 @@ final class ThreadControllerTests: XCTestCase {
     XCTAssertTrue(controller.hasReachedReplyEnd)
   }
 
+  func testControllerDoesNotAutoLoopOlderRepliesWhileErrorMessageIsShown() async {
+    let target = ThreadTarget(
+      focused: .event(id: "root", kind: 1, publicKey: "author", relayHints: [])
+    )
+    let repository = ThreadRepositorySpy()
+    let controller = ThreadController(target: target)
+
+    controller.start(repository: repository)
+    XCTAssertEqual(repository.replyFetchCount, 1)
+
+    repository.completeReplies(
+      with: ThreadPage(
+        items: [makeItem(id: "first", createdAt: 30, target: target)],
+        cursor: ThreadCursor(until: 29),
+        exhausted: false,
+        isIncomplete: true
+      )
+    )
+    await Task.yield()
+
+    XCTAssertEqual(controller.errorMessage, "Couldn’t finish loading replies.")
+    XCTAssertFalse(controller.isLoadingOlderReplies)
+
+    // Near-end automatic scroll triggers must not wipe the error or start an auto-retry loop.
+    controller.loadOlderReplies()
+    XCTAssertEqual(repository.replyFetchCount, 1)
+    XCTAssertEqual(controller.errorMessage, "Couldn’t finish loading replies.")
+    XCTAssertFalse(controller.isLoadingOlderReplies)
+
+    // Explicit user retry clears the error and fetches the next page.
+    controller.retry()
+    XCTAssertNil(controller.errorMessage)
+    XCTAssertEqual(repository.replyFetchCount, 2)
+  }
+
   func testControllerCancelsOutstandingRepositoryRequests() {
     let target = ThreadTarget(
       focused: .event(id: "root", kind: 1, publicKey: nil, relayHints: [])
