@@ -130,7 +130,7 @@ final class ThreadProtocolTests: XCTestCase {
       createdAt: Timestamp(timestamp: 100)
     )
     let query = try strategy.replyQuery(for: target, cursor: nil, limit: 10)
-    XCTAssertEqual(query.eventKinds, [1111, 1244])
+    XCTAssertEqual(query.eventKinds, [1111, 1244, 1])
     let item = try XCTUnwrap(ThreadItem(event: event))
     XCTAssertTrue(strategy.isDirectChild(item, of: target))
     XCTAssertEqual(item.kind, 1244)
@@ -394,6 +394,70 @@ final class ThreadProtocolTests: XCTestCase {
     XCTAssertFalse(processed.rawExhausted)
   }
 
+  func testPollThreadReadsLegacyTextRepliesAndKeepsTheirActualKindsAndContext() async throws {
+    let root = ThreadReference.event(id: rootID, kind: 1068, publicKey: rootAuthor,
+      relayHints: ["wss://poll.example"])
+    let target = ThreadTarget(focused: root)
+    let strategy = NIP22ThreadStrategy()
+    let query = try strategy.replyQuery(for: target, cursor: nil, limit: 40)
+    XCTAssertEqual(query.eventKinds, [1111, 1244, 1])
+    XCTAssertEqual(query.indexedTag, "e")
+    XCTAssertEqual(query.indexedValue, rootID)
+
+    let legacy = try NostrEventFactory.signedEvent(
+      privateKeyHex: String(repeating: "2", count: 64), kind: .textNote,
+      tags: [EventTag(id: "e", otherInformation: rootID, "wss://reply.example", "root"),
+        EventTag(id: "p", otherInformation: rootAuthor)],
+      content: "Legacy poll reply", createdAt: Timestamp(timestamp: 100)
+    )
+    let standard = try signedEvent(from: strategy.makeReplyDraft(
+      content: "Standard comment", target: target, parseProfileMentions: false))
+    let legacyItem = try XCTUnwrap(ThreadItem(event: legacy, context: target))
+    let nestedDraft = try NIP10ThreadStrategy().makeReplyDraft(
+      content: "Reply to legacy note", target: legacyItem.target, parseProfileMentions: false)
+    XCTAssertEqual(nestedDraft.kind.integerValue, 1)
+    XCTAssertEqual(eventTags(in: nestedDraft).map { $0.otherInformation.first }, [rootID, legacy.id])
+    let nested = try signedEvent(from: nestedDraft)
+    let mention = try NostrEventFactory.signedEvent(
+      privateKeyHex: String(repeating: "3", count: 64), kind: .textNote,
+      tags: [EventTag(id: "e", otherInformation: rootID, "", "mention")],
+      content: "Only a reference", createdAt: Timestamp(timestamp: 110)
+    )
+
+    let events = [legacy, standard, legacy, nested, mention]
+    let processed = NostrThreadRepository.processRelayPage(
+      events: events, relayCounts: [4, 1], target: target, cursor: nil, limit: 10, rawPageSize: 40)
+    XCTAssertEqual(Set(processed.directItems.map(\.id)), [legacy.id, standard.id])
+    let store = try NostrEventStore(writer: DatabaseQueue())
+    try await store.insert(events)
+    let cached = try await store.events(matching: StoreFilter(
+      kinds: query.eventKinds, tags: [query.indexedTag: [query.indexedValue]], limit: query.limit))
+    let cachedChildren = cached.compactMap { ThreadItem(event: $0, context: target) }
+      .filter { strategy.isDirectChild($0, of: target) }
+    XCTAssertEqual(Set(cachedChildren.map(\.id)), [legacy.id, standard.id])
+    let visibleLegacy = try XCTUnwrap(processed.directItems.first(where: { $0.id == legacy.id }))
+    XCTAssertEqual(visibleLegacy.kind, 1)
+    XCTAssertEqual(visibleLegacy.commentProtocol, .nip10)
+    XCTAssertEqual(visibleLegacy.tags, legacy.tags.map(NostrTag.init(eventTag:)))
+    XCTAssertEqual(visibleLegacy.root.nostrKind, 1068)
+    XCTAssertEqual(visibleLegacy.parent?.nostrKind, 1068)
+    XCTAssertEqual(visibleLegacy.parentTarget?.focused.eventID, rootID)
+    XCTAssertEqual(visibleLegacy.parentTarget?.focused.nostrKind, 1068)
+    XCTAssertEqual(visibleLegacy.root.relayHints, ["wss://reply.example", "wss://poll.example"])
+    let reopened = try XCTUnwrap(ThreadItem(event: legacy, context: visibleLegacy.target))
+    XCTAssertEqual(reopened.target, visibleLegacy.target)
+    XCTAssertEqual(ThreadItem(event: standard)?.kind, 1111)
+    XCTAssertEqual(strategy.publishedEventKind, 1111)
+
+    let nestedPage = NostrThreadRepository.processRelayPage(
+      events: [nested], relayCounts: [1], target: visibleLegacy.target, cursor: nil, limit: 10, rawPageSize: 40)
+    XCTAssertEqual(nestedPage.directItems.first?.root.nostrKind, 1068)
+    XCTAssertEqual(nestedPage.directItems.first?.parent?.eventID, legacy.id)
+    let firstPage = NostrThreadRepository.processRelayPage(
+      events: events, relayCounts: [4, 1], target: target, cursor: nil, limit: 1, rawPageSize: 40)
+    XCTAssertFalse(firstPage.rawExhausted)
+  }
+
   private func eventTags(in draft: NostrWriteEventDraft) -> [EventTag] {
     draft.tags.filter { $0.id == "e" }
   }
@@ -416,6 +480,24 @@ final class ThreadProtocolTests: XCTestCase {
 
 @MainActor
 final class ThreadControllerTests: XCTestCase {
+  func testInitialRelayPageMergesNewRepliesWithCachedReplies() async {
+    let target = ThreadTarget(focused: .event(id: "poll", kind: 1068, publicKey: "author", relayHints: []))
+    let repository = ThreadRepositorySpy()
+    let cached = makeItem(id: "cached", createdAt: 20, target: target)
+    repository.cachedReplyItems = [cached]
+    let controller = ThreadController(target: target)
+    controller.start(repository: repository)
+    XCTAssertEqual(controller.directReplies.map(\.id), ["cached"])
+
+    repository.completeReplies(with: ThreadPage(
+      items: [makeItem(id: "newer", createdAt: 30, target: target), cached,
+        makeItem(id: "older", createdAt: 10, target: target)],
+      cursor: ThreadCursor(until: 9), exhausted: true))
+    await settle()
+    XCTAssertEqual(controller.directReplies.map(\.id), ["newer", "cached", "older"])
+    XCTAssertTrue(controller.hasReachedReplyEnd)
+  }
+
   func testControllerDeduplicatesPagesAndGuardsConcurrentLoads() async {
     let target = ThreadTarget(
       focused: .event(
@@ -1021,6 +1103,7 @@ private final class ThreadRepositorySpy: ThreadRepositoryProtocol {
   private(set) var focusedFetchTargets: [ThreadTarget] = []
   /// What the cache holds, by event ID.
   var cachedItems: [String: ThreadItem] = [:]
+  var cachedReplyItems: [ThreadItem] = []
   var summaries: [String: ThreadReplySummary] = [:]
   private var replyCompletions: [(Result<ThreadPage<ThreadItem>, Error>) -> Void] = []
   private var focusedCompletions: [(Result<ThreadItem?, Error>) -> Void] = []
@@ -1028,7 +1111,7 @@ private final class ThreadRepositorySpy: ThreadRepositoryProtocol {
   func cachedFocusedItem(for target: ThreadTarget) -> ThreadItem? {
     target.focused.eventID.flatMap { cachedItems[$0] }
   }
-  func cachedReplies(for target: ThreadTarget, limit: Int) -> [ThreadItem] { [] }
+  func cachedReplies(for target: ThreadTarget, limit: Int) -> [ThreadItem] { Array(cachedReplyItems.prefix(limit)) }
   func cachedReplySummaries(for replies: [ThreadItem]) -> [String: ThreadReplySummary] {
     summaries
   }
