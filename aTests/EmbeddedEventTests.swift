@@ -1381,6 +1381,54 @@ final class EmbeddedEventTests: XCTestCase {
   }
 
   @MainActor
+  func testPastedArticleRepostsResolveToArticlePreviewsAndKeepTheWrapperDestination() async throws {
+    let store = try NostrEventStore(writer: DatabaseQueue())
+    let article = try NostrEventFactory.signedEvent(
+      privateKeyHex: String(repeating: "1", count: 64), kind: .custom(30023), tags: [
+        EventTag(id: "d", otherInformation: "search-article"),
+        EventTag(id: "title", otherInformation: "Search article"),
+        EventTag(id: "summary", otherInformation: "A preview with an excerpt"),
+      ], content: "Full article", createdAt: Timestamp(timestamp: 1_700_000_000)
+    )
+    let coordinate = "30023:\(article.publicKey):search-article"
+    let fixedTags = [EventTag(id: "e", otherInformation: article.id)]
+    let addressTags = [EventTag(id: "a", otherInformation: coordinate)]
+    let signedCopy = String(decoding: try JSONEncoder().encode(article), as: UTF8.self)
+
+    for (tags, content) in [(fixedTags, signedCopy), (addressTags, "")] {
+      let wrapper = try NostrEventFactory.signedEvent(
+        privateKeyHex: String(repeating: "2", count: 64), kind: .custom(16), tags: tags,
+        content: content, createdAt: Timestamp(timestamp: 1_700_000_001)
+      )
+      try await store.insert([wrapper])
+      let wrapperReference = NostrEventReference(id: wrapper.id, kind: 16, publicKey: wrapper.publicKey)
+      for link in [wrapperReference.canonicalLink, try XCTUnwrap(wrapperReference.noteIdentifier)] {
+        guard case .event(let pasted)? = NostrPastedIdentifier(link) else {
+          return XCTFail("Expected a pasted event reference")
+        }
+        let result = await JobRunner().run(EventReferenceLookupJob(
+          reference: pasted, allowsExternalRelayReads: false, nostrData: .shared, store: store
+        ))
+        guard case .note(let item) = result else { return XCTFail("Expected the repost row") }
+        XCTAssertEqual(item.repost?.reference, wrapperReference)
+        XCTAssertNil(item.unresolvedRepostReference)
+        switch item.repostedArticle {
+        case .address(let address):
+          XCTAssertEqual(address.coordinate, coordinate)
+          XCTAssertTrue(content.isEmpty)
+        case .version(let reference, let preview):
+          XCTAssertEqual(reference.id, article.id)
+          XCTAssertEqual(preview.title, "Search article")
+          XCTAssertEqual(preview.summary, "A preview with an excerpt")
+          XCTAssertFalse(content.isEmpty)
+        case nil:
+          XCTFail("Search needs a typed article preview")
+        }
+      }
+    }
+  }
+
+  @MainActor
   func testBareRepostUsesItsHintAndPublicCacheOnlyAfterExternalApproval() async throws {
     let suite = UUID().uuidString
     let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

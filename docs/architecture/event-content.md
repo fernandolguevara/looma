@@ -136,16 +136,16 @@ requested when referenced.
   `e` tag and includes the signed original when it allows embedding. A
   protected original keeps the repost payload empty. Old cache entries can
   acquire a source through a read by exact id before publication.
-  A kind 16 repost of a long-form article (NIP-23, kind 30023) is read from
-  its first `a` tag, the article's coordinate and relay hint, which takes
-  precedence over its `e` tag because an `e` id names a single version. A
-  `k` tag naming another kind, a malformed coordinate or a non-article kind
-  does not make an article row; kind 6 never does. The row is complete when
-  parsed (`FeedItem.repostedArticle`): it keeps the reposter's attribution
-  and shows the article card (`ArticleReferencePreview`), which looks the
-  article up by address. The row's `eventId` is the `e` id when present,
-  the coordinate otherwise, and it has no thread, reply context or note
-  content. Its Original Article submenu reads or copies the `naddr`.
+  A kind 16 article repost (NIP-23, kind 30023) can refer to the article by
+  address or to a fixed edition. The first valid article `a` tag selects
+  the current edition by coordinate and supplies its relay hint. With only
+  an `e` reference, the matching signed article in the payload supplies
+  the exact edition even after a newer edition replaces it in the store.
+  The embedded edition retains its content warning and expiration and
+  observes author deletions. Both show the repost attribution and an
+  article card without creating a standalone feed note or thread context.
+  Original Article opens or copies the `naddr` for the address and the
+  `nevent` for the fixed edition.
 - **Lookup** is `EmbeddedEventLookup`: one one-shot query per relay, from the
   reference's hints, the author's published write relays and this device's
   relays. A relay limit bounds how many run at once, never which are asked.
@@ -281,7 +281,9 @@ requested when referenced.
   opens it. A repost reference (kind 6 or 16) looks up the wrapper by ID and
   keeps its attribution and the reference to the original. Search uses the
   resolved wrapper reference to open the repost even if the pasted link did
-  not include its kind. The Repost screen uses the feed's supplement store
+  not include its kind. An article repost uses the article card for its
+  title and summary, and tapping the preview opens the repost. The Repost
+  screen uses the feed's supplement store
   scoped to that screen to hydrate both profiles and show engagement for the
   original while preserving the feed's visible receipt targets. A completed preview
   keeps its result while the same lookup is on screen. Names are not searched

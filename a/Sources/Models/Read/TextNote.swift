@@ -827,16 +827,14 @@ struct FeedItem: Identifiable, Hashable, Sendable {
   let sensitiveContentReason: String
   let repost: FeedRepost?
   let unresolvedRepostReference: NostrEventReference?
-  /// The long-form article (NIP-23) a kind 16 repost points at. The row is
-  /// complete as soon as it is parsed: the article card looks the article up
-  /// by its address, and the article never becomes a note in the feed.
-  let repostedArticle: NostrAddressReference?
+  /// The address or signed edition of the article in a kind 16 repost.
+  let repostedArticle: RepostedArticle?
   let typedContent: LookupOnlyEvent.Content?
   let nativeThreadTarget: ThreadTarget?
   let nativeReplyContext: ThreadReplyContext?
 
   var kind: Int {
-    if let repostedArticle { return repostedArticle.kind }
+    if repostedArticle != nil { return NostrAddressReference.articleKind }
     if let unresolvedRepostReference {
       return unresolvedRepostReference.kind ?? repost?.kind ?? 1
     }
@@ -882,7 +880,7 @@ struct FeedItem: Identifiable, Hashable, Sendable {
     sensitiveContentReason: String,
     repost: FeedRepost? = nil,
     unresolvedRepostReference: NostrEventReference? = nil,
-    repostedArticle: NostrAddressReference? = nil,
+    repostedArticle: RepostedArticle? = nil,
     poll: NostrPoll? = nil,
     typedContent: LookupOnlyEvent.Content? = nil,
     nativeThreadTarget: ThreadTarget? = nil,
@@ -1083,11 +1081,34 @@ struct FeedItem: Identifiable, Hashable, Sendable {
         content: "", tags: [], replyTo: nil, rootEventId: nil, hashtags: [],
         isSensitiveContent: false, sensitiveContentReason: "",
         repost: FeedRepost(repostEvent: repostEvent, originalReference: originalReference),
-        repostedArticle: article
+        repostedArticle: .address(article)
       )
       return
     }
     guard let reference = NIP18.repostOriginalReference(from: repostEvent) else { return nil }
+    if let originalEvent,
+      NIP18.targetsArticleVersion(repostEvent, original: originalEvent),
+      let article = NostrArticle(event: originalEvent)
+    {
+      guard !NIP40.hasExpired(NIP40.expiration(of: originalEvent)) else { return nil }
+      let tags = originalEvent.tags.map(NostrTag.init(eventTag:))
+      let warning = Self.contentWarning(from: tags)
+      let version = NostrEventReference(
+        id: originalEvent.id, relayHints: reference.relayHints,
+        kind: originalEvent.kind.integerValue, publicKey: originalEvent.publicKey
+      )
+      self.init(
+        id: repostEvent.id, eventId: originalEvent.id, pubkey: originalEvent.publicKey,
+        createdAt: date,
+        eventCreatedAt: Date(timeIntervalSince1970: TimeInterval(originalEvent.createdAt.timestamp)),
+        createdAtTimestamp: timestamp, content: "", tags: tags, replyTo: nil, rootEventId: nil,
+        hashtags: Self.hashtags(from: tags),
+        isSensitiveContent: warning.isSensitive, sensitiveContentReason: warning.reason,
+        repost: FeedRepost(repostEvent: repostEvent, originalReference: version),
+        repostedArticle: .version(version, article)
+      )
+      return
+    }
     let unresolved = FeedItem(
       id: repostEvent.id, eventId: reference.id, pubkey: reference.publicKey ?? "",
       createdAt: date, eventCreatedAt: date, createdAtTimestamp: timestamp,
@@ -1307,15 +1328,22 @@ extension NIP18 {
     }
   }
 
-  /// The note a repost embeds, only when its id and signature verify. The
-  /// reposter writes the content, so an unverified copy could put any words
-  /// in the original author's name; without it the repost stays a reference
-  /// and the note is looked up like any other.
+  static func targetsArticleVersion(_ repost: Event, original: Event) -> Bool {
+    repost.kind.integerValue == 16
+      && original.kind.integerValue == NostrAddressReference.articleKind
+      && !repost.tags.contains { $0.id == "a" }
+      && repostTargetEventID(from: repost) == original.id
+      && (repostTargetPublicKey(from: repost).map { $0.lowercased() == original.publicKey.lowercased() } ?? true)
+      && (originalKind(of: repost).map { $0 == NostrAddressReference.articleKind } ?? true)
+  }
+
+  /// The signed original in a repost, bound to its target ID and tagged author.
   static func embeddedRepostEvent(from repostEvent: Event) -> Event? {
     guard !repostEvent.content.isEmpty, let data = repostEvent.content.data(using: .utf8),
       let event = try? JSONDecoder().decode(Event.self, from: data),
       repostKinds.contains(repostEvent.kind.integerValue),
-      TextNoteFeedPolicy.repostableKinds.contains(event.kind.integerValue),
+      TextNoteFeedPolicy.repostableKinds.contains(event.kind.integerValue)
+        || targetsArticleVersion(repostEvent, original: event),
       event.id == repostTargetEventID(from: repostEvent),
       repostTargetPublicKey(from: repostEvent).map({ $0.lowercased() == event.publicKey.lowercased() }) ?? true,
       !event.tags.contains(where: { $0.id == "-" }),

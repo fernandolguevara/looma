@@ -48,7 +48,9 @@ final class FeedStoreReaderTests: XCTestCase {
     ], at: 120)
 
     let row = try XCTUnwrap(FeedItem(networkEvent: repost))
-    let article = try XCTUnwrap(row.repostedArticle)
+    guard case .address(let article)? = row.repostedArticle else {
+      return XCTFail("Expected an article address")
+    }
     XCTAssertEqual(article.coordinate, articleCoordinate)
     XCTAssertEqual(article.relayHints, ["wss://nos.lol/"])
     XCTAssertTrue(article.isArticle)
@@ -64,7 +66,7 @@ final class FeedStoreReaderTests: XCTestCase {
     XCTAssertNil(row.standaloneNoteItem)
     XCTAssertNil(ThreadReplyContext(feedItem: row))
     XCTAssertTrue(row.isEligibleForFeed)
-    XCTAssertEqual(EventViewModel(feedItem: row).repostedArticle, article)
+    XCTAssertEqual(EventViewModel(feedItem: row).repostedArticle, .address(article))
   }
 
   func testAnArticleRepostWithOnlyAnAddressIsReadFromTheStore() async throws {
@@ -76,8 +78,11 @@ final class FeedStoreReaderTests: XCTestCase {
     try await store.insert([repost])
 
     let row = try XCTUnwrap(FeedStoreReader.items(ids: [repost.id], store: store).first)
-    XCTAssertEqual(row.repostedArticle?.coordinate, articleCoordinate)
-    XCTAssertEqual(row.repostedArticle?.relayHints, [])
+    guard case .address(let article)? = row.repostedArticle else {
+      return XCTFail("Expected an article address")
+    }
+    XCTAssertEqual(article.coordinate, articleCoordinate)
+    XCTAssertEqual(article.relayHints, [])
     XCTAssertEqual(row.eventId, articleCoordinate)
     XCTAssertEqual(row.pubkey, articleAuthor)
     XCTAssertEqual(row.repost?.publicKey, repost.publicKey)
@@ -87,6 +92,85 @@ final class FeedStoreReaderTests: XCTestCase {
       limit: 10, store: store
     )
     XCTAssertEqual(crew.map(\.id), [repost.id])
+  }
+
+  func testSignedArticleRepostKeepsTheExactEditionAfterAnEditAndHonorsDeletion() async throws {
+    let store = try NostrEventStore(writer: DatabaseQueue())
+    let identifier = EventTag(id: "d", otherInformation: "first-edition")
+    let article = try event(alice, kind: 30023, tags: [
+      identifier,
+      EventTag(id: "title", otherInformation: "First title"),
+      EventTag(id: "summary", otherInformation: "First summary"),
+    ], content: "The original article", at: 100)
+    let edited = try event(alice, kind: 30023, tags: [
+      identifier, EventTag(id: "title", otherInformation: "Edited title"),
+    ], content: "The updated article", at: 130)
+    let tag = EventTag(id: "e", otherInformation: article.id, "wss://relay.example")
+    let signedCopy = String(decoding: try JSONEncoder().encode(article), as: UTF8.self)
+    let repost = try event(bob, kind: 16, tags: [tag], content: signedCopy, at: 120)
+
+    try await store.insert([article, repost, edited])
+    let superseded = try await store.event(id: article.id)
+    XCTAssertNil(superseded)
+    let liveRow = try XCTUnwrap(FeedItem(networkEvent: repost))
+    let row = try XCTUnwrap(FeedStoreReader.items(ids: [repost.id], store: store).first)
+    guard case .version(let reference, let original)? = row.repostedArticle else {
+      return XCTFail("Expected the exact signed edition")
+    }
+    XCTAssertEqual(liveRow.repostedArticle, row.repostedArticle)
+    XCTAssertEqual(original.title, "First title")
+    XCTAssertEqual(original.summary, "First summary")
+    XCTAssertEqual(reference.id, article.id)
+    XCTAssertEqual(reference.publicKey, article.publicKey)
+    XCTAssertEqual(reference.kind, 30023)
+    XCTAssertEqual(reference.relayHints, ["wss://relay.example"])
+    XCTAssertEqual(row.eventId, article.id)
+    XCTAssertEqual(row.repost?.reference.id, repost.id)
+    XCTAssertEqual(row.repost?.originalReference, reference)
+    XCTAssertNil(row.unresolvedRepostReference)
+    XCTAssertNil(row.standaloneNoteItem)
+    XCTAssertNil(ThreadReplyContext(feedItem: row))
+    let link = try XCTUnwrap(row.repostedArticle?.encodedIdentifier)
+    XCTAssertTrue(link.hasPrefix("nevent1"))
+    XCTAssertEqual(NostrPastedIdentifier("nostr:\(link)"), .event(reference))
+    XCTAssertNil(FeedItem(networkEvent: article))
+
+    try await store.insert([event(alice, kind: 5, tags: [tag], at: 140)])
+    XCTAssertTrue(FeedStoreReader.items(ids: [repost.id], store: store).isEmpty)
+  }
+
+  func testFixedArticleRequiresMatchingValidSignedContent() throws {
+    let article = try event(alice, kind: 30023, tags: [
+      EventTag(id: "d", otherInformation: "article"),
+    ], content: "Original", at: 100)
+    let target = EventTag(id: "e", otherInformation: article.id)
+    let data = try JSONEncoder().encode(article)
+    let signedCopy = String(decoding: data, as: UTF8.self)
+    var forged = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    forged["content"] = "Tampered"
+    let forgedCopy = String(decoding: try JSONSerialization.data(withJSONObject: forged), as: UTF8.self)
+    let wrongID = EventTag(id: "e", otherInformation: String(repeating: "c", count: 64))
+    let wrongAuthor = EventTag(id: "p", otherInformation: try publicKey(carol))
+    let wrongKind = EventTag(id: "k", otherInformation: "20")
+    let cases = [
+      (16, [target], forgedCopy), (16, [target], ""), (16, [wrongID], signedCopy),
+      (16, [target, wrongAuthor], signedCopy), (16, [target, wrongKind], signedCopy),
+      (6, [target], signedCopy),
+    ]
+    for (kind, tags, copy) in cases {
+      let repost = try event(bob, kind: kind, tags: tags, content: copy, at: 120)
+      XCTAssertNil(NIP18.embeddedRepostEvent(from: repost))
+      XCTAssertNil(FeedItem(networkEvent: repost)?.repostedArticle)
+    }
+
+    let expired = try event(alice, kind: 30023, tags: [
+      EventTag(id: "d", otherInformation: "expired"),
+      EventTag(id: "expiration", otherInformation: "110"),
+    ], at: 100)
+    let repost = try event(bob, kind: 16, tags: [EventTag(id: "e", otherInformation: expired.id)],
+      content: String(decoding: try JSONEncoder().encode(expired), as: UTF8.self), at: 120
+    )
+    XCTAssertNil(FeedItem(networkEvent: repost))
   }
 
   func testOnlyAWellFormedArticleAddressMakesAnArticleRepost() throws {
