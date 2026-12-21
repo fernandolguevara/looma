@@ -118,6 +118,94 @@ final class HomeFeedBackpressureTests: XCTestCase {
     XCTAssertEqual(groups[1].authors, [alice])
   }
 
+  /// A profile whose write relays are two readable relays and one that
+  /// refuses every REQ, with ten notes above its only repost.
+  @MainActor
+  private func outboxPage(
+    until: Date? = nil,
+    limit: Int = 5,
+    outcomes: [String: SourceOutcome]
+  ) async throws -> (page: FeedPage<FeedItem>, events: [Event]) {
+    let privateKey = String(repeating: "1", count: 64)
+    let now = Date(timeIntervalSince1970: 1_790_000_000)
+    let notes = try (0..<10).map {
+      try storedNote(by: privateKey, content: "Note \($0)", at: now.addingTimeInterval(-Double($0) * 60))
+    }
+    // The original is neither embedded nor stored anywhere.
+    let repost = try NostrEventFactory.signedEvent(
+      privateKeyHex: privateKey, kind: .custom(6),
+      tags: [EventTag(id: "e", otherInformation: String(repeating: "f", count: 64))], content: "",
+      createdAt: Timestamp(date: now.addingTimeInterval(-600))
+    )
+    let events = notes + [repost]
+    let container = try ModelContainer(
+      for: RPublishedRelayObservation.self,
+      configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+    )
+    let author = repost.publicKey
+    try PublishedRelayListStore.persist(
+      [
+        PublishedRelayListEvent(
+          eventID: String(repeating: "e", count: 64), publicKey: author,
+          kind: PublishedRelayListPolicy.outboxKind, createdAt: now,
+          tags: try outcomes.keys.map {
+            PublishedRelayTag(url: try XCTUnwrap(URL(string: $0)), role: .write)
+          }
+        )
+      ],
+      in: ModelContext(container)
+    )
+    let page = await AuthorOutboxFeed.fetchPage(
+      scope: .profile(pubkey: author), until: until, limit: limit,
+      allowsExternalRelayReads: true, discoveryRelayURLs: [], excludingRelayURLs: [],
+      modelContainer: container,
+      query: { filter, url in
+        let outcome = outcomes[url.absoluteString] ?? .failed
+        guard outcome == .answered else { return NostrOneShotResult(outcome: outcome, events: []) }
+        let matching = events.filter { event in
+          filter.until.map { event.createdAt.timestamp <= $0.timestamp } ?? true
+        }
+        return NostrOneShotResult(outcome: .answered, events: Array(matching.prefix(limit)))
+      }
+    )
+    return (page, events)
+  }
+
+  @MainActor
+  func testRefusingWriteRelayDoesNotStopProfilePagingBeforeOlderReposts() async throws {
+    for outcome in [SourceOutcome.refused, .failed] {
+      let outcomes = ["wss://readable.example": SourceOutcome.answered, "wss://write-only.example": outcome]
+      var until: Date?
+      var ids: [String] = []
+      var expected: [String] = []
+      for _ in 0..<3 {
+        let (page, events) = try await outboxPage(until: until, outcomes: outcomes)
+        expected = events.map(\.id)
+        ids += page.items.map(\.id)
+        XCTAssertFalse(page.exhausted)
+        XCTAssertTrue(page.hasUnansweredSources)
+        until = try XCTUnwrap(page.cursor, "The relay that answered must supply a cursor (\(outcome))").date
+      }
+      XCTAssertEqual(ids, expected, "The unresolved repost below the notes is reached")
+    }
+  }
+
+  @MainActor
+  func testProfilePagingStaysAtTheSamePlaceWhenItsRelaysDoNotAnswer() async throws {
+    let unanswered: [[String: SourceOutcome]] = [
+      ["wss://a.example": .refused, "wss://b.example": .failed],
+      ["wss://a.example": .timedOut],
+      // A timeout is no answer: the slow relay may hold posts of this page.
+      ["wss://a.example": .answered, "wss://b.example": .timedOut],
+    ]
+    for outcomes in unanswered {
+      let (page, _) = try await outboxPage(outcomes: outcomes)
+      XCTAssertNil(page.cursor)
+      XCTAssertFalse(page.exhausted)
+      XCTAssertTrue(page.hasUnansweredSources)
+    }
+  }
+
   func testAuthorOutboxConnectionLimitDoesNotTruncateRelayCoverage() throws {
     let authors = (0..<12).map { index in
       String(format: "%064x", index + 1)
