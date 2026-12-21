@@ -827,11 +827,16 @@ struct FeedItem: Identifiable, Hashable, Sendable {
   let sensitiveContentReason: String
   let repost: FeedRepost?
   let unresolvedRepostReference: NostrEventReference?
+  /// The long-form article (NIP-23) a kind 16 repost points at. The row is
+  /// complete as soon as it is parsed: the article card looks the article up
+  /// by its address, and the article never becomes a note in the feed.
+  let repostedArticle: NostrAddressReference?
   let typedContent: LookupOnlyEvent.Content?
   let nativeThreadTarget: ThreadTarget?
   let nativeReplyContext: ThreadReplyContext?
 
   var kind: Int {
+    if let repostedArticle { return repostedArticle.kind }
     if let unresolvedRepostReference {
       return unresolvedRepostReference.kind ?? repost?.kind ?? 1
     }
@@ -877,6 +882,7 @@ struct FeedItem: Identifiable, Hashable, Sendable {
     sensitiveContentReason: String,
     repost: FeedRepost? = nil,
     unresolvedRepostReference: NostrEventReference? = nil,
+    repostedArticle: NostrAddressReference? = nil,
     poll: NostrPoll? = nil,
     typedContent: LookupOnlyEvent.Content? = nil,
     nativeThreadTarget: ThreadTarget? = nil,
@@ -898,6 +904,7 @@ struct FeedItem: Identifiable, Hashable, Sendable {
     self.sensitiveContentReason = sensitiveContentReason
     self.repost = repost
     self.unresolvedRepostReference = unresolvedRepostReference
+    self.repostedArticle = repostedArticle
     self.typedContent = typedContent ?? poll.map(LookupOnlyEvent.Content.poll)
     self.nativeThreadTarget = nativeThreadTarget
     self.nativeReplyContext = nativeReplyContext
@@ -1038,7 +1045,7 @@ struct FeedItem: Identifiable, Hashable, Sendable {
   /// without repost wrapper metadata, so reply-parent and quote cards can reuse
   /// notes already visible in the same feed or profile.
   var standaloneNoteItem: FeedItem? {
-    guard typedContent == nil, unresolvedRepostReference == nil else { return nil }
+    guard typedContent == nil, unresolvedRepostReference == nil, repostedArticle == nil else { return nil }
     if repost == nil { return self }
     return FeedItem(
       id: eventId,
@@ -1063,6 +1070,23 @@ struct FeedItem: Identifiable, Hashable, Sendable {
     guard !NIP40.hasExpired(NIP40.expiration(of: repostEvent)) else { return nil }
     let timestamp = Int64(repostEvent.createdAt.timestamp)
     let date = Date(timeIntervalSince1970: TimeInterval(timestamp))
+    if let article = NIP18.repostedArticle(from: repostEvent) {
+      let eventID = NIP18.repostTargetEventID(from: repostEvent)
+        .flatMap { hex_decode($0)?.count == 32 ? $0.lowercased() : nil }
+      let originalReference = NostrEventReference(
+        id: eventID ?? article.coordinate, relayHints: article.relayHints,
+        kind: article.kind, publicKey: article.publicKey
+      )
+      self.init(
+        id: repostEvent.id, eventId: eventID ?? article.coordinate, pubkey: article.publicKey,
+        createdAt: date, eventCreatedAt: date, createdAtTimestamp: timestamp,
+        content: "", tags: [], replyTo: nil, rootEventId: nil, hashtags: [],
+        isSensitiveContent: false, sensitiveContentReason: "",
+        repost: FeedRepost(repostEvent: repostEvent, originalReference: originalReference),
+        repostedArticle: article
+      )
+      return
+    }
     guard let reference = NIP18.repostOriginalReference(from: repostEvent) else { return nil }
     let unresolved = FeedItem(
       id: repostEvent.id, eventId: reference.id, pubkey: reference.publicKey ?? "",
@@ -1218,6 +1242,29 @@ extension NIP18 {
   /// The author of the note a repost points at, from its first `p` tag.
   static func repostTargetPublicKey(from event: Event) -> String? {
     event.tags.first { $0.id.lowercased() == "p" }?.otherInformation.first
+  }
+
+  /// The long-form article a generic repost (kind 16) points at, from its
+  /// first `a` tag naming a kind 30023 coordinate, with that tag's relay hint.
+  /// Nil for kind 6, for a malformed or non-article coordinate, and when a
+  /// `k` tag names another kind. The coordinate, not the `e` tag, identifies
+  /// the article: an `e` id names only one version of it.
+  static func repostedArticle(from event: Event) -> NostrAddressReference? {
+    guard event.kind.integerValue == 16,
+      let tag = event.tags.first(where: { $0.id == "a" }),
+      let coordinate = tag.otherInformation.first,
+      let article = NostrAddressReference(
+        coordinate: coordinate.trimmingCharacters(in: .whitespacesAndNewlines),
+        relayHint: tag.otherInformation.dropFirst().first
+      ),
+      article.isArticle
+    else { return nil }
+    if let kindTag = event.tags.first(where: { $0.id == "k" })?.otherInformation.first,
+      Int(kindTag) != article.kind
+    {
+      return nil
+    }
+    return article
   }
 
   /// The reposted note as a reference with the repost's relay hints, to be

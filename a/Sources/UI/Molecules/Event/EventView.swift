@@ -23,6 +23,8 @@ struct EventViewModel: Identifiable, Hashable {
   let profileAvatarURL: URL?
   let repost: FeedRepost?
   let unresolvedRepostReference: NostrEventReference?
+  /// A kind 16 repost of a long-form article: the row shows the article card.
+  let repostedArticle: NostrAddressReference?
   let threadTarget: ThreadTarget
   /// Set only for rows that show it, the feed and profile lists; thread
   /// screens already show the conversation itself.
@@ -84,6 +86,7 @@ struct EventViewModel: Identifiable, Hashable {
     profileAvatarURL: URL? = nil,
     repost: FeedRepost? = nil,
     unresolvedRepostReference: NostrEventReference? = nil,
+    repostedArticle: NostrAddressReference? = nil,
     threadTarget: ThreadTarget? = nil,
     replyContext: ThreadReplyContext? = nil,
     typedContent: LookupOnlyEvent.Content? = nil
@@ -100,6 +103,7 @@ struct EventViewModel: Identifiable, Hashable {
     self.profileAvatarURL = profileAvatarURL
     self.repost = repost
     self.unresolvedRepostReference = unresolvedRepostReference
+    self.repostedArticle = repostedArticle
     self.typedContent = typedContent
     let reference = ThreadReference.event(
       id: id,
@@ -123,6 +127,7 @@ struct EventViewModel: Identifiable, Hashable {
       sensitiveContentReason: feedItem.sensitiveContentReason,
       repost: feedItem.repost,
       unresolvedRepostReference: feedItem.unresolvedRepostReference,
+      repostedArticle: feedItem.repostedArticle,
       threadTarget: feedItem.nativeThreadTarget,
       replyContext: ThreadReplyContext(feedItem: feedItem),
       typedContent: feedItem.typedContent
@@ -502,12 +507,15 @@ private struct EventPublicationTimeView: View {
 private struct RepostOverflowMenu<OriginalActions: View>: View {
   let repost: FeedRepost
   let original: NostrEventReference
+  /// Set for a reposted article, which opens and links by its address.
+  var article: NostrAddressReference? = nil
   let hasOriginalActions: Bool
   let onDelete: ((NostrEventReference) -> Void)?
   @ViewBuilder let originalActions: () -> OriginalActions
 
   @EnvironmentObject private var navigation: AppNavigation
   @EnvironmentObject private var contentSafety: ContentSafetyStore
+  @Environment(\.openURL) private var openURL
 
   var body: some View {
     Menu {
@@ -517,25 +525,46 @@ private struct RepostOverflowMenu<OriginalActions: View>: View {
         Label("Copy Repost Link", systemImage: "link")
       }
 
-      Menu {
-        Button {
-          navigation.push(.event(reference: original))
-        } label: {
-          Label("Open Original", systemImage: "arrow.up.right.square")
-        }
+      if let article {
+        Menu {
+          if let url = article.webURL {
+            Button {
+              openURL(url)
+            } label: {
+              Label("Read Article", systemImage: "arrow.up.right.square")
+            }
+          }
 
-        Button {
-          copyLink(to: original)
+          Button {
+            UIPasteboard.general.string = "nostr:\(article.encoded)"
+            EfimerousManager.shared.showMessage("Copied")
+          } label: {
+            Label("Copy Article Link", systemImage: "link")
+          }
         } label: {
-          Label("Copy Original Link", systemImage: "link")
+          Label("Original Article", systemImage: "doc.richtext")
         }
+      } else {
+        Menu {
+          Button {
+            navigation.push(.event(reference: original))
+          } label: {
+            Label("Open Original", systemImage: "arrow.up.right.square")
+          }
 
-        if hasOriginalActions {
-          Divider()
-          originalActions()
+          Button {
+            copyLink(to: original)
+          } label: {
+            Label("Copy Original Link", systemImage: "link")
+          }
+
+          if hasOriginalActions {
+            Divider()
+            originalActions()
+          }
+        } label: {
+          Label("Original Post", systemImage: "doc.text")
         }
-      } label: {
-        Label("Original Post", systemImage: "doc.text")
       }
 
       Button {
@@ -617,7 +646,7 @@ private struct EventCardSurface<HeaderAccessory: View, ActionsMenu: View, Conten
   var body: some View {
     VStack(alignment: .leading, spacing: 6) {
       repostLegend
-      if event.unresolvedRepostReference != nil {
+      if event.unresolvedRepostReference != nil || event.repostedArticle != nil {
         content()
       } else if let replyParent {
         replyConversation(with: replyParent)
@@ -1437,6 +1466,8 @@ struct FeedEventView: View, Equatable {
           onResolvedRepost?(item)
         }
       )
+    } else if let article = event.repostedArticle {
+      ArticleReferencePreview(reference: article)
     } else {
       switch contentPresentationDecision {
       case .display:
@@ -1740,7 +1771,9 @@ struct FeedEventView: View, Equatable {
       RepostOverflowMenu(
         repost: repost,
         original: event.originalReference,
-        hasOriginalActions: event.unresolvedRepostReference == nil && contentPresentationDecision == .display,
+        article: event.repostedArticle,
+        hasOriginalActions: event.unresolvedRepostReference == nil && event.repostedArticle == nil
+          && contentPresentationDecision == .display,
         onDelete: keyManager.canSignWithSelectedIdentity && NIP09.canDelete(repost.reference, as: selectedPublicKeyHex)
           ? { deletionTarget = $0 } : nil
       ) {
@@ -7171,7 +7204,7 @@ final class EventRenderCache: @unchecked Sendable {
   /// list's prefetch window, which stays well under the cache's count limit.
   func prerender(_ events: [EventViewModel]) {
     let inputs = events.filter { event in
-      guard event.unresolvedRepostReference == nil else { return false }
+      guard event.unresolvedRepostReference == nil, event.repostedArticle == nil else { return false }
       switch event.typedContent {
       case .voiceMessage, .picture: return false
       case .poll, nil: return true
@@ -7186,8 +7219,11 @@ final class EventRenderCache: @unchecked Sendable {
   }
 
   func rendered(for event: EventViewModel) -> EventPresentationModel {
-    // An unresolved repost shares the original's ID and has no original content yet.
-    guard event.unresolvedRepostReference == nil else { return Self.emptyPresentation }
+    // An unresolved repost shares the original's ID and has no original content yet;
+    // an article repost shows the article card, not note content.
+    guard event.unresolvedRepostReference == nil, event.repostedArticle == nil else {
+      return Self.emptyPresentation
+    }
     switch event.typedContent {
     case .voiceMessage:
       return Self.emptyPresentation
