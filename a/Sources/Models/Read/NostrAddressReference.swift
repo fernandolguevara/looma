@@ -121,6 +121,47 @@ struct NostrAddressReference: Hashable, Sendable, Identifiable {
     guard url.scheme?.lowercased() == "nostr" else { return nil }
     self.init(rawValue: url.absoluteString)
   }
+
+  /// The address an `a` tag names: its `kind:pubkey:d` coordinate and an
+  /// optional relay hint, encoded as the `naddr` other clients would link.
+  /// Nil when the coordinate is malformed or names a kind that is neither
+  /// replaceable nor addressable.
+  init?(coordinate: String, relayHint: String? = nil) {
+    let parts = coordinate.split(separator: ":", maxSplits: 2, omittingEmptySubsequences: false)
+    guard parts.count == 3,
+      let kind = Int(parts[0]), kind >= 0, kind <= Int(UInt32.max),
+      let publicKeyBytes = hex_decode(String(parts[1])), publicKeyBytes.count == 32
+    else { return nil }
+
+    let identifier = String(parts[2])
+    let identifierBytes = Array(identifier.utf8)
+    guard identifierBytes.count <= 255 else { return nil }
+
+    let relayHints = [relayHint?.trimmingCharacters(in: .whitespacesAndNewlines)]
+      .compactMap { $0 }
+      .filter { !$0.isEmpty && $0.utf8.count <= 255 }
+
+    var tlv: [UInt8] = [0, UInt8(identifierBytes.count)] + identifierBytes
+    for relay in relayHints {
+      let relayBytes = Array(relay.utf8)
+      tlv.append(contentsOf: [1, UInt8(relayBytes.count)] + relayBytes)
+    }
+    tlv.append(contentsOf: [2, 32] + publicKeyBytes)
+    let value = UInt32(kind)
+    tlv.append(contentsOf: [
+      3, 4,
+      UInt8((value >> 24) & 0xff), UInt8((value >> 16) & 0xff),
+      UInt8((value >> 8) & 0xff), UInt8(value & 0xff),
+    ])
+    guard let encoded = try? NIP19Codec.encode(.address, bytes: tlv) else { return nil }
+
+    self.kind = kind
+    self.publicKey = hex_encode(Data(publicKeyBytes))
+    self.identifier = identifier
+    self.relayHints = relayHints
+    self.encoded = encoded
+    guard isAddressableKind else { return nil }
+  }
 }
 
 struct NostrAddressLinkMatch {

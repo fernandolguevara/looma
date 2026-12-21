@@ -32,6 +32,113 @@ final class FeedStoreReaderTests: XCTestCase {
     try XCTUnwrap(privkey_to_pubkey(privkey: privateKey))
   }
 
+  // The tags of a kind 16 article repost seen on relays (nevent for
+  // 170a9243…1b49): `e` with relay and author, `p`, `k` 30023, `a` with relay.
+  private let articleAuthor = "75d737c3472471029c44876b330d2284288a42779b591a2ed4daa1c6c07efaf7"
+  private let articleVersionID = "8a00fab8c48dcad4ad5d915dd9b22efae55ec9912728913fa66bfd0f797d3b79"
+  private let articleIdentifier = "white-noise-is-on-your-desktop-and-every-chat-is-going-quantum-safe"
+  private var articleCoordinate: String { "30023:\(articleAuthor):\(articleIdentifier)" }
+
+  func testAnArticleRepostShowsTheArticleUnderTheReposter() throws {
+    let repost = try event(bob, kind: 16, tags: [
+      EventTag(id: "e", otherInformation: articleVersionID, "wss://nos.lol/", articleAuthor),
+      EventTag(id: "p", otherInformation: articleAuthor),
+      EventTag(id: "k", otherInformation: "30023"),
+      EventTag(id: "a", otherInformation: articleCoordinate, "wss://nos.lol/"),
+    ], at: 120)
+
+    let row = try XCTUnwrap(FeedItem(networkEvent: repost))
+    let article = try XCTUnwrap(row.repostedArticle)
+    XCTAssertEqual(article.coordinate, articleCoordinate)
+    XCTAssertEqual(article.relayHints, ["wss://nos.lol/"])
+    XCTAssertTrue(article.isArticle)
+    XCTAssertEqual(NostrAddressReference(rawValue: article.encoded), article, "The naddr round-trips")
+    XCTAssertEqual(row.id, repost.id)
+    XCTAssertEqual(row.eventId, articleVersionID)
+    XCTAssertEqual(row.pubkey, articleAuthor)
+    XCTAssertEqual(row.kind, 30023)
+    XCTAssertEqual(row.repost?.publicKey, repost.publicKey)
+    XCTAssertEqual(row.repost?.kind, 16)
+    XCTAssertEqual(row.actorPublicKey, repost.publicKey)
+    XCTAssertNil(row.unresolvedRepostReference, "The row does not wait for a note lookup")
+    XCTAssertNil(row.standaloneNoteItem)
+    XCTAssertNil(ThreadReplyContext(feedItem: row))
+    XCTAssertTrue(row.isEligibleForFeed)
+    XCTAssertEqual(EventViewModel(feedItem: row).repostedArticle, article)
+  }
+
+  func testAnArticleRepostWithOnlyAnAddressIsReadFromTheStore() async throws {
+    let store = try NostrEventStore(writer: DatabaseQueue())
+    let repost = try event(bob, kind: 16, tags: [
+      EventTag(id: "a", otherInformation: articleCoordinate),
+      EventTag(id: "p", otherInformation: articleAuthor),
+    ], at: 120)
+    try await store.insert([repost])
+
+    let row = try XCTUnwrap(FeedStoreReader.items(ids: [repost.id], store: store).first)
+    XCTAssertEqual(row.repostedArticle?.coordinate, articleCoordinate)
+    XCTAssertEqual(row.repostedArticle?.relayHints, [])
+    XCTAssertEqual(row.eventId, articleCoordinate)
+    XCTAssertEqual(row.pubkey, articleAuthor)
+    XCTAssertEqual(row.repost?.publicKey, repost.publicKey)
+
+    let crew = FeedStoreReader.items(
+      scope: .crew(pubkeys: [articleAuthor]), through: Date(timeIntervalSince1970: 1_000),
+      limit: 10, store: store
+    )
+    XCTAssertEqual(crew.map(\.id), [repost.id])
+  }
+
+  func testOnlyAWellFormedArticleAddressMakesAnArticleRepost() throws {
+    let noteID = String(repeating: "c", count: 64)
+    func repost(kind: Int = 16, _ tags: [EventTag]) throws -> FeedItem? {
+      FeedItem(networkEvent: try event(bob, kind: kind, tags: tags, at: 120))
+    }
+
+    XCTAssertNil(try repost([EventTag(id: "a", otherInformation: "30023:not-a-key:\(articleIdentifier)")]))
+    XCTAssertNil(try repost([EventTag(id: "a", otherInformation: "30023:\(articleAuthor)")]))
+    XCTAssertNil(try repost([EventTag(id: "a", otherInformation: "30311:\(articleAuthor):live")]))
+    XCTAssertNil(try repost(kind: 6, [EventTag(id: "a", otherInformation: articleCoordinate)]))
+
+    let liveEvent = try XCTUnwrap(try repost([
+      EventTag(id: "e", otherInformation: noteID),
+      EventTag(id: "a", otherInformation: "30311:\(articleAuthor):live"),
+    ]))
+    XCTAssertNil(liveEvent.repostedArticle)
+    XCTAssertEqual(liveEvent.unresolvedRepostReference?.id, noteID)
+
+    let mismatchedKind = try XCTUnwrap(try repost([
+      EventTag(id: "e", otherInformation: noteID),
+      EventTag(id: "k", otherInformation: "1"),
+      EventTag(id: "a", otherInformation: articleCoordinate),
+    ]))
+    XCTAssertNil(mismatchedKind.repostedArticle)
+    XCTAssertEqual(mismatchedKind.unresolvedRepostReference?.kind, 1)
+  }
+
+  func testNoteRepostsDoNotBecomeArticleRows() throws {
+    let note = try event(alice, kind: 1, content: "alice", at: 100)
+    let kind6 = try event(carol, kind: 6, tags: [
+      EventTag(id: "e", otherInformation: note.id),
+      EventTag(id: "p", otherInformation: note.publicKey),
+    ], at: 120)
+    let kind16 = try event(carol, kind: 16, tags: [
+      EventTag(id: "e", otherInformation: note.id),
+      EventTag(id: "p", otherInformation: note.publicKey),
+      EventTag(id: "k", otherInformation: "1"),
+    ], at: 130)
+
+    for wrapper in [kind6, kind16] {
+      let row = try XCTUnwrap(FeedItem(repostEvent: wrapper, originalEvent: note))
+      XCTAssertNil(row.repostedArticle)
+      XCTAssertNil(row.unresolvedRepostReference)
+      XCTAssertEqual(row.content, "alice")
+      XCTAssertEqual(row.kind, 1)
+      XCTAssertEqual(row.eventId, note.id)
+      XCTAssertNil(try XCTUnwrap(FeedItem(networkEvent: wrapper)).repostedArticle)
+    }
+  }
+
   func testCrewPagesHoldItsAuthorsAndRepostsOfThem() async throws {
     let store = try NostrEventStore(writer: DatabaseQueue())
     let aliceNote = try event(alice, kind: 1, content: "alice", at: 100)
