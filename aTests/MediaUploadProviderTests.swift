@@ -105,6 +105,15 @@ final class MediaUploadProviderTests: XCTestCase {
 
   func testComposerEmptyRelaySelectionDoesNotFallBackToActiveRelays() {
     XCTAssertTrue(ComposerRelaySelection.urls(from: []).isEmpty)
+    let write = "wss://write.example"
+    let read = "wss://read.example"
+    let available = [write, read]
+    XCTAssertEqual(ComposerRelaySelection.addresses(available: available, write: [write], selection: nil), [write])
+    XCTAssertTrue(ComposerRelaySelection.addresses(available: available, write: [write], selection: []).isEmpty)
+    XCTAssertEqual(
+      ComposerRelaySelection.addresses(available: available, write: [write], selection: [read, "wss://removed.example"]),
+      [read]
+    )
 
     let selected = ComposerRelaySelection.urls(
       from: ["wss://relay.example.com", "wss://relay.second.example"]

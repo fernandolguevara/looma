@@ -4,8 +4,71 @@ import Foundation
 import NostrKit
 import SwiftData
 
+enum NIP40 {
+  private struct RelayInformation: Decodable {
+    let supported_nips: [Int]
+  }
+
+  private static func timestamp(_ value: String?) -> Int64? {
+    guard let value, value.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+    return Int64(value)
+  }
+
+  static func timestamp(of event: Event) -> Int64? {
+    event.tags.lazy.filter { $0.id == "expiration" }
+      .compactMap { timestamp($0.otherInformation.first) }.min()
+  }
+
+  static func expiration(in tags: [NostrTag]) -> Date? {
+    date(tags.lazy.filter { $0.id == "expiration" }
+      .compactMap { timestamp($0.values.first) }.min())
+  }
+
+  static func expiration(of event: Event) -> Date? {
+    date(timestamp(of: event))
+  }
+
+  private static func date(_ timestamp: Int64?) -> Date? {
+    timestamp.map { min(Date(timeIntervalSince1970: TimeInterval($0)), .distantFuture) }
+  }
+
+  static func hasExpired(_ date: Date?, now: Date = Date()) -> Bool {
+    date.map { $0 <= now } ?? false
+  }
+
+  static func waitUntilExpiration(_ date: Date) async throws {
+    var remaining = date.timeIntervalSinceNow
+    while remaining > 0 {
+      try await Task.sleep(for: .seconds(min(remaining, 86_400)))
+      remaining = date.timeIntervalSinceNow
+    }
+    try Task.checkCancellation()
+  }
+
+  static func relaySupportsExpiration(_ relayURL: URL) async -> Bool {
+    guard var components = URLComponents(url: relayURL, resolvingAgainstBaseURL: false),
+      components.scheme?.lowercased() == "wss"
+    else { return false }
+    components.scheme = "https"
+    guard let url = components.url else { return false }
+    var request = URLRequest(url: url, timeoutInterval: 4)
+    request.setValue("application/nostr+json", forHTTPHeaderField: "Accept")
+    guard let (data, response) = try? await URLSession.shared.data(for: request),
+      (response as? HTTPURLResponse)?.statusCode == 200,
+      let information = try? JSONDecoder().decode(RelayInformation.self, from: data)
+    else { return false }
+    return information.supported_nips.contains(40)
+  }
+}
+
 enum TextNoteFeedPolicy {
   static let maximumFutureSkew: TimeInterval = 5 * 60
+  static let typedPostKinds = LookupOnlyEventKind.all
+  static let originalPostKinds = [1] + typedPostKinds
+  static let eventKinds: [EventKind] = [.textNote] + (NIP18.repostKinds + typedPostKinds).map(EventKind.custom)
+  static let rawEventKinds = eventKinds.map(\.integerValue)
+  static let homeEventKinds = eventKinds.filter { $0.integerValue != LookupOnlyEventKind.voiceReply }
+  static let homeRawEventKinds = homeEventKinds.map(\.integerValue)
 
   private static let technicalRosterHeader = "channel:__roster"
   private static let minimumTechnicalRosterPayloadLength = 128
@@ -455,6 +518,10 @@ enum FeedScope: Hashable, Sendable {
     TextNoteFeedPolicy.accepts(content: item.content)
       && (includesReplies || item.repost != nil || !item.isReply)
   }
+
+  func shows(_ item: FeedItem) -> Bool {
+    accepts(item) && textNoteFeedScope.matches(item)
+  }
 }
 
 struct FeedCursor: Hashable, Sendable {
@@ -477,6 +544,7 @@ struct FeedPage<Item: Sendable>: Sendable {
   let items: [Item]
   let cursor: FeedCursor?
   let exhausted: Bool
+  var hasUnansweredSources = false
 }
 
 struct NostrEventReference: Hashable, Sendable, Identifiable {
@@ -484,6 +552,8 @@ struct NostrEventReference: Hashable, Sendable, Identifiable {
   let relayHints: [String]
   let kind: Int?
   let publicKey: String?
+
+  var isRepost: Bool { kind.map(NIP18.repostKinds.contains) == true }
 
   init(
     id: String,
@@ -536,6 +606,15 @@ struct NostrEventReference: Hashable, Sendable, Identifiable {
     }
 
     self.init(rawValue: "nostr:\(token)")
+  }
+
+  /// Event kinds asked of relays when resolving a note or NIP-22 comment by id.
+  var lookupTextNoteKinds: [EventKind] {
+    switch kind {
+    case 1: return [.textNote]
+    case 1111: return [.custom(1111)]
+    default: return [.textNote, .custom(1111)]
+    }
   }
 
   var canonicalLink: String {
@@ -747,6 +826,20 @@ struct FeedItem: Identifiable, Hashable, Sendable {
   let sensitiveContentReason: String
   let repost: FeedRepost?
   let unresolvedRepostReference: NostrEventReference?
+  let typedContent: LookupOnlyEvent.Content?
+  let nativeThreadTarget: ThreadTarget?
+  let nativeReplyContext: ThreadReplyContext?
+
+  var kind: Int { typedContent?.eventKind ?? unresolvedRepostReference?.kind ?? nativeThreadTarget?.focused.nostrKind ?? 1 }
+
+  var poll: NostrPoll? { typedContent?.poll }
+  var expiresAt: Date? {
+    let originalExpiration = NIP40.expiration(in: tags)
+    if let repostExpiration = repost?.expiresAt {
+      return min(originalExpiration ?? repostExpiration, repostExpiration)
+    }
+    return originalExpiration
+  }
 
   var actorPublicKey: String {
     repost?.publicKey ?? pubkey
@@ -759,7 +852,7 @@ struct FeedItem: Identifiable, Hashable, Sendable {
 
   var isReply: Bool {
     guard repost == nil else { return false }
-    return replyTo?.isEmpty == false || rootEventId?.isEmpty == false
+    return nativeReplyContext != nil || replyTo?.isEmpty == false || rootEventId?.isEmpty == false
   }
 
   init(
@@ -777,7 +870,11 @@ struct FeedItem: Identifiable, Hashable, Sendable {
     isSensitiveContent: Bool,
     sensitiveContentReason: String,
     repost: FeedRepost? = nil,
-    unresolvedRepostReference: NostrEventReference? = nil
+    unresolvedRepostReference: NostrEventReference? = nil,
+    poll: NostrPoll? = nil,
+    typedContent: LookupOnlyEvent.Content? = nil,
+    nativeThreadTarget: ThreadTarget? = nil,
+    nativeReplyContext: ThreadReplyContext? = nil
   ) {
     self.id = id
     self.eventId = eventId ?? id
@@ -795,6 +892,9 @@ struct FeedItem: Identifiable, Hashable, Sendable {
     self.sensitiveContentReason = sensitiveContentReason
     self.repost = repost
     self.unresolvedRepostReference = unresolvedRepostReference
+    self.typedContent = typedContent ?? poll.map(LookupOnlyEvent.Content.poll)
+    self.nativeThreadTarget = nativeThreadTarget
+    self.nativeReplyContext = nativeReplyContext
   }
 
   init(event: Event) {
@@ -832,39 +932,59 @@ struct FeedItem: Identifiable, Hashable, Sendable {
   }
 
   init?(networkEvent event: Event, includeReplies: Bool = false) {
+    guard !NIP40.hasExpired(NIP40.expiration(of: event)) else { return nil }
     switch event.kind {
     case .textNote:
       guard TextNoteFeedPolicy.accepts(content: event.content) else { return nil }
       self.init(textNoteEvent: event)
       guard includeReplies || isEligibleForFeed else { return nil }
-    case .custom(let kind) where kind == 6:
-      if let originalEvent = NIP18.embeddedTextNoteEvent(from: event) {
-        guard TextNoteFeedPolicy.accepts(content: originalEvent.content) else { return nil }
-        self.init(repostEvent: event, originalEvent: originalEvent)
-      } else {
-        guard let reference = NIP18.repostOriginalReference(from: event) else { return nil }
-        let timestamp = Int64(event.createdAt.timestamp)
-        self.init(
-          id: event.id,
-          eventId: reference.id,
-          pubkey: reference.publicKey ?? "",
-          createdAt: Date(timeIntervalSince1970: TimeInterval(timestamp)),
-          eventCreatedAt: Date(timeIntervalSince1970: TimeInterval(timestamp)),
-          createdAtTimestamp: timestamp,
-          content: "",
-          tags: [],
-          replyTo: nil,
-          rootEventId: nil,
-          hashtags: [],
-          isSensitiveContent: false,
-          sensitiveContentReason: "",
-          repost: FeedRepost(repostEvent: event),
-          unresolvedRepostReference: reference
-        )
-      }
+    case .custom(let kind) where TextNoteFeedPolicy.typedPostKinds.contains(kind):
+      guard TextNoteFeedPolicy.accepts(content: event.content),
+        let thread = ThreadItem(event: event), let typedContent = thread.typedContent
+      else { return nil }
+      let timestamp = Int64(event.createdAt.timestamp)
+      self.init(
+        id: event.id, pubkey: event.publicKey,
+        createdAt: Date(timeIntervalSince1970: TimeInterval(timestamp)), createdAtTimestamp: timestamp,
+        content: event.content, tags: thread.tags,
+        replyTo: thread.parent?.eventID, rootEventId: thread.isRoot ? nil : thread.root.eventID,
+        hashtags: Self.hashtags(from: thread.tags), isSensitiveContent: thread.isSensitiveContent,
+        sensitiveContentReason: thread.sensitiveContentReason, typedContent: typedContent,
+        nativeThreadTarget: thread.target, nativeReplyContext: ThreadReplyContext(threadItem: thread)
+      )
+      guard includeReplies || isEligibleForFeed else { return nil }
+    case .custom(let kind) where NIP18.repostKinds.contains(kind):
+      self.init(repostEvent: event, originalEvent: NIP18.embeddedRepostEvent(from: event))
     default:
       return nil
     }
+  }
+
+  /// A NIP-22 comment (`kind: 1111`) resolved when an `nevent` or `note`
+  /// reference points directly to it. Comments remain outside timeline feeds.
+  init?(commentEvent event: Event) {
+    guard event.kind.integerValue == 1111,
+      !NIP40.hasExpired(NIP40.expiration(of: event)),
+      TextNoteFeedPolicy.accepts(content: event.content),
+      let thread = ThreadItem(event: event)
+    else { return nil }
+    let timestamp = Int64(event.createdAt.timestamp)
+    let date = Date(timeIntervalSince1970: TimeInterval(timestamp))
+    self.init(
+      id: event.id,
+      pubkey: event.publicKey,
+      createdAt: date,
+      createdAtTimestamp: timestamp,
+      content: event.content,
+      tags: thread.tags,
+      replyTo: thread.parent?.eventID,
+      rootEventId: thread.isRoot ? nil : thread.root.eventID,
+      hashtags: Self.hashtags(from: thread.tags),
+      isSensitiveContent: thread.isSensitiveContent,
+      sensitiveContentReason: thread.sensitiveContentReason,
+      nativeThreadTarget: thread.target,
+      nativeReplyContext: ThreadReplyContext(threadItem: thread)
+    )
   }
 
   /// This repost row with its note in place of the unresolved reference:
@@ -873,6 +993,8 @@ struct FeedItem: Identifiable, Hashable, Sendable {
   func resolvingRepost(with original: FeedItem) -> FeedItem? {
     guard let repost,
       unresolvedRepostReference?.id == original.eventId,
+      unresolvedRepostReference?.kind == original.kind,
+      unresolvedRepostReference?.publicKey == nil || unresolvedRepostReference?.publicKey == original.pubkey,
       original.repost == nil
     else {
       return nil
@@ -891,7 +1013,10 @@ struct FeedItem: Identifiable, Hashable, Sendable {
       hashtags: original.hashtags,
       isSensitiveContent: original.isSensitiveContent,
       sensitiveContentReason: original.sensitiveContentReason,
-      repost: repost
+      repost: repost,
+      typedContent: original.typedContent,
+      nativeThreadTarget: original.nativeThreadTarget,
+      nativeReplyContext: original.nativeReplyContext
     )
   }
 
@@ -899,7 +1024,7 @@ struct FeedItem: Identifiable, Hashable, Sendable {
   /// without repost wrapper metadata, so reply-parent and quote cards can reuse
   /// notes already visible in the same feed or profile.
   var standaloneNoteItem: FeedItem? {
-    guard unresolvedRepostReference == nil else { return nil }
+    guard typedContent == nil, unresolvedRepostReference == nil else { return nil }
     if repost == nil { return self }
     return FeedItem(
       id: eventId,
@@ -918,25 +1043,28 @@ struct FeedItem: Identifiable, Hashable, Sendable {
     )
   }
 
-  init(repostEvent: Event, originalEvent: Event) {
-    let originalItem = FeedItem(textNoteEvent: originalEvent)
+  init?(repostEvent: Event, originalEvent: Event?) {
+    guard !NIP40.hasExpired(NIP40.expiration(of: repostEvent)) else { return nil }
     let timestamp = Int64(repostEvent.createdAt.timestamp)
-    self.init(
-      id: repostEvent.id,
-      eventId: originalItem.eventId,
-      pubkey: originalItem.pubkey,
-      createdAt: Date(timeIntervalSince1970: TimeInterval(timestamp)),
-      eventCreatedAt: originalItem.eventCreatedAt,
-      createdAtTimestamp: timestamp,
-      content: originalItem.content,
-      tags: originalItem.tags,
-      replyTo: originalItem.replyTo,
-      rootEventId: originalItem.rootEventId,
-      hashtags: originalItem.hashtags,
-      isSensitiveContent: originalItem.isSensitiveContent,
-      sensitiveContentReason: originalItem.sensitiveContentReason,
-      repost: FeedRepost(repostEvent: repostEvent)
+    let date = Date(timeIntervalSince1970: TimeInterval(timestamp))
+    guard let reference = NIP18.repostOriginalReference(from: repostEvent, original: originalEvent) else { return nil }
+    let unresolved = FeedItem(
+      id: repostEvent.id, eventId: reference.id, pubkey: reference.publicKey ?? "",
+      createdAt: date, eventCreatedAt: date, createdAtTimestamp: timestamp,
+      content: "", tags: [], replyTo: nil, rootEventId: nil, hashtags: [],
+      isSensitiveContent: false, sensitiveContentReason: "",
+      repost: FeedRepost(repostEvent: repostEvent, originalReference: reference),
+      unresolvedRepostReference: reference
     )
+    guard let originalEvent else {
+      self = unresolved
+      return
+    }
+    guard TextNoteFeedPolicy.originalPostKinds.contains(originalEvent.kind.integerValue),
+      let original = FeedItem(networkEvent: originalEvent, includeReplies: true),
+      let row = unresolved.resolvingRepost(with: original)
+    else { return nil }
+    self = row
   }
 
   var sensitiveContentLabel: String {
@@ -971,23 +1099,39 @@ struct FeedItem: Identifiable, Hashable, Sendable {
 struct FeedRepost: Hashable, Sendable {
   let eventId: String
   let publicKey: String
+  let kind: Int
   let createdAt: Date
   let createdAtTimestamp: Int64
+  let originalReference: NostrEventReference?
+  let expiresAt: Date?
 
-  init(eventId: String, publicKey: String, createdAt: Date, createdAtTimestamp: Int64) {
-    self.eventId = eventId
-    self.publicKey = publicKey
-    self.createdAt = createdAt
-    self.createdAtTimestamp = createdAtTimestamp
+  var reference: NostrEventReference {
+    NostrEventReference(id: eventId, kind: kind, publicKey: publicKey)
   }
 
-  init(repostEvent event: Event) {
+  init(
+    eventId: String, publicKey: String, createdAt: Date, createdAtTimestamp: Int64,
+    kind: Int = 6, originalReference: NostrEventReference? = nil, expiresAt: Date? = nil
+  ) {
+    self.eventId = eventId
+    self.publicKey = publicKey
+    self.kind = kind
+    self.createdAt = createdAt
+    self.createdAtTimestamp = createdAtTimestamp
+    self.originalReference = originalReference
+    self.expiresAt = expiresAt
+  }
+
+  init(repostEvent event: Event, originalReference: NostrEventReference) {
     let timestamp = Int64(event.createdAt.timestamp)
     self.init(
       eventId: event.id,
       publicKey: event.publicKey,
       createdAt: Date(timeIntervalSince1970: TimeInterval(timestamp)),
-      createdAtTimestamp: timestamp
+      createdAtTimestamp: timestamp,
+      kind: event.kind.integerValue,
+      originalReference: originalReference,
+      expiresAt: NIP40.expiration(of: event)
     )
   }
 }
@@ -1045,6 +1189,8 @@ extension NIP10 {
 }
 
 extension NIP18 {
+  static let repostKinds = [6, 16]
+
   /// The note a repost points at, from its first `e` tag.
   static func repostTargetEventID(from event: Event) -> String? {
     event.tags.first { $0.id.lowercased() == "e" }?.otherInformation.first
@@ -1057,14 +1203,15 @@ extension NIP18 {
 
   /// The reposted note as a reference with the repost's relay hints, to be
   /// looked up when the repost does not embed it.
-  static func repostOriginalReference(from event: Event) -> NostrEventReference? {
+  static func repostOriginalReference(from event: Event, original: Event? = nil) -> NostrEventReference? {
+    guard let kind = originalKind(of: event, embeddedKind: original?.kind.integerValue) else { return nil }
     guard let eventID = repostTargetEventID(from: event),
-      let publicKey = repostTargetPublicKey(from: event),
-      !eventID.isEmpty,
-      !publicKey.isEmpty
+      !eventID.isEmpty
     else {
       return nil
     }
+    let publicKey = repostTargetPublicKey(from: event)?.lowercased() ?? original?.publicKey.lowercased()
+    guard publicKey?.isEmpty == false else { return nil }
 
     let relayHints = event.tags
       .filter { $0.id.lowercased() == "e" && $0.otherInformation.first == eventID }
@@ -1078,24 +1225,50 @@ extension NIP18 {
     return NostrEventReference(
       id: eventID,
       relayHints: relayHints,
-      kind: 1,
+      kind: kind,
       publicKey: publicKey
     )
+  }
+
+  static func originalKind(of event: Event, embeddedKind: Int? = nil) -> Int? {
+    switch event.kind.integerValue {
+    case 6:
+      return 1
+    case 16:
+      let kindTag = event.tags.first { $0.id == "k" }
+      let kind = if let kindTag { kindTag.otherInformation.first.flatMap(Int.init) } else { embeddedKind }
+      guard let kind, TextNoteFeedPolicy.typedPostKinds.contains(kind) else { return nil }
+      return kind
+    default:
+      return nil
+    }
   }
 
   /// The note a repost embeds, only when its id and signature verify. The
   /// reposter writes the content, so an unverified copy could put any words
   /// in the original author's name; without it the repost stays a reference
   /// and the note is looked up like any other.
-  static func embeddedTextNoteEvent(from repostEvent: Event) -> Event? {
-    guard let data = repostEvent.content.data(using: .utf8),
+  static func embeddedRepostEvent(from repostEvent: Event) -> Event? {
+    guard !repostEvent.content.isEmpty, let data = repostEvent.content.data(using: .utf8),
       let event = try? JSONDecoder().decode(Event.self, from: data),
-      event.kind == .textNote,
+      originalKind(of: repostEvent, embeddedKind: event.kind.integerValue) == event.kind.integerValue,
+      event.id == repostTargetEventID(from: repostEvent),
+      repostTargetPublicKey(from: repostEvent).map({ $0.lowercased() == event.publicKey.lowercased() }) ?? true,
+      !event.tags.contains(where: { $0.id == "-" }),
       NostrEventVerifier.shared.isValid(event)
     else {
       return nil
     }
 
     return event
+  }
+
+  static func recoveredOriginal(from repost: Event, matching reference: NostrEventReference) -> Event? {
+    guard repostKinds.contains(repost.kind.integerValue),
+      repostTargetEventID(from: repost) == reference.id,
+      let original = embeddedRepostEvent(from: repost),
+      EmbeddedEventLookup.matches(original, reference)
+    else { return nil }
+    return original
   }
 }

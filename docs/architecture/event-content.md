@@ -23,11 +23,7 @@ for a user-initiated YouTube player.
 ## Current guarantees
 
 - Distinct `note` and `nevent` references are preserved in source order.
-- A quoted or answered note is looked up by id: the cache, this device's
-  relays, then the reference's relay hints and its author's write relays, as
-  the thread screen does. A lookup by id returns the note whether or not it is
-  a reply; hiding replies is a feed rule and never applies to a lookup. A note
-  found outside this device's relays is remembered for the session.
+- A quoted or answered note (or referenced NIP-22 `kind: 1111` comment) is looked up by id: the device cache and this device's connected relays, then the public cache (`wss://cache2.primal.net/v1`), then the reference's relay hints and its author's write relays, as the thread screen does. A lookup by id returns the note whether or not it is a reply; hiding replies is a feed rule and never applies to a lookup, while `kind: 1111` comments remain excluded from timeline feeds and preserve their NIP-22 kind and thread target. A note found outside this device's relays is remembered for the session.
 - Distinct `naddr` references to NIP-23 articles (kind 30023) become article
   cards, after the event cards and in source order.
 - Any other `naddr` of a replaceable or addressable kind (10000-19999,
@@ -48,6 +44,9 @@ for a user-initiated YouTube player.
 - Only tokens represented by a card are removed from visible text.
 - YouTube watch, short, live, embed, `youtu.be` and YouTube Music links use one
   validated model. A web player is not created before the user taps Play.
+- If a post contains both YouTube and a direct video file, a permanent local
+  playback failure replaces the file's preview with a link to the file.
+  Playable files and temporary failures keep their normal controls.
 - Unknown links remain ordinary links or use the generic link-preview path.
 - Sensitive-content and attachment-loading policies still apply at rendering.
 
@@ -58,7 +57,7 @@ relays or SwiftData. Nothing here changes which events are requested, stored or
 parsed. Attachment-loading and sensitive-content policies decide whether media
 is created at all; the caches below only make a created view cheaper.
 
-- **Still images** go through `EventStillImage`. A picture already decoded in
+- **Still images** go through `EventImageAttachment`. A picture already decoded in
   Kingfisher's memory cache (same URL, `EventStillImageLoader.processor`) is
   drawn on the first frame. `KFImage` alone draws one empty frame before it
   starts loading, which showed as the skeleton flashing whenever a row was
@@ -70,7 +69,8 @@ is created at all; the caches below only make a created view cheaper.
   covers the frame and the overflow is cropped (`coveringMediaFrame`), never
   letterboxed: bars would read as an empty skeleton. Full screen shows the whole
   picture. The skeleton behind a picture stays for the loading and blurred
-  states, where the blurred edge fades into its shimmer.
+  states, where the blurred edge fades into its shimmer. Once loaded and
+  unblurred, transparent areas show the surrounding post background.
 - **Carousels** (several images in one post) have one frame, shaped by the first
   picture. Every page covers that frame, so pages never get a frame of their own
   and no page leaves bars or a gap beside it.
@@ -109,24 +109,28 @@ Direct messages play decrypted local files and never go through this cache.
 
 ## Articles, polls, voice messages and picture posts
 
-These embeds are not notes and have no thread. They are **lookup-only**: the
-app resolves them by id (or by `naddr` coordinate) to draw a card inside the
-post that mentions them. They are never requested by feeds, profiles or
-threads, never persisted and never the focus of a thread, so none of the
-feed, persistence or thread requirements below applies to them. What does apply
-is a typed model with a parser, a renderer fallback, fixtures and tests.
+The app resolves these references by id or `naddr` coordinate. Polls,
+voice posts and picture posts also have a direct feed role. Articles are
+requested when referenced.
 
 | Embed | Kind | Model | Card |
 | --- | --- | --- | --- |
 | Article (NIP-23) | 30023 via `naddr` | `NostrAddressReference`, `NostrArticle` | `ArticleReferencePreview` |
 | Poll (NIP-88) | 1068 | `NostrPoll`, `NostrPollTally` | `NostrPollView` |
 | Voice message (NIP-A0) | 1222, 1244 | `NostrVoiceMessage` | `VoiceMessageEmbed` |
-| Picture post (NIP-68) | 20 | `NostrPicturePost` | the lookup-only card's picture content |
+| Picture post (NIP-68) | 20 | `NostrPicturePost` | `PicturePostCaption` and the note media renderer |
 
 - **Parsing** lives in `NostrAddressReference.swift` and `LookupOnlyEvents.swift`.
   `LookupOnlyEvent` is the typed result: it keeps the id, kind, author, creation
-  time and tags, and is `nil` for an event that does not parse. It never becomes
-  a `FeedItem`: `FeedItem(networkEvent:)` still takes notes and reposts only.
+  time and tags, and is `nil` for an event that does not parse.
+  `FeedItem(networkEvent:)` accepts text notes, polls, voice posts and picture
+  posts. Voice replies enter profiles and threads. Kind 6 reposts point to
+  kind 1 notes. Kind 16 reposts of supported typed posts keep the original
+  kind and author and resolve from embedded JSON, the store or a reference.
+  Repost publication puts an observed source relay for the original in the
+  `e` tag and includes the signed original when it allows embedding. A
+  protected original keeps the repost payload empty. Old cache entries can
+  acquire a source through a read by exact id before publication.
 - **Lookup** is `EmbeddedEventLookup`: one one-shot query per relay, from the
   reference's hints, the author's published write relays and this device's
   relays. A relay limit bounds how many run at once, never which are asked.
@@ -141,12 +145,24 @@ is a typed model with a parser, a renderer fallback, fixtures and tests.
   synchronous reads during layout: one `NSCache` each for articles, other
   addressable events and lookup-only events, at most 200 entries each
   (`EmbeddedEventLookup.bounded`).
-- **Quotes**: a `nevent` that names a lookup-only kind goes straight to
+- **Quotes**: a `nevent` that names a supported typed post goes straight to
   `EmbeddedEventLookup`. A `note` or a `nevent` without a kind is a note until
   no note answers, then it is tried as lookup-only. `EventReferenceLookupJob`
   runs these steps for quotes, reply parents and repost originals; cards that
   show the same reference at once share one run (`JobRunner`), and the last
   card to go away cancels it, which also stops its relay queries.
+- If a supported original is missing, references and focused threads can
+  recover it from a signed copy embedded in another repost. Lookups match
+  the original id, kind and author, use the relay read plan and store the
+  recovered event through the deletion-aware event store.
+- An exact-ID lookup may query Primal's public cache after local and configured
+  sources and before author-outbox discovery. It verifies the signature and
+  matches the ID, kind and author when known. A cache outside the configured
+  relay list requires the same approval as the rest of the external lookup.
+- NIP-40 expiration applies even when a signed copy is still recoverable. The
+  original is excluded from normal reads and a known expiration is shown as a
+  terminal state in a reference card. A new repost inherits the exact deadline
+  and is only sent to relays that advertise NIP-40 support.
 - **Not found and could not load** are different answers. A reference is
   "not found" only when every relay that was asked finished its answer (EOSE)
   without it. A relay that timed out, failed, refused (CLOSED) or could not be
@@ -164,22 +180,41 @@ is a typed model with a parser, a renderer fallback, fixtures and tests.
   grows once the lookup answers; layout never reads SwiftData to avoid that.
   A retained card keeps its resolved content when it reappears, even after
   eviction. Both paths apply current content safety and attachment settings.
-  A quoted poll or voice message follows the same safety rules as a quoted
-  note (content warnings, blocked authors, hidden events) and has no thread
-  to open, so its author line opens the author's profile.
-- **Actions on a quote**: a note quoted in a post shows its own actions under
-  it (like, comment, repost or quote, zaps received, share), and they act on
-  the quoted note, as a feed reply's parent does. One `EventActionBar` draws
-  them for both and for thread posts. Cards that only preview a note (the
-  composer, a direct message, search, a repost still loading) and quoted
-  polls, voice messages and picture posts show none.
+  A quoted poll, voice message or picture follows the same safety rules as
+  a quoted note (content warnings, blocked authors, hidden events). Its author
+  line opens the typed thread when the event has valid thread semantics.
+- **Framing and actions**: direct posts show their content inline, including
+  photos, voice messages and polls. Quote previews, article references,
+  other addressable references and web link previews keep their cards. Reposts
+  show their attribution above the original in the standard post layout. A
+  repost of a reply places the attribution above the parent and reply, with
+  the same avatar connector as a standalone reply. An explicit quote of the
+  parent keeps its card inside the reply.
+  Repost loading and error states use the same avatar and body columns.
+  A retry sits below the error message in the body column. The attribution
+  owns the overflow menu even while the original is unavailable. Its
+  repost actions target the wrapper id. The Original Post submenu opens or
+  copies the reference and offers the original's remaining actions when it
+  is loaded. Likes, comments, reposts, sharing and their counters belong to
+  the original. A feed quote keeps its card, action row and counters
+  alongside the quoting post's. The quote's overflow menu belongs to the
+  quoting post. Composer, message and search previews keep their compact
+  controls.
+- Global and My Verse offer a native avatar menu for authors the selected
+  account does not follow. Its actions are Follow and Visit profile. The
+  author name and npub open the author's profile, and the repost attribution
+  opens the reposter's profile. The focused post in the thread has the
+  direct Follow or Following button.
 - **Picture posts** are kind 20 events whose pictures are `imeta` tags. A
   picture counts when its address is http(s) and its stated `m` type, if any,
   is an image; the same address counts once, at most 20. The `title` tag and
   the content (the description) are shown above the pictures, which use the
   note media renderer (`EventPresentationModel(picturePost:tags:)`, sized by
   their `imeta` dimensions) and its loading, blur and full-screen rules. A
-  kind 20 event without a picture is unsupported.
+  kind 20 event without a picture is unsupported. A Picture post created in
+  New Post (`NIP68.picturePost`) uploads 1 to 20 images with `imeta` metadata,
+  an optional `title`, caption hashtags/mentions/quotes and optional content
+  warnings, and uses NIP-22 for comments.
 - **Articles** have no reader in the app: the card opens the article's public
   page. Only published articles get a card, never drafts.
 - **Polls** count votes the NIP-88 way (`NostrPollTally`): one response per
@@ -187,6 +222,12 @@ is a typed model with a parser, a renderer fallback, fixtures and tests.
   a single-choice poll. Voting publishes a kind 1018 response (`NIP88`) to the
   poll's relays and this device's, and counts the vote locally until relays
   echo it back. Results are cached per poll and viewer for the session.
+- A poll created in New Post is a kind 1068 root event with stable option ids,
+  a question, a choice mode, an optional closing date and the draft's selected
+  posting relays. Global, Crew, My Verse and profile pages use the existing
+  scope rules to read verified poll rows. The store round-trips the kind and
+  original tags. Direct polls share the vote renderer with quoted polls and
+  use NIP-22 for their comments. Malformed polls supply no row or thread.
 - **Voice messages** play through the chat's `VoiceMessagePlayer`. A remote
   file cannot be analyzed without downloading it, so the waveform and duration
   come from the event's `imeta` tag; without them the player shows a flat
@@ -196,7 +237,10 @@ is a typed model with a parser, a renderer fallback, fixtures and tests.
   same in a post and in a chat. Failures are classified
   (`VoiceMessagePlaybackFailure`): offline and unavailable files can be retried,
   a format the device cannot decode (WebM or Opus from web clients) cannot, and
-  offers the file in the browser.
+  offers the file in the browser. A Voice post created in New Post
+  (`NIPA0.voiceMessage`) shares `VoiceMessageRecorder`, analyzes waveform bars
+  and duration into `imeta` before upload, and publishes a kind 1222 root event
+  whose content is the uploaded audio URL, using NIP-22 for comments.
 - **Style**: every embed card (quoted note, poll, voice message, article) uses
   `EmbedCardChrome` through `.embedCard()`. A note being quoted or shared is
   previewed by `OutgoingNotePreview`, the compact quoted-note card drawn from
@@ -207,17 +251,24 @@ is a typed model with a parser, a renderer fallback, fixtures and tests.
   one NIP-18 `q` tag per referenced event or address (`id, relay hint, author`
   for events, `kind:pubkey:d, relay hint` for addresses), never twice and never
   again for the note the composer was opened to quote.
-  While writing, each quoted reference is drawn as a compact tinted pill
-  (`ComposerReferencePills`); the post's text keeps the whole reference.
-  Deleting backward over a pill turns it back into plain text without its
-  last character, and copying a pill copies the whole reference.
+  While writing, each quoted reference (`note`, `nevent`, `naddr`) is drawn as a
+  compact tinted pill and each profile mention (`@npub`, `nostr:npub`,
+  `nprofile`) is drawn as inline bold tinted text (`ComposerReferencePills`);
+  profile mentions show `@username` when a profile match exists in local
+  metadata and a short `npub` otherwise, while the post's underlying text keeps
+  the whole reference for `NIP27` normalization and `p` tagging on publish.
+  Deleting backward over a pill or mention turns it back into plain text
+  without its last character, and copying it copies the whole reference.
 - **Pasting into Search**: `NostrPastedIdentifier` reads a lone npub,
   nprofile, hex key, note, nevent or naddr. A person opens their profile; a
   note, event or addressable event shows its card under "Open", and tapping it
-  opens it. Names are not searched for a pasted identifier.
+  opens it. A repost reference (kind 6 or 16) looks up the wrapper by ID and
+  keeps its attribution and the reference to the original. A completed preview
+  keeps its result while the same lookup is on screen. Names are not searched
+  for a pasted identifier.
 
-Promoting any of these to a feed kind is a separate change that needs every
-item of the next section.
+Promoting another reference type to a feed kind requires the full contract
+below.
 
 ## Adding a direct event kind
 
@@ -243,5 +294,5 @@ the signed event available to the appropriate lower layer.
 - Does cache/persistence reconstruction produce the same model?
 - Are URL tokens protected from nested Nostr matching?
 - Do previews cover loading, rendered, unavailable and accessibility states?
-- Is a lookup-only kind kept out of feeds, persistence and thread targets?
+- Does each event appear only in the feeds and thread roles it supports?
 - Are new network queries justified by complete persistence and thread support?

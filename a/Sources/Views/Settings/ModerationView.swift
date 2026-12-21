@@ -18,6 +18,7 @@ private struct ModerationResourceView<Value: Decodable, Content: View>: View {
           Label("Unable to Load", systemImage: "exclamationmark.triangle")
         } description: { Text(error) } actions: {
           Button("Retry") { Task { await load() } }
+            .buttonStyle(.inlineAction)
         }
       } else {
         ProgressView()
@@ -177,6 +178,7 @@ struct OfficialRecommendedRelaysView: View {
             Text(loadError)
           } actions: {
             Button("Retry") { Task { await load() } }
+              .buttonStyle(.inlineAction)
           }
         }
       } else {
@@ -416,17 +418,20 @@ struct ModerationCaseView: View {
         }
         ModerationEvidenceSection(report: detail.report, reload: reload)
         if let review = detail.pendingReview {
+          let reviewIsStale = detail.report.moderationVersion.map { $0 != review.reportVersion } ?? false
           Section("Awaiting Principal Approval") {
             LabeledContent("Proposed decision", value: review.action.capitalized)
             LabeledContent("Scope", value: review.scope == "targetAndAuthor" ? "Post and author" : "Reported target")
             Text(review.reason).textSelection(.enabled)
             LabeledContent("Reviewed by") { Text(review.reviewerPubkey).font(.caption.monospaced()).lineLimit(1) }
             Text(Date(timeIntervalSince1970: review.createdAt), format: .dateTime)
-            if let version = detail.report.moderationVersion, review.reportVersion != version {
-              Label("Case changed since review", systemImage: "exclamationmark.triangle").foregroundStyle(.red)
+            if reviewIsStale {
+              Label("Case changed since review. Return it for a new review.", systemImage: "exclamationmark.triangle")
+                .foregroundStyle(.secondary)
             }
             if moderation.role == .owner {
               Button("Approve Review", systemImage: "checkmark.shield") { presentation = .decision }
+                .disabled(reviewIsStale)
               Button("Return to Reviewer", systemImage: "arrow.uturn.backward") { presentation = .returnReview }
             }
           }
@@ -528,16 +533,30 @@ private struct ModerationEvidenceSection: View {
     }
     defer { recovering = false }
     do {
-      let event = await AuthorOutboxLookup.fetchEvent(
-        id: report.targetId, authorPublicKey: report.targetAuthorPubkey,
-        hintRelayURLs: (report.relayHints + nostrData.storedRelays.activeRelayAddresses)
-          .compactMap(PublishedRelayListPolicy.normalizedRelayURL),
-        discoveryRelayURLs: nostrData.storedRelays.activeRelayAddresses.compactMap(URL.init(string:)),
-        excludingRelayURLs: [], modelContainer: nostrData.modelContainer
-      )
+      guard let author = report.targetAuthorPubkey else {
+        error = "The report is missing the author's public key. You can still resolve the case for the reported post."
+        return
+      }
+      let reference = NostrEventReference(id: report.targetId, relayHints: report.relayHints, publicKey: author)
+      var event = try await NostrEventStore.shared.moderationEvidence(for: reference)
+      if event == nil {
+        let activeRelays = nostrData.storedRelays.activeRelayAddresses.compactMap(URL.init(string:))
+        event = await ModerationEvidenceLookup.fetch(reference, from: activeRelays)
+        if event == nil, !Task.isCancelled {
+          guard await keys.authorizeExternalRelayRead(), keys.selectedKey == identity else { return }
+          let plan = await EmbeddedEventLookup.relayReadPlan(
+            hints: reference.relayHints, authorPublicKey: reference.publicKey,
+            activeRelayURLs: activeRelays, modelContainer: nostrData.modelContainer
+          )
+          event = await ModerationEvidenceLookup.fetch(reference, from: plan.externalRelayURLs)
+          if event == nil {
+            event = await ModerationEvidenceLookup.fetch(reference, from: [EmbeddedEventLookup.publicCacheRelay])
+          }
+        }
+      }
       guard !Task.isCancelled, keys.selectedKey == identity else { return }
-      guard let event, event.id == report.targetId, event.publicKey == report.targetAuthorPubkey else {
-        error = "The signed event could not be recovered. You can inspect the author profile, but author sanctions require matching evidence."
+      guard let event, EmbeddedEventLookup.matches(event, reference) else {
+        error = "The signed event could not be recovered. You can still resolve the case for the reported post."
         return
       }
       struct Submission: Encodable { let evidence: Event }
@@ -976,7 +995,7 @@ struct ModerationRestrictionNotice: View {
       Text("This restriction applies only to a social media, not to your Nostr identity.")
         .font(.caption).foregroundStyle(.secondary)
       Button(notice.hasOpenAppeal ? "View Appeal" : "Appeal", systemImage: "text.bubble", action: onOpen)
-        .buttonStyle(.bordered)
+        .buttonStyle(.inlineAction)
     }
     .padding()
     .frame(maxWidth: .infinity, alignment: .leading)

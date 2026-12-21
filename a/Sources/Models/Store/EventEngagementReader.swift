@@ -52,7 +52,7 @@ enum EventEngagementReader {
     guard !eventIDs.isEmpty else { return Engagement() }
     let ids = Array(eventIDs)
     let repostsAndReplies = (try? await store.events(matching: StoreFilter(
-      kinds: [1, 6, 1111],
+      kinds: [1, 1111, LookupOnlyEventKind.voiceReply] + NIP18.repostKinds,
       tags: ["e": ids],
       limit: maximumEvents
     ))) ?? []
@@ -69,7 +69,7 @@ enum EventEngagementReader {
     var result = Engagement()
     for event in events {
       switch event.kind.integerValue {
-      case 6:
+      case let kind where NIP18.repostKinds.contains(kind):
         if let target = NIP18.repostTargetEventID(from: event), eventIDs.contains(target) {
           result.reposters[target, default: []].insert(event.publicKey.lowercased())
         }
@@ -85,7 +85,7 @@ enum EventEngagementReader {
           result.likers[reaction.reactedEventId, default: []]
             .insert(reaction.reactorPublicKey.lowercased())
         }
-      case 1111:
+      case 1111, LookupOnlyEventKind.voiceReply:
         if let parent = ThreadItem(event: event)?.parent?.eventID, eventIDs.contains(parent) {
           result.replies[parent, default: [:]][event.id] = event.publicKey.lowercased()
         }
@@ -96,12 +96,50 @@ enum EventEngagementReader {
     return result
   }
 
-  /// Whether any of `events` reposts, answers or reacts to one of `eventIDs`:
-  /// what a screen showing those notes listens for before reading again.
+  /// Confirmed like reactions (`kind: 7`) authored by `publicKey` targeting `eventID`.
+  static func likeReferences(
+    for eventID: String,
+    by publicKey: String,
+    store: NostrEventStore = .shared
+  ) async -> [NostrEventReference] {
+    let author = publicKey.lowercased()
+    let reactions = (try? await store.events(matching: StoreFilter(
+      authors: [author],
+      kinds: [7],
+      tags: ["e": [eventID]]
+    ))) ?? []
+    return reactions.compactMap { event in
+      guard let reaction = NostrReaction(event: event),
+        reaction.isLike,
+        reaction.reactedEventId == eventID
+      else {
+        return nil
+      }
+      return NostrEventReference(
+        id: event.id,
+        kind: event.kind.integerValue,
+        publicKey: event.publicKey
+      )
+    }
+  }
+
+  /// Whether any of `events` reposts, answers, reacts to or deletes engagement
+  /// of `eventIDs`: what a screen showing those notes listens for before reading again.
   static func touches(_ events: [Event], eventIDs: Set<String>) -> Bool {
     guard !eventIDs.isEmpty else { return false }
     return events.contains { event in
-      guard [1, 6, 7, 1111].contains(event.kind.integerValue) else { return false }
+      let kind = event.kind.integerValue
+      if kind == 5 {
+        let deletedKinds = event.tags
+          .filter { $0.id == "k" }
+          .compactMap { $0.otherInformation.first.flatMap(Int.init) }
+        return deletedKinds.isEmpty || deletedKinds.contains {
+          [1, 7, 1111, LookupOnlyEventKind.voiceReply].contains($0)
+            || NIP18.repostKinds.contains($0)
+        }
+      }
+      guard [1, 7, 1111, LookupOnlyEventKind.voiceReply].contains(kind)
+        || NIP18.repostKinds.contains(kind) else { return false }
       return event.tags.contains {
         $0.id == "e" && $0.otherInformation.first.map(eventIDs.contains) == true
       }

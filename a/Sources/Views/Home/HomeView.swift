@@ -33,20 +33,21 @@ struct HomeView: View {
   let accessState: AppAccessState
   var isLaunchComplete = true
   var canStartInitialLoad = true
+  var isSelectedTab = true
   var onInitialContentReady: (() -> Void)? = nil
   var onMenuTap: (() -> Void)? = nil
-  var onMessagesTap: (() -> Void)? = nil
-  var onNotificationsTap: (() -> Void)? = nil
+  var onNewPostTap: (() -> Void)? = nil
+  var onSearchTap: (() -> Void)? = nil
   var onRelaysTap: (() -> Void)? = nil
   var onWelcomeCompleted: (() -> Void)? = nil
 
   @State private var textNotesFilter: TextNotesFilter = .global
   @State private var viewIsVisible = false
   @State private var mediaPrefetcher: ImagePrefetcher?
+  @State private var nextPostAvatarPrefetcher: ImagePrefetcher?
   @State private var prefetchedMediaURLs: [URL] = []
   @StateObject private var feedController = HomeFeedController()
   @StateObject private var supplementStore = FeedEventSupplementStore()
-  @StateObject private var toolbarState = ToolbarState()
   @Environment(\.scenePhase) private var scenePhase
   @EnvironmentObject var nostrData: NostrData
   @EnvironmentObject var navigation: AppNavigation
@@ -65,14 +66,12 @@ struct HomeView: View {
   @State private var crewReach: CrewReach = .following
   @State private var didBootstrapRelays = false
   @State private var hasStartedInitialSession = false
-  @State private var isToolbarCollapsed = false
   @StateObject private var pullRefresh = FeedPullRefresh()
-  @State private var feedScrollState = FeedScrollState(offset: 0)
+  @State private var nextPostTask: Task<Void, Never>?
   @State private var feedViewportHeight: CGFloat = 0
   @State private var scrollToTopRequestID = 0
   /// A sideways swipe between sections, read only by the selector.
   @State private var sectionSwipe = FeedSectionSwipe()
-  @State private var isLoadingNewPosts = false
   @StateObject private var eventPresenter = FeedEventPresenter()
   @EnvironmentObject private var mediaPresenter: EventMediaPresenter
 
@@ -89,6 +88,8 @@ struct HomeView: View {
     case verse = "My Verse"
     case crew = "Crew"
 
+    var showsAvatarFollowMenu: Bool { self == .global || self == .verse }
+
     var systemImage: String {
       switch self {
       case .global: return "globe.americas"
@@ -103,13 +104,46 @@ struct HomeView: View {
   }
 
   private func visibleFeedItems(in items: [FeedItem]) -> [FeedItem] {
-    items.filter { item in
-      !contentSafety.shouldHide(
-        eventID: item.eventId,
-        authorPublicKey: item.pubkey,
-        actorPublicKey: item.repost?.publicKey
-      )
-    }
+    items.filter(isVisibleFeedItem)
+  }
+
+  private func isVisibleFeedItem(_ item: FeedItem) -> Bool {
+    !contentSafety.shouldHide(feedItem: item)
+  }
+
+  private var nextReadyPost: FeedItem? {
+    feedController.nextQueuedPost(isVisible: isVisibleFeedItem)
+  }
+
+  private var nextPostToWarm: FeedItem? {
+    scenePhase == .active && canInteractWithFeedPull ? nextReadyPost : nil
+  }
+
+  private struct NextPostCacheRequest: Equatable {
+    let identity: HomeFeedListIdentity
+    let scope: FeedScope
+    let newestID: String
+  }
+
+  private var nextPostCacheRequest: NextPostCacheRequest? {
+    guard scenePhase == .active, canPullFeed, nextReadyPost == nil,
+      let newest = feedController.visibleItems.first
+    else { return nil }
+    return NextPostCacheRequest(identity: feedController.listIdentity, scope: feedController.scope, newestID: newest.id)
+  }
+
+  private var nextPostAvatarURLs: [URL] {
+    guard scenePhase == .active, canInteractWithFeedPull, nostrData.isNetworkEnabled,
+      let nextReadyPost, let supplement = supplementStore.supplement(for: nextReadyPost)
+    else { return [] }
+    var seen = Set<URL>()
+    return [supplement.authorProfile?.avatarURL, supplement.reposterProfile?.avatarURL]
+      .compactMap { $0 }
+      .filter { url in
+        ["http", "https"].contains(url.scheme?.lowercased() ?? "")
+          && ["jpg", "jpeg", "png"].contains(url.pathExtension.lowercased())
+          && seen.insert(url).inserted
+      }
   }
 
   private var warmTextNotes: [FeedItem] {
@@ -155,7 +189,7 @@ struct HomeView: View {
 
   private var welcomePreviewIsReady: Bool {
     !textNotes.isEmpty
-      || (!feedController.isLoadingOlder && feedController.hasReachedOlderEnd)
+      || (!feedController.isLoadingInitialFeed && feedController.hasReachedOlderEnd)
   }
 
   private var initialContentIsReady: Bool {
@@ -163,7 +197,7 @@ struct HomeView: View {
     if accessState.requiresSetup {
       return !feedController.visibleItems.isEmpty
         || (
-          !feedController.isLoadingOlder
+          !feedController.isLoadingInitialFeed
             && (feedController.hasReachedOlderEnd || feedController.didFailInitialLoad)
         )
         || shouldShowRelayEmptyState
@@ -297,7 +331,7 @@ struct HomeView: View {
       && !shouldShowWelcome
       && !isWaitingForCrewFollowList
       && textNotes.isEmpty
-      && !feedController.isLoadingOlder
+      && !feedController.isLoadingInitialFeed
       && feedController.hasReachedOlderEnd
   }
 
@@ -307,7 +341,7 @@ struct HomeView: View {
       && !shouldShowWelcome
       && !isWaitingForCrewFollowList
       && textNotes.isEmpty
-      && !feedController.isLoadingOlder
+      && !feedController.isLoadingInitialFeed
       && !feedController.isLoadingNewer
       && !feedController.hasReachedOlderEnd
       && feedController.didFailInitialLoad
@@ -329,46 +363,43 @@ struct HomeView: View {
       .navigationBarTitleDisplayMode(.inline)
       .toolbar(allowsPrimaryChrome ? .visible : .hidden, for: .navigationBar)
       .toolbarVisibility(allowsPrimaryChrome ? .visible : .hidden, for: .navigationBar)
+      .toolbarVisibility(allowsPrimaryChrome ? .automatic : .hidden, for: .tabBar)
       .toolbarBackground(.hidden, for: .navigationBar)
       .toolbar {
         if allowsPrimaryChrome {
+          if let onMenuTap {
+            ToolbarItem(placement: .topBarLeading) {
+              AccountMenuToolbarButton(action: onMenuTap)
+            }
+            .sharedBackgroundVisibility(.hidden)
+          }
+
           // Where the title was, in its font, with no glass behind it.
           ToolbarItem(placement: .principal) {
             feedSectionSelector
           }
           .sharedBackgroundVisibility(.hidden)
 
-          ToolbarItem(placement: .navigationBarTrailing) {
-            Button(action: openSearch) {
-              Image(systemName: "safari.fill")
+          if let onNewPostTap {
+            ToolbarItem(placement: .topBarTrailing) {
+              NewPostToolbarButton(action: onNewPostTap)
             }
-            .accessibilityLabel("Search")
-          }
-
-          ToolbarItem(placement: .navigationBarTrailing) {
-            Button(action: openNotifications) {
-              Image(systemName: "heart.fill")
-            }
-            .accessibilityLabel("Activity")
           }
         }
       }
   }
 
   private var homeStack: some View {
-    ZStack(alignment: .bottom) {
-      FeedSectionPager(
-        sections: Self.feedSectionOrder,
-        selection: textNotesFilter,
-        swipe: sectionSwipe,
-        isEnabled: allowsPrimaryChrome && navigation.path.isEmpty,
-        onCommit: commitFeedSection
-      ) {
-        refreshableFeed
-      } preview: { section in
-        feedSectionPreview(section)
-      }
-      floatingToolbar
+    FeedSectionPager(
+      sections: Self.feedSectionOrder,
+      selection: textNotesFilter,
+      swipe: sectionSwipe,
+      isEnabled: allowsPrimaryChrome && navigation.path.isEmpty,
+      onCommit: commitFeedSection
+    ) {
+      refreshableFeed
+    } preview: { section in
+      feedSectionPreview(section)
     }
     .onGeometryChange(for: CGFloat.self) { proxy in
       proxy.size.height
@@ -383,11 +414,12 @@ struct HomeView: View {
   /// Global, Crew and My Verse in the navigation bar. Tapping a section opens
   /// it; tapping the open Crew or My Verse opens that section in Feed Settings.
   private var feedSectionSelector: some View {
-    FeedSectionSelector(
+    SlidingSectionSelector(
       sections: Self.feedSectionOrder,
       title: \.rawValue,
+      accessibilityTitle: "Feed",
       selection: textNotesFilter,
-      swipe: sectionSwipe
+      swipeProgress: { sectionSwipe.progress }
     ) { section in
       if section != textNotesFilter {
         withAnimation(.smooth(duration: 0.25)) {
@@ -398,7 +430,6 @@ struct HomeView: View {
       } else if section == .verse {
         openFeedSettings(.verse)
       } else {
-        expandToolbar()
         scrollToTopRequestID += 1
       }
     }
@@ -471,7 +502,8 @@ struct HomeView: View {
       HomeFeedRow(
         item: item,
         supplement: supplementStore.supplement(for: item),
-        isPreviewMode: isPreviewMode
+        isPreviewMode: isPreviewMode,
+        isFollowedByViewer: currentViewerFollowing?.follows(item.pubkey) == true
       )
     }
 
@@ -479,7 +511,8 @@ struct HomeView: View {
       rows: rows,
       footer: FeedOlderPageState.hidden,
       rowSpacing: 20,
-      contentInsets: NSDirectionalEdgeInsets(top: 16, leading: 0, bottom: 112, trailing: 0),
+      contentInsets: NSDirectionalEdgeInsets(top: 16, leading: 0, bottom: 16, trailing: 0),
+      registersAsContentScrollView: false,
       rowContent: { row in
         feedCell(row, filter: section)
       },
@@ -492,7 +525,16 @@ struct HomeView: View {
   }
 
   private var refreshableFeed: some View {
-    FeedRefreshContainer(pullRefresh: pullRefresh) {
+    FeedRefreshContainer(
+      pullRefresh: pullRefresh,
+      refreshStatus: feedLoadingStatusText(
+        for: textNotesFilter,
+        status: latestRefreshStatus ?? .refreshing(nil, completed: 0, total: 0)
+      ),
+      nextPostStatus: feedController.isLoadingNextPost
+        ? pullStatusText(feedController.nextPostProgress, fallback: Text("Loading next post…"))
+        : nil
+    ) {
       feedContent
         .onDisappear(perform: handleFeedDisappear)
         .onAppear(perform: handleFeedAppear)
@@ -500,32 +542,21 @@ struct HomeView: View {
           guard canStart else { return }
           startHomeSessionIfReady()
         }
+        .onChange(of: isSelectedTab) { _, selected in
+          syncFeedViewportActivity()
+          if !selected {
+            stopMediaPrefetch()
+          }
+        }
         .onChange(of: scenePhase) { _, newPhase in
           handleScenePhaseChange(newPhase)
         }
         .accessibilityAction(named: "Refresh Feed", requestPullRefresh)
-        .onChange(of: scrollToTopRequestID) { _, _ in
-          expandToolbar()
+        .accessibilityActions {
+          if canLoadNextPost && !textNotes.isEmpty {
+            Button("Load Next Post", action: requestNextPost)
+          }
         }
-    }
-  }
-
-  @ViewBuilder
-  private var floatingToolbar: some View {
-    // MARK: - Floating Toolbar
-
-    if allowsPrimaryChrome {
-      floatingToolbarView(
-        toolbarState: toolbarState,
-        canInteract: canSignEvents,
-        onInteractionRequiresKey: requestKeySetup,
-        onMenuTap: openMenu,
-        onProfileTap: openCurrentProfile,
-        onMessagesTap: openMessages,
-        isCollapsed: isToolbarCollapsed
-      )
-      .padding(.horizontal)
-      .padding(.bottom, 8)
     }
   }
 
@@ -624,6 +655,7 @@ struct HomeView: View {
         refreshVisibleSupplements()
       }
       .onChange(of: keyManager.selectedKey) { _, _ in
+        cancelNextPostRequest()
         storedRelays.activate(ownerPublicKey: currentUserPublicKey)
         restoreCrewReach()
         showFeedSettings = false
@@ -637,6 +669,7 @@ struct HomeView: View {
       }
       .onChange(of: storedRelays.activeRelayAddresses) { oldRelays, newRelays in
         guard oldRelays != newRelays else { return }
+        cancelNextPostRequest()
         feedController.reset()
         syncPreviewRelay()
       }
@@ -653,6 +686,7 @@ struct HomeView: View {
         applyFeedScope()
       }
       .onChange(of: nostrData.localDataResetToken) { _, _ in
+        cancelNextPostRequest()
         feedController.resetForIdentityChange()
         supplementStore.reset()
       }
@@ -683,6 +717,28 @@ struct HomeView: View {
         refreshVisibleSupplements()
         prefetchWarmMedia()
       }
+      .task(id: nextPostCacheRequest) {
+        guard nextPostCacheRequest != nil else { return }
+        await feedController.prepareNextPostFromCache(isVisible: isVisibleFeedItem)
+      }
+      .onChange(of: nextPostToWarm, initial: true) { _, post in
+        refreshVisibleSupplements()
+        guard let post else { return }
+        EventRenderCache.shared.prerender([EventViewModel(feedItem: post)])
+        ProfileMetadataHydrator.shared.requestMissingProfiles(
+          publicKeys: [post.pubkey, post.repost?.publicKey].compactMap { $0 },
+          nostrData: nostrData,
+          allowsExternalRelayReads: !keyManager.requiresAuthenticationForExternalRelayReads
+        )
+      }
+      .onChange(of: nextPostAvatarURLs, initial: true) { _, urls in
+        nextPostAvatarPrefetcher?.stop()
+        nextPostAvatarPrefetcher = urls.isEmpty ? nil : ImagePrefetcher(
+          urls: urls,
+          options: [.processor(AvatarImageTier.small.processor)]
+        )
+        nextPostAvatarPrefetcher?.start()
+      }
       .onChange(of: initialContentIsReady) { _, isReady in
         guard isReady else { return }
         onInitialContentReady?()
@@ -697,11 +753,14 @@ struct HomeView: View {
       }
 
       .overlay(alignment: .top) {
+        let pendingItems = visibleFeedItems(in: feedController.pendingNewerItems)
+        let showsCounter = !pendingItems.isEmpty && allowsPrimaryChrome
+          && pullRefresh.progress == 0 && !pullRefresh.isRefreshing && feedController.canPresentPendingNewerItems
         Group {
-          if isNewPostsCounterVisible {
+          if showsCounter {
             NewPostsCounterButton(
-              count: feedController.pendingNewerCount,
-              action: loadNewPostsFromCounter
+              count: pendingItems.count,
+              action: { loadNewPostsFromCounter(pendingItems) }
             )
             .padding(.top, 8)
             .transition(.move(edge: .top).combined(with: .opacity))
@@ -709,14 +768,13 @@ struct HomeView: View {
         }
         .animation(
           .spring(response: 0.24, dampingFraction: 0.86),
-          value: isNewPostsCounterVisible
+          value: showsCounter
         )
       }
   }
 
   private func handleFeedDisappear() {
     viewIsVisible = false
-    isLoadingNewPosts = false
     syncFeedViewportActivity()
     mediaPrefetcher?.stop()
     mediaPrefetcher = nil
@@ -757,8 +815,8 @@ struct HomeView: View {
   }
 
   private var feedPlaceholderMinHeight: Int {
-    // Match FeedCollectionView's top (16) and bottom (112) content insets.
-    Int(max(0, feedViewportHeight - 128))
+    // Match FeedCollectionView's top (16) and bottom (16) content insets.
+    Int(max(0, feedViewportHeight - 32))
   }
 
   private func relayEmptyStateView(hasSavedRelays: Bool, minHeight: Int) -> some View {
@@ -810,7 +868,23 @@ struct HomeView: View {
     case .readingFollowing:
       return Text("Reading who you follow…")
     case .relays(let completed, let total):
-      return Text("Reading \(completed) of ^[\(total) relay](inflect: true)")
+      return relayReadingText(completed: completed, total: total)
+    case .refreshing(let step, let completed, let total):
+      switch step {
+      case .readingCache:
+        return Text("Reading saved posts…")
+      case .readingSources:
+        if total > 0 {
+          return Text("Reading \(min(completed, total)) of ^[\(total) source](inflect: true)")
+        }
+        return Text("Checking sources…")
+      case .savingPosts:
+        return Text("Saving received posts…")
+      case .updatingFeed:
+        return Text("Updating the feed…")
+      case nil:
+        return Text("Refreshing feed…")
+      }
     case .followLists(let completed, let total):
       return Text("Reading \(completed) of ^[\(total) follow list](inflect: true)")
     case .rankingFollows:
@@ -818,6 +892,15 @@ struct HomeView: View {
     case .checkingRelays:
       return Text("Loading \(filter.rawValue)…")
     }
+  }
+
+  private func pullStatusText(_ progress: FeedPageProgress?, fallback: Text) -> Text {
+    guard let progress, progress.totalSources > 0 else { return fallback }
+    return relayReadingText(completed: progress.completedSources, total: progress.totalSources)
+  }
+
+  private func relayReadingText(completed: Int, total: Int) -> Text {
+    Text("Reading \(min(completed, total)) of ^[\(total) relay](inflect: true)")
   }
 
   private func crewFollowListFailureStateView(minHeight: Int) -> some View {
@@ -1033,7 +1116,12 @@ struct HomeView: View {
       return
     }
 
-    let outcome = await feedController.refreshToLatest()
+    var presentedEarly = false
+    let outcome = await feedController.refreshToLatest { hasNewItems in
+      presentedEarly = true
+      pullRefresh.finishPresentation()
+      if hasNewItems { prefetchWarmMedia() }
+    }
     switch outcome {
     case .updated:
       break
@@ -1063,8 +1151,9 @@ struct HomeView: View {
       return
     }
 
-    expandToolbar()
-    scrollToTopRequestID += 1
+    if !presentedEarly {
+      scrollToTopRequestID += 1
+    }
   }
 
   private func logLifecycle(_ message: @autoclosure () -> String) {
@@ -1075,104 +1164,91 @@ struct HomeView: View {
 
   private func syncFeedViewportActivity(for phase: ScenePhase? = nil) {
     let resolvedPhase = phase ?? scenePhase
-    feedController.setViewportActive(
-      viewIsVisible && navigation.isAtRoot && resolvedPhase == .active
-    )
-  }
-
-  private func openMessages() {
-    guard allowsPrimaryChrome else {
-      presentWelcome(expand: true)
-      return
+    let isActive = viewIsVisible && isSelectedTab && navigation.isAtRoot && resolvedPhase == .active
+    if !isActive {
+      pullRefresh.endPullHaptics()
+      cancelNextPostRequest()
+      nextPostAvatarPrefetcher?.stop()
+      nextPostAvatarPrefetcher = nil
     }
-
-    guard canSignEvents else {
-      requestKeySetup()
-      return
-    }
-
-    onMessagesTap?()
-  }
-
-  private func updateToolbarCollapseState(from previousState: FeedScrollState, to scrollState: FeedScrollState) {
-    guard viewIsVisible, !shouldShowWelcome else {
-      expandToolbar()
-      return
-    }
-
-    guard scrollState.isBeyondToolbarCollapseOffset else {
-      expandToolbar()
-      return
-    }
-
-    if scrollState.scrollOffsetBucket < previousState.scrollOffsetBucket {
-      expandToolbar()
-    } else if scrollState.scrollOffsetBucket > previousState.scrollOffsetBucket {
-      setToolbarCollapsed(true)
-    }
+    feedController.setViewportActive(isActive)
   }
 
   private func updateFeedScroll(offset: CGFloat) {
-    let scrollState = FeedScrollState(offset: offset)
-    guard scrollState != feedScrollState else { return }
-
-    let previousState = feedScrollState
-    feedScrollState = scrollState
+    let bucket = FeedScrollState.scrollOffsetBucket(for: offset)
     feedController.recordScrollOffset(
-      points: scrollState.scrollOffsetBucket * Int(FeedScrollState.scrollDirectionBucketSize)
+      points: bucket * Int(FeedScrollState.scrollDirectionBucketSize)
     )
-    updateToolbarCollapseState(from: previousState, to: scrollState)
   }
 
-  private var isNewPostsCounterVisible: Bool {
-    feedController.pendingNewerCount > 0
-      && !isLoadingNewPosts
-      && allowsPrimaryChrome
-      && pullRefresh.progress == 0
-      && !pullRefresh.isRefreshing
-  }
-
-  private func loadNewPostsFromCounter() {
-    guard !isLoadingNewPosts, !pullRefresh.isRefreshing else { return }
-
-    isLoadingNewPosts = true
+  private func loadNewPostsFromCounter(_ pendingItems: [FeedItem]) {
+    guard !pullRefresh.isRefreshing, feedController.canPresentPendingNewerItems,
+      feedController.presentPendingNewerItems(visibleFeedItems(in: pendingItems)) > 0
+    else { return }
     scrollToTopRequestID += 1
-    pullRefresh.refresh(revealingHeader: true) {
-      defer { isLoadingNewPosts = false }
-      await returnToLatest(showsNoNewCrewFeedback: true)
-    }
   }
 
   private func finishPullGesture() {
-    if pullRefresh.dragEnded() {
+    switch pullRefresh.dragEnded() {
+    case .nextPost:
+      requestNextPost()
+    case .refresh:
       requestPullRefresh()
+    case nil:
+      break
     }
   }
 
-  private func requestPullRefresh() {
-    guard viewIsVisible,
-      navigation.isAtRoot,
-      !shouldShowWelcome
-    else {
-      return
+  private var canInteractWithFeedPull: Bool {
+    viewIsVisible && navigation.isAtRoot && !shouldShowWelcome
+  }
+
+  private var canPullFeed: Bool {
+    canInteractWithFeedPull && !feedController.isLoadingNewer && nextPostTask == nil
+  }
+
+  private var canLoadNextPost: Bool {
+    canInteractWithFeedPull
+      && (canPullFeed || (feedController.canPresentPendingNewerItems && nextReadyPost != nil))
+  }
+
+  private func requestNextPost() {
+    guard canLoadNextPost, !textNotes.isEmpty else { return }
+
+    pullRefresh.clearGesturePreview()
+    if feedController.revealNextQueuedPost(isVisible: isVisibleFeedItem) { return }
+    guard canPullFeed else { return }
+    nextPostTask = Task {
+      let outcome = await feedController.loadNextPost(isVisible: isVisibleFeedItem)
+      guard !Task.isCancelled else { return }
+      nextPostTask = nil
+      switch outcome {
+      case .updated:
+        prefetchWarmMedia()
+      case .upToDate, .failed:
+        EfimerousManager.shared.showMessage("No new posts to show.")
+      case .unavailable:
+        break
+      }
     }
+  }
+
+  private func cancelNextPostRequest() {
+    nextPostTask?.cancel()
+    nextPostTask = nil
+  }
+
+  private func requestPullRefresh() {
+    guard canPullFeed else { return }
 
     pullRefresh.refresh {
       await returnToLatest(showsNoNewCrewFeedback: true)
     }
   }
 
-  private func expandToolbar() {
-    setToolbarCollapsed(false)
-  }
-
-  private func setToolbarCollapsed(_ isCollapsed: Bool) {
-    guard isToolbarCollapsed != isCollapsed else { return }
-    isToolbarCollapsed = isCollapsed
-  }
-
-  private func requestOlderFeedPage(reason: String) {
+  private func requestOlderFeedPage(reason: String, automatically: Bool = false) {
     guard viewIsVisible,
+      isSelectedTab,
       navigation.isAtRoot,
       !shouldShowRelayEmptyState,
       !shouldShowFeedEmptyState,
@@ -1183,16 +1259,7 @@ struct HomeView: View {
 
     guard !feedController.isLoadingOlder else { return }
 
-    feedController.loadOlder(trigger: reason)
-  }
-
-  private func openMenu() {
-    guard allowsPrimaryChrome else {
-      presentWelcome(expand: true)
-      return
-    }
-
-    onMenuTap?()
+    feedController.loadOlder(trigger: reason, automatically: automatically)
   }
 
   private func openSearch() {
@@ -1201,37 +1268,12 @@ struct HomeView: View {
       return
     }
 
-    navigation.popToRoot(reason: "home-search")
-    navigation.push(.search)
-  }
-
-  private func openNotifications() {
-    guard allowsPrimaryChrome else {
-      presentWelcome(expand: true)
-      return
+    if let onSearchTap {
+      onSearchTap()
+    } else {
+      navigation.popToRoot(reason: "home-search")
+      navigation.push(.search)
     }
-
-    guard currentUserPublicKey != nil else {
-      requestKeySetup()
-      return
-    }
-
-    onNotificationsTap?()
-  }
-
-  private func openCurrentProfile() {
-    guard allowsPrimaryChrome else {
-      presentWelcome(expand: true)
-      return
-    }
-
-    guard let currentUserPublicKey else {
-      requestKeySetup()
-      return
-    }
-
-    navigation.popToRoot(reason: "home-current-profile")
-    navigation.push(.profile(publicKey: currentUserPublicKey))
   }
 
   private func openFeedSettings(_ section: FeedSettingsSection) {
@@ -1271,14 +1313,18 @@ struct HomeView: View {
   private var feedContent: some View {
     let placeholder = feedPlaceholder
     let rows = feedRows
+    let offersNextPost = scenePhase == .active && canLoadNextPost && !rows.isEmpty
+    let offersFullRefresh = scenePhase == .active && canPullFeed
     return FeedCollectionView(
       header: placeholder,
       rows: rows,
       footer: (placeholder == nil && !rows.isEmpty) ? feedController.olderPageState : .hidden,
       scrollToTopRequest: scrollToTopRequestID,
       contentIdentity: feedController.listIdentity,
+      animatedInsertionID: feedController.nextPostInsertionID,
       rowSpacing: 20,
-      contentInsets: NSDirectionalEdgeInsets(top: 16, leading: 0, bottom: 112, trailing: 0),
+      contentInsets: NSDirectionalEdgeInsets(top: 16, leading: 0, bottom: 16, trailing: 0),
+      registersAsContentScrollView: isSelectedTab && navigation.isAtRoot,
       headerContent: { placeholder in
         feedPlaceholderView(placeholder)
           .feedCellEnvironment(cellEnvironment)
@@ -1289,10 +1335,19 @@ struct HomeView: View {
           .padding(.horizontal)
       },
       onNearEnd: {
-        requestOlderFeedPage(reason: "near-end")
+        requestOlderFeedPage(reason: "near-end", automatically: true)
       },
       onScrollOffsetChange: updateFeedScroll,
-      onPull: pullRefresh.updatePull,
+      onPull: { distance, isTracking in
+        if !offersNextPost && !offersFullRefresh {
+          pullRefresh.recordPullDistance(distance)
+          return
+        }
+        pullRefresh.updatePull(
+          distance: distance, isTracking: isTracking,
+          offersNextPost: offersNextPost, offersFullRefresh: offersFullRefresh
+        )
+      },
       onDragEnded: finishPullGesture,
       onPrefetchRows: { rows in
         EventRenderCache.shared.prerender(rows.map { EventViewModel(feedItem: $0.item) })
@@ -1310,6 +1365,7 @@ struct HomeView: View {
       return .noRelays(hasSavedRelays: hasSavedRelays, minHeight: minHeight)
     }
     guard textNotes.isEmpty else { return nil }
+    if pullRefresh.isRefreshing { return nil }
     if isWaitingForCrewFollowList {
       if nostrData.followListActivity.state(for: currentUserPublicKey) == .failed {
         return .couldNotLoadFollowList(minHeight: minHeight)
@@ -1341,6 +1397,7 @@ struct HomeView: View {
     if isWaitingForCrewFollowList {
       return .readingFollowing
     }
+    if let latestRefreshStatus { return latestRefreshStatus }
     if let progress = feedController.loadingProgress, progress.totalSources > 0 {
       return .relays(
         completed: min(progress.completedSources, progress.totalSources),
@@ -1360,6 +1417,12 @@ struct HomeView: View {
       return .followLists(completed: min(activity.done, total), total: total)
     }
     return .checkingRelays
+  }
+
+  private var latestRefreshStatus: FeedLoadingStatus? {
+    guard let activity = feedController.latestRefreshActivity else { return nil }
+    let step = activity.step.flatMap(HomeFeedRefreshJob.Step.init(rawValue:))
+    return .refreshing(step, completed: activity.done, total: activity.total)
   }
 
   @ViewBuilder
@@ -1390,7 +1453,8 @@ struct HomeView: View {
       HomeFeedRow(
         item: item,
         supplement: supplementStore.supplement(for: item),
-        isPreviewMode: isPreviewMode
+        isPreviewMode: isPreviewMode,
+        isFollowedByViewer: currentViewerFollowing?.follows(item.pubkey) == true
       )
     }
   }
@@ -1424,8 +1488,16 @@ struct HomeView: View {
   @ViewBuilder
   private func olderFeedLoader(_ state: FeedOlderPageState) -> some View {
     switch state {
-    case .available, .loading:
-      FeedOlderFooterLoader(isLoading: state == .loading)
+    case .available, .continueManually, .retry:
+      Button(state == .retry ? "Retry Loading Earlier Posts" : "Load Earlier Posts") {
+        requestOlderFeedPage(reason: "footer")
+      }
+      .buttonStyle(.inlineAction)
+      .frame(maxWidth: .infinity)
+      .padding(.vertical, 4)
+    case .loading:
+      EventCardSkeleton(accessibilityLabel: "Loading older posts", fadesBottom: true)
+        .opacity(0.9)
     case .reachedEnd:
       Text("No earlier posts")
         .font(.footnote)
@@ -1442,9 +1514,9 @@ struct HomeView: View {
     FeedEventView(
       feedItem: row.item,
       supplement: row.supplement,
-      allowsFollow: filter == .global || filter == .verse,
+      allowsFollow: filter.showsAvatarFollowMenu && !row.isPreviewMode,
       // Follow state is the account's own list, never Crew's wider circles.
-      isFollowedByViewer: currentViewerFollowing?.follows(row.item.pubkey) == true,
+      isFollowedByViewer: row.isFollowedByViewer,
       onInteractionRequiresKey: requestKeySetup
     )
     .equatable()
@@ -1519,7 +1591,10 @@ struct HomeView: View {
 
   private func applyFeedScope() {
     let scope = currentFeedScope
-    _ = feedController.setScope(scope, owner: currentUserPublicKey, bootstrapImmediately: false)
+    if feedController.setScope(scope, owner: currentUserPublicKey, bootstrapImmediately: false) {
+      cancelNextPostRequest()
+      pullRefresh.reset()
+    }
     nostrData.updateHomeFeedScope(scope)
     if isWaitingForCrewFollowList {
       fetchCurrentUserFollowList()
@@ -1527,7 +1602,6 @@ struct HomeView: View {
       prepareAdjacentSectionPreviews()
       return
     }
-    _ = feedController.restoreCachedPage()
     refreshVisibleSupplements()
     prefetchWarmMedia()
     if feedController.needsInitialContent,
@@ -1570,9 +1644,11 @@ struct HomeView: View {
   }
 
   private func refreshVisibleSupplements() {
+    var cachedItems = feedController.retainedPresentationItems()
+    if let nextReadyPost { cachedItems.append(nextReadyPost) }
     supplementStore.update(
       items: feedController.visibleItems,
-      cachedItems: feedController.retainedPresentationItems(),
+      cachedItems: cachedItems,
       selectedPublicKeyHex: currentUserPublicKey,
       allowsExternalRelayReads: !keyManager.requiresAuthenticationForExternalRelayReads
     )
@@ -1697,22 +1773,18 @@ enum OnboardingFeedPreview {
   }
 }
 
-private struct FeedScrollState: Equatable {
-  private static let toolbarCollapseOffset: CGFloat = 28
+private enum FeedScrollState {
   static let scrollDirectionBucketSize: CGFloat = 12
 
-  let isBeyondToolbarCollapseOffset: Bool
-  let scrollOffsetBucket: Int
-
-  init(offset: CGFloat) {
-    isBeyondToolbarCollapseOffset = offset > Self.toolbarCollapseOffset
-    scrollOffsetBucket = Int(max(0, offset) / Self.scrollDirectionBucketSize)
+  static func scrollOffsetBucket(for offset: CGFloat) -> Int {
+    Int(max(0, offset) / scrollDirectionBucketSize)
   }
 }
 
 private enum FeedLoadingStatus: Equatable {
   case readingFollowing
   case relays(completed: Int, total: Int)
+  case refreshing(HomeFeedRefreshJob.Step?, completed: Int, total: Int)
   case followLists(completed: Int, total: Int)
   case rankingFollows
   case checkingRelays
@@ -1728,8 +1800,8 @@ enum CrewFeedReadiness {
   }
 }
 
-/// What the feed shows while it has no posts. Its values are everything the
-/// placeholder reads, so its cell is reconfigured whenever one changes.
+/// What the feed shows above its posts or when it has none. The cell is
+/// reconfigured when any of the values it reads changes.
 private enum HomeFeedPlaceholder: Equatable {
   case resolvingRelays(minHeight: Int)
   case loading(filter: HomeView.TextNotesFilter, status: FeedLoadingStatus, minHeight: Int)
@@ -1743,6 +1815,7 @@ private struct HomeFeedRow: Identifiable, Equatable {
   let item: FeedItem
   let supplement: FeedEventSupplement?
   let isPreviewMode: Bool
+  let isFollowedByViewer: Bool
 
   var id: String { item.id }
 }
@@ -1759,7 +1832,7 @@ private struct FeedPlaceholderStatusView: View {
   var action: FeedPlaceholderAction? = nil
 
   var body: some View {
-    VStack(spacing: 12) {
+    VStack(spacing: 4) {
       message
         .font(.subheadline)
         .foregroundStyle(.secondary)
@@ -1768,63 +1841,13 @@ private struct FeedPlaceholderStatusView: View {
         .skeletonShimmer(isActive: isShimmering)
 
       if let action {
-        Button(action: action.handler) {
-          Text(action.title)
-            .font(.subheadline.weight(.semibold))
-            .foregroundStyle(.tint)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .padding(.vertical, -10)
+        Button(action.title, action: action.handler)
+          .buttonStyle(.inlineAction)
       }
     }
     .frame(maxWidth: 320)
     .frame(maxWidth: .infinity, minHeight: minHeight, alignment: .center)
     .padding(.horizontal)
-  }
-}
-
-private struct FeedOlderFooterLoader: View {
-  let isLoading: Bool
-
-  var body: some View {
-    HStack(alignment: .top, spacing: 12) {
-      Circle()
-        .fill(SkeletonTone.strong)
-        .frame(width: 44, height: 44)
-
-      VStack(alignment: .leading, spacing: 10) {
-        Capsule()
-          .fill(SkeletonTone.strong)
-          .frame(width: 132, height: 14)
-
-        VStack(alignment: .leading, spacing: 7) {
-          Capsule()
-            .fill(SkeletonTone.medium)
-            .frame(maxWidth: .infinity, minHeight: 13, maxHeight: 13)
-          Capsule()
-            .fill(SkeletonTone.soft)
-            .frame(maxWidth: 220, minHeight: 13, maxHeight: 13)
-        }
-
-        HStack(spacing: 28) {
-          ForEach(0..<4, id: \.self) { _ in
-            Circle()
-              .fill(SkeletonTone.soft)
-              .frame(width: 18, height: 18)
-          }
-        }
-      }
-    }
-    .skeletonShimmer(isActive: isLoading)
-    .opacity(isLoading ? 0.9 : 0.55)
-    .frame(maxWidth: .infinity, alignment: .leading)
-    .padding(.vertical, 2)
-    .animation(.easeInOut(duration: 0.16), value: isLoading)
-    .accessibilityElement(children: .ignore)
-    .accessibilityLabel(isLoading ? "Loading older posts" : "More posts available")
   }
 }
 

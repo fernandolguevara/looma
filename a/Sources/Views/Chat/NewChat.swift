@@ -88,7 +88,7 @@ struct NewChat: View {
         Button("Add Key") {
           showKeyGenerator = true
         }
-        .buttonStyle(.borderedProminent)
+        .buttonStyle(.inlineAction)
         .padding(.top, 4)
       }
       .frame(maxWidth: .infinity)
@@ -110,9 +110,7 @@ struct NewChat: View {
   private var directRecipientSection: some View {
     if let pastedPublicKey, !contentSafety.isBlocked(pastedPublicKey) {
       Section("Direct") {
-        NavigationLink {
-          ChatView(publicKey: pastedPublicKey)
-        } label: {
+        NavigationLink(value: AppNavigation.Route.chat(publicKey: pastedPublicKey)) {
           MessagingProfileRow(profile: profileForPublicKey(pastedPublicKey))
         }
       }
@@ -128,9 +126,7 @@ struct NewChat: View {
     if !filteredResults.isEmpty {
       Section("Recent Matches") {
         ForEach(filteredResults, id: \.publicKey) { profile in
-          NavigationLink {
-            ChatView(publicKey: profile.publicKey)
-          } label: {
+          NavigationLink(value: AppNavigation.Route.chat(publicKey: profile.publicKey)) {
             MessagingProfileRow(profile: profile)
           }
         }

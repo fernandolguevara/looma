@@ -158,6 +158,9 @@ enum ActivityKind: String, Hashable, Sendable {
   case follow
   case reply
   case mention
+
+  /// Updates with a time of occurrence. Follows records a relationship.
+  static let notificationKinds: Set<Self> = [.reaction, .zap, .reply, .mention]
 }
 
 enum ActivityRoute: Hashable, Sendable {

@@ -35,9 +35,9 @@ struct YouTubeEventPlayer: View {
       .clipped()
       .frame(maxWidth: embed.isShort ? 280 : .infinity)
       .frame(maxWidth: .infinity, alignment: .leading)
-      .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+      .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
       .overlay {
-        RoundedRectangle(cornerRadius: 12, style: .continuous)
+        RoundedRectangle(cornerRadius: 14, style: .continuous)
           .stroke(Color.secondary.opacity(0.16), lineWidth: 1)
       }
       .contextMenu {

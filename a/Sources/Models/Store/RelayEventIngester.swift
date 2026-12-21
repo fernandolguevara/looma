@@ -28,8 +28,9 @@ final class RelayEventIngester: @unchecked Sendable {
   private let store: NostrEventStore
   private let queue = DispatchQueue(label: "relay.event.ingester", qos: .utility)
   private let lock = NSLock()
-  private var pending: [Event] = []
+  private var pending: [NostrEventStore.Delivery] = []
   private var recentIDs = Set<String>()
+  private var recentSourcedIDs = Set<String>()
   private var recentOrder: [String] = []
   private var isFlushScheduled = false
   /// The last write in the chain; each write waits for the one before it.
@@ -41,18 +42,30 @@ final class RelayEventIngester: @unchecked Sendable {
   }
 
   func submit(_ event: Event) {
+    submit(event, from: nil)
+  }
+
+  func submit(_ event: Event, from relayURL: URL?) {
+    let tracksSource = TextNoteFeedPolicy.originalPostKinds.contains(event.kind.integerValue)
+      || NIP18.repostKinds.contains(event.kind.integerValue)
+    let source = tracksSource ? relayURL.flatMap(NIP18.shareableRelayURL) : nil
     lock.lock()
-    guard recentIDs.insert(event.id).inserted else {
+    let isNew = recentIDs.insert(event.id).inserted
+    let addsSource = source != nil && recentSourcedIDs.insert(event.id).inserted
+    guard isNew || addsSource else {
       lock.unlock()
       return
     }
-    recentOrder.append(event.id)
+    if isNew { recentOrder.append(event.id) }
     // Trimmed in halves, so the list is not shifted on every event.
     if recentOrder.count >= Self.recentLimit * 2 {
-      recentOrder.prefix(Self.recentLimit).forEach { recentIDs.remove($0) }
+      for id in recentOrder.prefix(Self.recentLimit) {
+        recentIDs.remove(id)
+        recentSourcedIDs.remove(id)
+      }
       recentOrder.removeFirst(Self.recentLimit)
     }
-    pending.append(event)
+    pending.append(NostrEventStore.Delivery(event: event, relayURL: source))
     let isFull = pending.count >= Self.batchSize
     let needsSchedule = !isFull && !isFlushScheduled
     if needsSchedule { isFlushScheduled = true }
@@ -69,7 +82,7 @@ final class RelayEventIngester: @unchecked Sendable {
   /// every batch taken before it. Reads that must see what the relays already
   /// delivered (the posts the new-posts counter promised) wait for this.
   func flushNow() async {
-    await enqueueWrite(takePending())?.value
+    await enqueuePendingWrite()?.value
   }
 
   func storeOwnReactionPage(
@@ -88,6 +101,7 @@ final class RelayEventIngester: @unchecked Sendable {
     let removal: Task<Void, Never> = lock.withLock {
       pending.removeAll()
       recentIDs.removeAll()
+      recentSourcedIDs.removeAll()
       recentOrder.removeAll()
       isFlushScheduled = false
       let previous = lastWrite
@@ -117,43 +131,41 @@ final class RelayEventIngester: @unchecked Sendable {
     return id
   }
 
+  func announceStoredEvents(_ events: [Event]) async {
+    await notify(events)
+  }
+
   func removeObserver(_ id: UUID) {
     lock.lock()
     observers.removeValue(forKey: id)
     lock.unlock()
   }
 
-  private func takePending() -> [Event] {
-    lock.lock()
-    let batch = pending
-    pending.removeAll(keepingCapacity: true)
-    isFlushScheduled = false
-    lock.unlock()
-    return batch
-  }
-
   private func flush() {
-    enqueueWrite(takePending())
+    enqueuePendingWrite()
   }
 
   /// Chains a write after the previous one and returns it; with nothing to
   /// write it returns the previous write, so waiting on it is still a barrier.
   @discardableResult
-  private func enqueueWrite(_ batch: [Event]) -> Task<Void, Never>? {
+  private func enqueuePendingWrite() -> Task<Void, Never>? {
     lock.lock()
     defer { lock.unlock() }
-    guard !batch.isEmpty else { return lastWrite }
+    guard !pending.isEmpty else { return lastWrite }
+    let batch = pending
+    pending.removeAll(keepingCapacity: true)
+    isFlushScheduled = false
     let previous = lastWrite
     let store = store
     let write = Task.detached(priority: .utility) { [weak self] in
       await previous?.value
-      let events = Self.withEmbeddedNotes(batch)
+      let deliveries = Self.withEmbeddedNotes(batch)
       do {
-        let storedIDs = Set(try await store.insert(events))
+        var storedIDs = Set(try await store.insertDeliveries(deliveries))
         guard !storedIDs.isEmpty else { return }
-        await self?.notify(events.filter { storedIDs.contains($0.id) })
+        await self?.notify(deliveries.map(\.event).filter { storedIDs.remove($0.id) != nil })
       } catch {
-        print("[EventStore] Could not store \(events.count) relay events: \(error)")
+        print("[EventStore] Could not store \(deliveries.count) relay events: \(error)")
       }
     }
     lastWrite = write
@@ -162,9 +174,13 @@ final class RelayEventIngester: @unchecked Sendable {
 
   /// The batch plus the notes its reposts embed with a valid signature, so a
   /// reposted note is on the device even when no relay sent it on its own.
-  private static func withEmbeddedNotes(_ batch: [Event]) -> [Event] {
-    batch + batch.compactMap {
-      $0.kind.integerValue == 6 ? NIP18.embeddedTextNoteEvent(from: $0) : nil
+  private static func withEmbeddedNotes(_ batch: [NostrEventStore.Delivery]) -> [NostrEventStore.Delivery] {
+    batch + batch.compactMap { delivery in
+      let event = delivery.event
+      guard NIP18.repostKinds.contains(event.kind.integerValue),
+        let original = NIP18.embeddedRepostEvent(from: event)
+      else { return nil }
+      return NostrEventStore.Delivery(event: original)
     }
   }
 

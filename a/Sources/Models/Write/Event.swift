@@ -179,6 +179,7 @@ struct NostrWriteEventDraft {
   enum NIP: String, Hashable {
     case nip01 = "NIP-01"
     case nip02 = "NIP-02"
+    case nip09 = "NIP-09"
     case nip10 = "NIP-10"
     case nip22 = "NIP-22"
     case nip24 = "NIP-24"
@@ -189,7 +190,9 @@ struct NostrWriteEventDraft {
     case nip18 = "NIP-18"
     case nip51 = "NIP-51"
     case nip56 = "NIP-56"
+    case nip68 = "NIP-68"
     case nip88 = "NIP-88"
+    case nipA0 = "NIP-A0"
   }
 }
 
@@ -272,7 +275,8 @@ enum MediaUploadPolicy {
 
   static func canAdd(
     _ kind: MediaUploadContentKind,
-    to existingKinds: [MediaUploadContentKind]
+    to existingKinds: [MediaUploadContentKind],
+    maximumImageCount: Int = maximumImageCount
   ) -> Bool {
     guard !existingKinds.isEmpty else { return true }
 
@@ -1433,9 +1437,37 @@ enum NIP01 {
     parseProfileMentions: Bool = true,
     quoteTarget: NIP18.QuoteTarget? = nil
   ) -> NostrWriteEventDraft {
+    let enriched = socialContentTags(
+      content: content,
+      isSensitive: isSensitive,
+      sensitiveReason: sensitiveReason,
+      mediaMetadata: mediaMetadata,
+      parseProfileMentions: parseProfileMentions,
+      quoteTarget: quoteTarget,
+      baseNIP: .nip01
+    )
+
+    return NostrWriteEventDraft(
+      kind: .textNote,
+      tags: enriched.tags,
+      content: enriched.content,
+      nips: enriched.nips
+    )
+  }
+
+  /// Appends shared social tags (content warning, mentions, hashtags, imeta, quotes).
+  static func socialContentTags(
+    content: String,
+    isSensitive: Bool,
+    sensitiveReason: String?,
+    mediaMetadata: [[[String]]],
+    parseProfileMentions: Bool,
+    quoteTarget: NIP18.QuoteTarget? = nil,
+    baseNIP: NostrWriteEventDraft.NIP
+  ) -> (content: String, tags: [EventTag], nips: Set<NostrWriteEventDraft.NIP>) {
     let normalizedContent = parseProfileMentions ? NIP27.normalizedContent(content) : content
     var tags: [EventTag] = []
-    var nips: Set<NostrWriteEventDraft.NIP> = [.nip01]
+    var nips: Set<NostrWriteEventDraft.NIP> = [baseNIP]
 
     if isSensitive {
       tags.append(NIP36.contentWarningTag(reason: sensitiveReason))
@@ -1468,19 +1500,13 @@ enum NIP01 {
       nips.insert(.nip18)
     }
 
-    // A note or event pasted into the text is a quote too (NIP-18).
     let referenceQuoteTags = NIP18.quoteTags(referencedIn: normalizedContent, excluding: quotedIDs)
     if !referenceQuoteTags.isEmpty {
       tags.append(contentsOf: referenceQuoteTags)
       nips.insert(.nip18)
     }
 
-    return NostrWriteEventDraft(
-      kind: .textNote,
-      tags: tags,
-      content: normalizedContent,
-      nips: nips
-    )
+    return (normalizedContent, tags, nips)
   }
 
   static func profileMetadata(
@@ -2200,6 +2226,50 @@ enum NIP25 {
 }
 
 enum NIP88 {
+  struct PollDraft {
+    struct Choice: Identifiable {
+      let id = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+      var text = ""
+    }
+
+    var choices = [Choice(), Choice()]
+    var allowsMultipleAnswers = false
+    var endsAt: Date?
+
+    func canPublish(question: String, now: Date = .now) -> Bool {
+      let labels = choices.map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
+      return !question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        && (2...NostrPoll.maximumOptions).contains(labels.count)
+        && labels.allSatisfy { !$0.isEmpty }
+        && Set(labels.map { $0.lowercased() }).count == labels.count
+        && (endsAt.map { $0 > now } ?? true)
+    }
+
+    func publication(
+      question: String,
+      relayURLs: [URL],
+      contentWarning: ComposerContentWarning
+    ) -> NostrWriteEventDraft? {
+      guard canPublish(question: question), !relayURLs.isEmpty else { return nil }
+      let content = NIP27.normalizedContent(question.trimmingCharacters(in: .whitespacesAndNewlines))
+      var tags = choices.map {
+        EventTag(id: "option", otherInformation: $0.id, $0.text.trimmingCharacters(in: .whitespacesAndNewlines))
+      }
+      tags += relayURLs.map { EventTag(id: "relay", otherInformation: $0.absoluteString) }
+      tags.append(EventTag(id: "polltype", otherInformation: allowsMultipleAnswers ? "multiplechoice" : "singlechoice"))
+      if let endsAt {
+        tags.append(EventTag(id: "endsAt", otherInformation: String(Int64(endsAt.timeIntervalSince1970))))
+      }
+      tags += NIP24.hashtagTags(in: content)
+      tags += NIP27.profileMentionTags(in: content)
+      tags += NIP18.quoteTags(referencedIn: content, excluding: [])
+      if contentWarning.isSensitive {
+        tags.append(NIP36.contentWarningTag(reason: contentWarning.reason))
+      }
+      return NostrWriteEventDraft(kind: .custom(NostrPoll.kind), tags: tags, content: content, nips: [.nip88])
+    }
+  }
+
   /// A vote (kind 1018) for `optionIDs` in `poll`. A single-choice poll counts
   /// only one, so only one is written.
   static func response(
@@ -2219,6 +2289,90 @@ enum NIP88 {
       tags: tags,
       content: "",
       nips: [.nip88]
+    )
+  }
+}
+
+enum NIP68 {
+  /// Builds a NIP-68 picture post (kind 20) from uploaded picture `imeta` metadata.
+  static func picturePost(
+    title: String,
+    description: String,
+    mediaMetadata: [[[String]]],
+    isSensitive: Bool = false,
+    sensitiveReason: String? = nil,
+    parseProfileMentions: Bool = true
+  ) -> NostrWriteEventDraft? {
+    let boundedMetadata = Array(mediaMetadata.prefix(NostrPicturePost.maximumPictures))
+    guard !boundedMetadata.isEmpty else { return nil }
+
+    let trimmedDescription = description.trimmingCharacters(in: .whitespacesAndNewlines)
+    let enriched = NIP01.socialContentTags(
+      content: trimmedDescription,
+      isSensitive: isSensitive,
+      sensitiveReason: sensitiveReason,
+      mediaMetadata: boundedMetadata,
+      parseProfileMentions: parseProfileMentions,
+      baseNIP: .nip68
+    )
+
+    var tags: [EventTag] = []
+    let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !trimmedTitle.isEmpty {
+      tags.append(EventTag(id: "title", otherInformation: trimmedTitle))
+    }
+    tags.append(contentsOf: enriched.tags)
+
+    return NostrWriteEventDraft(
+      kind: .custom(LookupOnlyEventKind.picture),
+      tags: tags,
+      content: enriched.content,
+      nips: enriched.nips
+    )
+  }
+}
+
+enum NIPA0 {
+  /// Converts normalized bars (`0...1`) and duration into NIP-A0 `imeta` fields.
+  static func imetaMetadataTags(samples: [Double], duration: TimeInterval) -> [[String]] {
+    var tags: [[String]] = []
+    if duration.isFinite, duration > 0 {
+      tags.append(["duration", String(format: "%.2f", duration)])
+    }
+    let validSamples = samples.filter(\.isFinite)
+    if !validSamples.isEmpty {
+      let encoded = validSamples.map { sample in
+        String(min(100, max(0, Int((sample * 100).rounded()))))
+      }.joined(separator: " ")
+      tags.append(["waveform", encoded])
+    }
+    return tags
+  }
+
+  /// Builds a NIP-A0 root voice message (kind 1222) carrying the audio URL and `imeta`.
+  static func voiceMessage(
+    audioURL: URL,
+    metadataTags: [[String]],
+    isSensitive: Bool = false,
+    sensitiveReason: String? = nil
+  ) -> NostrWriteEventDraft? {
+    guard let scheme = audioURL.scheme?.lowercased(),
+      ["http", "https"].contains(scheme),
+      audioURL.host?.isEmpty == false
+    else { return nil }
+
+    var tags: [EventTag] = [NIP92.imetaTag(from: metadataTags)]
+    var nips: Set<NostrWriteEventDraft.NIP> = [.nipA0, .nip92]
+    if isSensitive {
+      tags.append(NIP36.contentWarningTag(reason: sensitiveReason))
+      nips.insert(.nip36)
+    }
+
+    return NostrWriteEventDraft(
+      kind: .custom(LookupOnlyEventKind.voiceMessage),
+      tags: tags,
+      content: audioURL.absoluteString,
+      nips: nips
     )
   }
 }
@@ -2314,6 +2468,219 @@ enum NIP18 {
       content: originalEventJSON,
       nips: [.nip18]
     )
+  }
+
+  /// Relay URLs with credentials or query parameters are private connection
+  /// details and cannot become public event tags.
+  static func shareableRelayURL(_ url: URL) -> URL? {
+    guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+      components.scheme?.lowercased() == "wss", components.host?.isEmpty == false,
+      components.user == nil, components.password == nil,
+      components.query == nil, components.fragment == nil
+    else { return nil }
+    return url
+  }
+
+  enum RepostError: LocalizedError {
+    case missingSource
+    case expired
+
+    var errorDescription: String? {
+      switch self {
+      case .missingSource: return "Couldn’t find a relay for the original post"
+      case .expired: return "Original post expired"
+      }
+    }
+  }
+
+  @MainActor
+  static func prepareRepost(
+    of reference: NostrEventReference,
+    relayURLs: [URL],
+    allowsExternalRelayReads: Bool,
+    modelContainer: ModelContainer
+  ) async throws -> NostrWriteEventDraft {
+    let store = NostrEventStore.shared
+    if await store.isExpired(reference) { throw RepostError.expired }
+    let original = try await store.event(id: reference.id)
+    if let source = await store.sourceRelayURL(eventID: reference.id) {
+      return try sourcedRepost(of: reference, original: original, relayURL: source)
+    }
+    await RelayEventIngester.shared.flushNow()
+    if let source = await store.sourceRelayURL(eventID: reference.id) {
+      return try await sourcedRepost(of: reference, original: store.event(id: reference.id), relayURL: source)
+    }
+
+    // Older cache entries may predate source tracking. Prove a relay serves
+    // the original before advertising it. The repost's write relays alone
+    // tell us nothing about where the original can be read.
+    let plan = await EmbeddedEventLookup.relayReadPlan(
+      hints: reference.relayHints,
+      authorPublicKey: allowsExternalRelayReads ? reference.publicKey : nil,
+      activeRelayURLs: relayURLs,
+      modelContainer: modelContainer
+    )
+    let relays = allowsExternalRelayReads ? plan.allRelayURLs : plan.trustedRelayURLs
+    guard let kind = reference.kind,
+      let filter = EmbeddedEventLookup.filterJSON(["ids": [reference.id], "kinds": [kind], "limit": 1])
+    else { throw RepostError.missingSource }
+    _ = await EmbeddedEventLookup.query(
+      filterJSON: filter, relays: relays, stopsAtFirstEvent: true,
+      accepting: { EmbeddedEventLookup.matches($0, reference) }
+    )
+    try Task.checkCancellation()
+    await RelayEventIngester.shared.flushNow()
+    if await store.isExpired(reference) { throw RepostError.expired }
+    guard let source = await store.sourceRelayURL(eventID: reference.id) else {
+      throw RepostError.missingSource
+    }
+    return try await sourcedRepost(of: reference, original: store.event(id: reference.id), relayURL: source)
+  }
+
+  static func sourcedRepost(
+    of reference: NostrEventReference,
+    original: Event?,
+    relayURL: URL
+  ) throws -> NostrWriteEventDraft {
+    guard let original, EmbeddedEventLookup.matches(original, reference),
+      NostrEventVerifier.shared.isValid(original),
+      let url = shareableRelayURL(relayURL)
+    else { throw RepostError.missingSource }
+    let json = original.tags.contains { $0.id == "-" }
+      ? ""
+      : String(decoding: try JSONEncoder().encode(original), as: UTF8.self)
+    let expiration = NIP40.expiration(of: original)
+    guard !NIP40.hasExpired(expiration) else { throw RepostError.expired }
+    let draft = repost(
+      eventID: original.id, publicKey: original.publicKey, eventKind: original.kind.integerValue,
+      relayHint: url.absoluteString, originalEventJSON: json
+    )
+    guard let expirationTimestamp = NIP40.timestamp(of: original) else { return draft }
+    return NostrWriteEventDraft(
+      kind: draft.kind,
+      tags: draft.tags + [EventTag(id: "expiration", otherInformation: String(expirationTimestamp))],
+      content: draft.content,
+      nips: draft.nips
+    )
+  }
+}
+
+enum NIP09 {
+  enum DeletionError: LocalizedError {
+    case unavailable, noRelays
+
+    var errorDescription: String? {
+      switch self {
+      case .unavailable: return "This post is unavailable for deletion"
+      case .noRelays: return "No publication relays found for this post"
+      }
+    }
+  }
+
+  static func supports(kind: Int) -> Bool {
+    TextNoteFeedPolicy.rawEventKinds.contains(kind) || kind == 1111 || kind == 7
+  }
+
+  static func canDelete(_ reference: NostrEventReference, as publicKey: String?) -> Bool {
+    guard let publicKey, reference.publicKey == publicKey, reference.kind.map(supports(kind:)) == true
+    else { return false }
+    return hex_decode(reference.id)?.count == 32
+  }
+
+  static func deletion(of reference: NostrEventReference) throws -> NostrWriteEventDraft {
+    guard let kind = reference.kind, supports(kind: kind), hex_decode(reference.id)?.count == 32
+    else { throw DeletionError.unavailable }
+    return NostrWriteEventDraft(
+      kind: .custom(5),
+      tags: [EventTag(id: "e", otherInformation: reference.id), EventTag(id: "k", otherInformation: String(kind))],
+      content: "", nips: [.nip09]
+    )
+  }
+
+  static func matches(_ event: Event, target: NostrEventReference) -> Bool {
+    guard event.kind.integerValue == 5, canDelete(target, as: event.publicKey), let kind = target.kind
+    else { return false }
+    return event.tags.filter { $0.id == "e" }.map(\.otherInformation) == [[target.id]]
+      && event.tags.filter { $0.id == "k" }.map(\.otherInformation) == [[String(kind)]]
+      && !event.tags.contains { $0.id == "a" }
+  }
+}
+
+/// Retries the same signed deletion on each relay until that relay confirms
+/// it. One destination's refusal must not stop the remaining destinations.
+@MainActor
+enum PostDeletionPublisher {
+  private struct Destination: Hashable {
+    let eventID: String
+    let relayURL: URL
+  }
+
+  private static var inFlight = Set<Destination>()
+
+  static func legacyRelayURLs(for author: String, nostrData: NostrData) -> [URL] {
+    nostrData.storedRelays.writeRelayAddresses.compactMap(URL.init(string:))
+      + PublishedRelayListStore.writeURLs(ownerPublicKey: author, modelContainer: nostrData.modelContainer)
+  }
+
+  static func queueDeletion(
+    of reference: NostrEventReference,
+    privateKeyHex: String,
+    legacyRelayURLs: [URL],
+    store: NostrEventStore = .shared,
+    ingester: RelayEventIngester = .shared
+  ) async throws -> (request: Event, destinationCount: Int) {
+    let draft = try NIP09.deletion(of: reference)
+    let request = try PostEventContent(privateKeyHex: privateKeyHex, draft: draft).event
+    let count = try await store.queuePostDeletion(
+      request,
+      target: reference,
+      legacyRelayURLs: legacyRelayURLs
+    )
+    await ingester.announceStoredEvents([request])
+    return (request, count)
+  }
+
+  @discardableResult
+  static func sendPending(
+    author: String,
+    targetID: String? = nil,
+    store: NostrEventStore = .shared
+  ) async -> Int {
+    guard let pending = try? await store.pendingPostDeletions(author: author, targetID: targetID)
+    else { return 0 }
+    var destinations = pending.filter {
+      inFlight.insert(Destination(eventID: $0.targetID, relayURL: $0.relayURL)).inserted
+    }[...]
+    // Snapshot before consuming the queue so cancellation also releases
+    // work assigned to this run but not started.
+    let reserved = destinations.map { Destination(eventID: $0.targetID, relayURL: $0.relayURL) }
+    defer { inFlight.subtract(reserved) }
+
+    return await withTaskGroup(of: Bool.self) { group in
+      func startNext() {
+        guard !Task.isCancelled, let delivery = destinations.popFirst() else { return }
+        group.addTask {
+          let accepted = await withCheckedContinuation { continuation in
+            NostrEventPublishOperation(event: delivery.request, relayURL: delivery.relayURL) {
+              if case .success = $0 { continuation.resume(returning: true) }
+              else { continuation.resume(returning: false) }
+            }.start()
+          }
+          guard accepted else { return false }
+          do {
+            try await store.confirmPostDeletion(delivery)
+            return true
+          } catch { return false }
+        }
+      }
+      for _ in 0..<min(6, destinations.count) { startNext() }
+      var confirmed = 0
+      for await accepted in group {
+        if accepted { confirmed += 1 }
+        startNext()
+      }
+      return confirmed
+    }
   }
 }
 
@@ -2651,6 +3018,7 @@ enum NostrPublishError: LocalizedError {
   case relayRejected(URL, String)
   case relayTimeout(URL)
   case relayClosed(URL, String)
+  case relayDoesNotAdvertiseExpiration(URL)
 
   var errorDescription: String? {
     switch self {
@@ -2660,6 +3028,8 @@ enum NostrPublishError: LocalizedError {
       return "\(relayURL.absoluteString) did not confirm the event"
     case .relayClosed(let relayURL, let reason):
       return "\(relayURL.absoluteString) closed the connection: \(reason)"
+    case .relayDoesNotAdvertiseExpiration(let relayURL):
+      return "\(MediaUploadDebug.endpointLabel(relayURL)) does not advertise expiring posts"
     }
   }
 }
@@ -2737,6 +3107,10 @@ private final class NostrEventPublishOperation {
   private func handle(_ socketEvent: RelaySocketEvent, on socket: RelaySocket) {
     switch socketEvent {
     case .opened:
+      guard !NIP40.hasExpired(NIP40.expiration(of: event)) else {
+        finish(.failure(NIP18.RepostError.expired))
+        return
+      }
       do {
         let message = try ClientMessage.event(event).string()
         socket.send(message) { [weak self] error in
@@ -2823,6 +3197,27 @@ class PostEventContent {
   func sendToNostr(relayUrl: URL, contentSafety: ContentSafetyStore, completion: ((Result<URL, Error>) -> Void)? = nil) {
     do {
       try contentSafety.requirePublication(as: event.publicKey)
+      let expiration = NIP40.expiration(of: event)
+      if NIP40.hasExpired(expiration) { throw NIP18.RepostError.expired }
+      if let expiration, NIP18.repostKinds.contains(event.kind.integerValue) {
+        Task { @MainActor in
+          guard await NIP40.relaySupportsExpiration(relayUrl) else {
+            completion?(.failure(NostrPublishError.relayDoesNotAdvertiseExpiration(relayUrl)))
+            return
+          }
+          guard !NIP40.hasExpired(expiration) else {
+            completion?(.failure(NIP18.RepostError.expired))
+            return
+          }
+          do {
+            try contentSafety.requirePublication(as: event.publicKey)
+            self.publish(relayUrl: relayUrl, completion: completion)
+          } catch {
+            completion?(.failure(error))
+          }
+        }
+        return
+      }
       publish(relayUrl: relayUrl, completion: completion)
     } catch {
       completion?(.failure(error))
@@ -2841,7 +3236,21 @@ class PostEventContent {
     NostrEventPublishOperation(
       event: event,
       relayURL: relayUrl,
-      completion: { result in completion?(result) }
+      completion: { [event] result in
+        guard case .success = result, NIP09.supports(kind: event.kind.integerValue) else {
+          completion?(result)
+          return
+        }
+        Task { @MainActor in
+          let hasLateDeletion = (try? await NostrEventStore.shared.recordPostPublication(
+            eventID: event.id, relayURL: relayUrl
+          )) == true
+          completion?(result)
+          if hasLateDeletion {
+            await PostDeletionPublisher.sendPending(author: event.publicKey, targetID: event.id)
+          }
+        }
+      }
     ).start()
   }
 }

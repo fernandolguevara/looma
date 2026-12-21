@@ -194,6 +194,13 @@ final class VideoFeedController: ObservableObject {
   private func admitted(_ candidates: [VideoFeedItem]) async -> [VideoFeedItem] {
     await VideoAdmission.admitted(candidates, checksPlayability: checksPlayability)
   }
+
+  #if DEBUG
+    func seedItemsForTesting(_ items: [VideoFeedItem]) {
+      self.items = items
+      self.outcome = .found
+    }
+  #endif
 }
 
 /// Which videos of a batch may be listed: not known to be dead, and, when
@@ -277,12 +284,15 @@ final class VideoReelFeedController: ObservableObject {
 
   @Published private(set) var items: [VideoFeedItem]
   @Published private(set) var isLoading = false
+  @Published private var isCheckingCachedVideos = false
   /// Whether a stage still has older posts to read.
   @Published private(set) var hasMore = true
 
   /// As in the grid: with Ask First nothing is downloaded, so nothing is
   /// checked ahead.
   var checksPlayability = true
+
+  var isLoadingMore: Bool { isLoading || isCheckingCachedVideos }
 
   private let seedHashtags: Set<String>
   private let excludedIDs: Set<String>
@@ -395,11 +405,15 @@ final class VideoReelFeedController: ObservableObject {
         : candidates
       insert(ready, stage: index)
       let readyIDs = Set(ready.map(\.id))
-      pending.append((candidates.filter { !readyIDs.contains($0.id) }, index))
+      let unchecked = candidates.filter { !readyIDs.contains($0.id) }
+      if !unchecked.isEmpty { pending.append((unchecked, index)) }
     }
 
+    guard !pending.isEmpty else { return }
+    isCheckingCachedVideos = true
     Task { [weak self] in
-      for entry in pending where !entry.videos.isEmpty {
+      defer { self?.isCheckingCachedVideos = false }
+      for entry in pending {
         guard let self, !Task.isCancelled else { return }
         _ = await self.admit(entry.videos, stage: entry.stage)
       }

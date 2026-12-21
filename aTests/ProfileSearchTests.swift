@@ -1,8 +1,11 @@
 import AVFoundation
 import Foundation
+import ImageIO
 import Kingfisher
 import NostrKit
+import SDWebImageSwiftUI
 import SwiftData
+import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 import XCTest
@@ -456,6 +459,66 @@ final class ProfileSearchTests: XCTestCase {
     XCTAssertEqual(ComposerReferencePills.textLocation(forDisplayLocation: 5, pills: pills), (text as NSString).length)
   }
 
+  func testComposerDrawsProfileMentionsAsUsernamePillsWhileKeepingUnderlyingNpub() throws {
+    let npub = try XCTUnwrap(bech32_pubkey(alicePublicKey))
+    let atToken = "@\(npub)"
+    let nostrToken = "nostr:\(npub)"
+    let text = "Hi \(atToken) and \(nostrToken)"
+
+    let pills = ComposerReferencePills.ranges(in: text)
+    let firstStart = 3
+    let firstLength = (atToken as NSString).length
+    let secondStart = firstStart + firstLength + 5
+    let secondLength = (nostrToken as NSString).length
+    XCTAssertEqual(pills, [
+      NSRange(location: firstStart, length: firstLength),
+      NSRange(location: secondStart, length: secondLength),
+    ])
+
+    let matchedLabel = ComposerReferencePills.label(for: atToken) { key in
+      key == alicePublicKey ? "Alice" : nil
+    }
+    let matchedNostrLabel = ComposerReferencePills.label(for: nostrToken) { key in
+      key == alicePublicKey ? "Alice" : nil
+    }
+    XCTAssertEqual(matchedLabel, "@Alice")
+    XCTAssertEqual(matchedNostrLabel, "@Alice")
+    XCTAssertEqual(ComposerReferencePills.appearance(for: atToken), .inlineBoldTint)
+    XCTAssertEqual(ComposerReferencePills.appearance(for: nostrToken), .inlineBoldTint)
+    let eventLink = NostrEventReference(id: String(repeating: "e", count: 64)).canonicalLink
+    XCTAssertEqual(ComposerReferencePills.appearance(for: eventLink), .pill)
+
+    let fallbackLabel = ComposerReferencePills.label(for: atToken) { _ in nil }
+    XCTAssertEqual(fallbackLabel, npub.accordionString(index: 8))
+
+    let afterFirstPill = firstStart + firstLength
+    XCTAssertEqual(ComposerReferencePills.displayLocation(forTextLocation: afterFirstPill, pills: pills), 4)
+    XCTAssertEqual(ComposerReferencePills.textLocation(forDisplayLocation: 4, pills: pills), afterFirstPill)
+
+    let editedText = "Hi \(atToken.dropLast())"
+    XCTAssertTrue(
+      ComposerReferencePills.ranges(in: editedText).isEmpty,
+      "Deleting a character from the mention restores plain npub text"
+    )
+    XCTAssertNil(
+      ComposerMentionEditing.activeQuery(
+        in: "Hi \(atToken)",
+        selection: NSRange(location: 3 + firstLength, length: 0)
+      ),
+      "Completed @npub pill does not reopen mention search"
+    )
+    XCTAssertNil(
+      ComposerMentionEditing.activeQuery(
+        in: editedText,
+        selection: NSRange(location: (editedText as NSString).length, length: 0)
+      ),
+      "Deleting backward over a mention pill does not trigger mention search"
+    )
+
+    XCTAssertEqual(NIP27.normalizedContent(text), "Hi \(nostrToken) and \(nostrToken)")
+    XCTAssertEqual(NIP27.profileMentionPublicKeys(in: text), [alicePublicKey])
+  }
+
   func testComposerIgnoresHashInsideAWord() {
     let text = "I write C#"
     let selection = NSRange(location: (text as NSString).length, length: 0)
@@ -723,6 +786,65 @@ final class ProfileSearchTests: XCTestCase {
 }
 
 final class AvatarImageTierTests: XCTestCase {
+  @MainActor
+  func testTransparentGIFHidesTheAvatarPlaceholderAfterLoading() async throws {
+    let size: CGFloat = 88
+    let frame = UIGraphicsImageRenderer(size: CGSize(width: 16, height: 16)).image { context in
+      UIColor.red.setFill()
+      context.fill(CGRect(x: 0, y: 0, width: 8, height: 16))
+    }
+    let bytes = NSMutableData()
+    let destination = try XCTUnwrap(CGImageDestinationCreateWithData(bytes, UTType.gif.identifier as CFString, 2, nil))
+    let frameImage = try XCTUnwrap(frame.cgImage)
+    CGImageDestinationAddImage(destination, frameImage, nil)
+    CGImageDestinationAddImage(destination, frameImage, nil)
+    XCTAssertTrue(CGImageDestinationFinalize(destination))
+    let gif = try XCTUnwrap(SDAnimatedImage(data: bytes as Data))
+
+    let url = URL(string: "https://avatar.test/\(UUID().uuidString).gif")!
+    let pixelSize = AvatarImageTier(pointSize: size).pixelSize
+    let key = try XCTUnwrap(SDWebImageManager.shared.cacheKey(for: url, context: [
+      .imageThumbnailPixelSize: CGSize(width: pixelSize, height: pixelSize),
+    ]))
+    SDImageCache.shared.storeImage(toMemory: gif, forKey: key)
+    defer { SDImageCache.shared.removeImage(forKey: key) }
+
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+    let window = UIWindow(windowScene: scene)
+    defer { window.isHidden = true }
+    let host = UIHostingController(rootView: AvatarView(publicKey: String(repeating: "a", count: 64), url: url, size: size)
+      .frame(maxWidth: .infinity, maxHeight: .infinity)
+      .background(.white)
+      .ignoresSafeArea())
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    try await Task.sleep(for: .milliseconds(300))
+
+    let format = UIGraphicsImageRendererFormat()
+    format.scale = 1
+    let snapshot = UIGraphicsImageRenderer(size: host.view.bounds.size, format: format).image { _ in
+      host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true)
+    }
+    let image = try XCTUnwrap(snapshot.cgImage)
+    func pixel(offset: Int) throws -> [UInt8] {
+      let crop = try XCTUnwrap(image.cropping(to: CGRect(x: image.width / 2 + offset, y: image.height / 2, width: 1, height: 1)))
+      var rgba = [UInt8](repeating: 0, count: 4)
+      try rgba.withUnsafeMutableBytes { buffer in
+        let context = try XCTUnwrap(CGContext(
+          data: buffer.baseAddress, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+          space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        context.draw(crop, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+      }
+      return rgba
+    }
+
+    let opaque = try pixel(offset: -16)
+    XCTAssertEqual(Array(opaque.prefix(3)), [255, 0, 0], "The GIF is visible")
+    let transparent = try pixel(offset: 16)
+    XCTAssertEqual(Array(transparent.prefix(3)), [255, 255, 255], "Only the background shows through the GIF")
+  }
+
   func testAvatarSizesShareDecodedImagesAndProfileHeadersReuseTheFeedCopy() {
     let feedRow = AvatarImageTier(pointSize: 42)
     let toolbar = AvatarImageTier(pointSize: 38)
@@ -830,6 +952,74 @@ final class ProfileBannerTests: XCTestCase {
 
     XCTAssertNil(ProfileBannerImage.memoryCachedImage(for: url))
   }
+
+  func testTracksFailedBannerURLsUntilCleared() {
+    let failedURL = URL(string: "https://example.com/missing-\(UUID().uuidString).jpg")!
+    let otherURL = URL(string: "https://example.com/ok-\(UUID().uuidString).jpg")!
+
+    XCTAssertFalse(ProfileBannerImage.hasFailedLoading(for: failedURL))
+    ProfileBannerImage.markFailed(failedURL)
+    XCTAssertTrue(ProfileBannerImage.hasFailedLoading(for: failedURL))
+    XCTAssertFalse(ProfileBannerImage.hasFailedLoading(for: otherURL))
+
+    ProfileBannerImage.clearFailure(for: failedURL)
+    XCTAssertFalse(ProfileBannerImage.hasFailedLoading(for: failedURL))
+  }
+
+  @MainActor
+  func testBannerLoaderReturnsAnImageOnlyWhenItDecodes() async throws {
+    let downloader = ImageDownloader(name: UUID().uuidString)
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.protocolClasses = [BannerResponseProtocol.self]
+    downloader.sessionConfiguration = configuration
+    let cache = ImageCache(name: UUID().uuidString)
+    let manager = KingfisherManager(downloader: downloader, cache: cache)
+    manager.defaultOptions = [.cacheMemoryOnly]
+    let baseURL = try XCTUnwrap(URL(string: "https://banner.test/\(UUID().uuidString)"))
+    let bannerURL = baseURL.appendingPathComponent("banner.png")
+    let image = await ProfileBannerImage.load(for: bannerURL, using: manager)
+    XCTAssertNotNil(image)
+    XCTAssertFalse(ProfileBannerImage.hasFailedLoading(for: bannerURL))
+
+    for filename in ["missing.png", "invalid.png"] {
+      let url = baseURL.appendingPathComponent(filename)
+      defer { ProfileBannerImage.clearFailure(for: url) }
+      let image = await ProfileBannerImage.load(for: url, using: manager)
+      XCTAssertNil(image, filename)
+      XCTAssertTrue(ProfileBannerImage.hasFailedLoading(for: url), filename)
+    }
+  }
+}
+
+private final class BannerResponseProtocol: URLProtocol {
+  override class func canInit(with request: URLRequest) -> Bool {
+    request.url?.host == "banner.test"
+  }
+
+  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+  override func startLoading() {
+    guard let url = request.url,
+      let response = HTTPURLResponse(
+        url: url, statusCode: url.lastPathComponent == "missing.png" ? 404 : 200,
+        httpVersion: nil, headerFields: ["Content-Type": "image/png"]
+      )
+    else {
+      client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+      return
+    }
+    client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+    if url.lastPathComponent == "banner.png",
+      let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aPlsAAAAASUVORK5CYII=")
+    {
+      client?.urlProtocol(self, didLoad: png)
+    } else {
+      client?.urlProtocol(self, didLoad: Data("No image".utf8))
+    }
+    client?.urlProtocolDidFinishLoading(self)
+  }
+
+  override func stopLoading() {}
 }
 
 final class ByteRangeSetTests: XCTestCase {

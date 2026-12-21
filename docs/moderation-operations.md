@@ -113,6 +113,11 @@ For an event case, recover and attach matching signed evidence before selecting
 a reporter's claimed author alone cannot trigger this combined sanction. Both
 decisions are committed atomically. "Lift Case Restrictions" lifts only active
 decisions belonging to that case, not a later sanction issued in another case.
+"Recover Signed Evidence" first checks the original signed event in the local
+event store, then checks configured relays. External lookups require the current
+account's relay-read authorization. A decision on the reported post alone does
+not require signed evidence. Attaching evidence changes the case version. A
+proposal with an older version must be returned for review before approval.
 
 Native review lists pending reports, older pages, attached evidence, relay
 hints, related-report counts, appeals and decision history. Only the reported

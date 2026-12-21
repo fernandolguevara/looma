@@ -202,7 +202,7 @@ struct VideoGridView: View {
     .onScrollPhaseChange { oldPhase, newPhase in
       isScrollInteracting = newPhase == .interacting
       pullRefresh.updatePull(distance: pullDistance, isTracking: isScrollInteracting)
-      if oldPhase == .interacting, newPhase != .interacting, pullRefresh.dragEnded() {
+      if oldPhase == .interacting, newPhase != .interacting, pullRefresh.dragEnded() == .refresh {
         startRefresh()
       }
     }
@@ -259,6 +259,7 @@ struct VideoGridView: View {
           } actions: {
             if let editVerse {
               Button("Edit My Verse", systemImage: "slider.horizontal.3", action: editVerse)
+                .buttonStyle(.inlineAction)
             }
           }
         } else {
@@ -283,7 +284,7 @@ struct VideoGridView: View {
     Button("Search Older Posts", systemImage: "clock.arrow.circlepath") {
       controller.loadMore()
     }
-    .buttonStyle(.bordered)
+    .buttonStyle(.inlineAction)
     .disabled(!controller.canLoadMore)
   }
 }

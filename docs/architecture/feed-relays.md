@@ -1,5 +1,25 @@
 # Feed, Relay and Replaceable-Event Contract
 
+## Supported post kinds
+
+Home requests notes, polls, voice posts, picture posts and reposts (kinds 6
+and 16) through the existing scope and relay plan. Profile and NIP-22 thread
+queries also request standalone voice replies. A repost can refer to a voice
+reply. Cached and live rows apply the same scope and reply rules.
+
+## Post deletion delivery
+
+A full keypair can request deletion of its own supported regular posts,
+reposts, and reactions (`kind 7`). The request signs the exact event ID and kind
+with NIP-09. The event store records relay publication acknowledgements and
+queues the same signed request for each of those destinations. For an event with
+no recorded receipts, delivery uses the observed source and currently known
+write relays. Only a relay acknowledgement clears its pending delivery. A late
+publication acknowledgement adds that destination to the existing request.
+Pending destinations are retried when the account resumes network activity. An
+acknowledgement confirms receipt of the request. Independent relays and caches
+control their own copies.
+
 ## Relay completion
 
 - A verified NIP-17 sender copy with no other `p` recipient is a self-chat,
@@ -28,11 +48,14 @@
 
 ## Relay connections
 
+- New Post starts with the selected account's active write relays. Its
+  switches change that draft's recipients. An explicitly empty selection
+  stays empty. The relay addresses sent with a poll describe its vote relays.
 - Event references classify relay candidates before opening a socket. Relays
-  configured for the selected account are trusted for automatic reads; explicit
-  hints and an author's NIP-65 write relays outside that set are external. When
-  External Relay Reads protection is enabled, cache and configured relays may
-  still answer automatically, but an unresolved card or thread must show a
+  configured for the selected account are trusted for automatic reads. Public
+  caches, explicit hints and an author's NIP-65 write relays outside that set
+  are external. When relay-read protection is enabled, the on-device store and
+  configured relays may still answer automatically. An unresolved card or thread must show a
   user action and complete device-owner authentication before any external
   one-shot query. Disabling the preference preserves automatic lookup. Approval
   is scoped to that visible event lookup, not a global relay grant.
@@ -51,9 +74,9 @@
   author (`p` tag) cannot become a reference row; its note is looked up on the
   relay that sent it, unless the store already holds it (asked off the main
   thread). Resolution is visibility-driven:
-  cache and configured relays are tried first; with External Relay Reads
-  protection disabled the row continues automatically through its relay hint
-  and the author's NIP-65 write relays, while enabled protection presents the
+  local store and configured relays are tried first. With relay-read
+  protection disabled the row continues automatically through public cache,
+  its relay hint and the author's NIP-65 write relays. Enabled protection presents the
   same authenticated external-relay action used by quoted notes. Resolving the
   original replaces the row in place and never creates a second feed item
   (`NostrData.announceResolvedRepost`); nothing is written for it.
@@ -81,22 +104,58 @@
   after another; the store skips ids it already holds and keeps only events
   that verify. A repost's embedded note is stored with it when its
   signature verifies.
+  Shared and one-shot connections also supply the first observed relay for
+  each repostable event. An already-stored event may acquire this source on
+  a later verified delivery. A relay that served a repost is recorded as a
+  source for the wrapper itself. Its embedded original needs a separate
+  direct delivery to acquire a source.
 - A repost's embedded note is used only when its id and signature verify
-  (`NIP18.embeddedTextNoteEvent`); the relay connection checks it off the
+  (`NIP18.embeddedRepostEvent`); the relay connection checks it off the
   main thread with the repost. Otherwise the repost stays a reference and the
   note is read from the store or looked up, wherever the row comes from.
 - A cached feed page (`HomeFeedController.cachedItems`) reads verified notes
   and reposts from the event store (`FeedStoreReader`), narrowed in SQL by
   author, reposted author (`p` tag) and hashtag, judged by the same scope
-  rules as rows from the relays.
-- New feed rows come from the store, not from SwiftData: the controller
-  observes what each ingester write added. An event newer than the top row
-  joins the new-posts counter when the live subscription delivered it (it is
-  waiting in `HomeLiveEventAdmission`) or it was published on this device;
-  events from older pages and lookups are only read by later pages. An empty
-  feed reloads its cached page when a row it shows is stored. A repost row
+  rules as rows from the relays. Scoped queries select matching ids through
+  the author and tag indexes before loading event payloads. They keep every
+  match at the page's boundary second until ties have been ordered by id.
+- New feed rows come from the event store. The controller adds eligible rows
+  from live delivery and local publications to a bounded queue after persistence.
+  When a cache restore or another page already shows a queued post, remove it
+  from that queue and acknowledge its live backlog entry. The counter and
+  short pull read the same queue with the feed's visibility rules. Tapping
+  the counter inserts the displayed batch, and later arrivals wait for the
+  next tap. Pull to refresh requests a latest page. An empty feed can show
+  eligible rows as the ingester commits them. A repost row
   shown as a reference is completed in place when its card finds the note
   (`NostrData.observeResolvedReposts`), whichever source the row came from.
+- Home's short pull past the top inserts one eligible pending newer post,
+  using the store and then the latest relay query when the queue is empty.
+  It prepares the next eligible queued row's profile metadata while it waits
+  and checks the store once for a new feed tip when the queue is empty. Live
+  delivery and the existing latest query can replenish that queue; the reader
+  can reveal a prepared row while slower sources from the same query finish.
+  The collection animates that single insertion at the top when motion is
+  allowed, preserving its reading anchor away from the top.
+  A single status line ends when the first eligible batch is shown. Any
+  other eligible posts stay queued for the counter or the next pull. The short
+  action does not move feed cursors or commit a live rebase. A longer pull
+  draws the logo progressively before arming the full latest refresh. Once
+  the logo is half drawn, a hint fades in below it with the pull distance.
+  During the refresh, a single shimmering line in that space displays the
+  active `HomeFeedRefreshJob` step from `JobState`. The job reports the store
+  read, real source progress, the ingester flush and the feed update as those
+  steps run. Both loaders reuse the space left by the scroll view's elastic
+  pull, filling only the part that closes as the scroll view settles. The
+  status never inserts a collection row or resizes its viewport. While either
+  status is visible, a new drag can scroll through posts but cannot stretch
+  the top farther or arm another pull. When the status disappears, the scroll
+  view releases that drag's limit, including after an empty refresh. Release uses
+  the current distance, so moving back under both
+  thresholds cancels the action. The distance also drives tactile feedback on
+  supported devices. Each stage has an increasing intensity and one tick per
+  gesture.
+  Releasing, cancelling or leaving the active feed stops continuous feedback.
 - Like, repost and reply counts, and whether the selected key liked, reposted
   or answered, come from the event store (`EventEngagementReader`) on Home
   cards and thread cards; video tiles and notifications read reactions there
@@ -112,9 +171,10 @@
   event store. A card reads again asynchronously when a matching event is added.
 - The main thread reads the event store through its own read-only
   connection; every other thread reads through the pool. A synchronous read
-  on the main thread (a cached page, a lookup) therefore never waits for a
-  reader connection that ingestion or a lookup at lower priority holds, the
-  priority inversion the Thread Performance Checker reported.
+  on the main thread is limited to indexed cache lookups. Feed pages decode on
+  a background executor, including local initial pages, older pages, and the
+  stored part of a Crew gap fill. The controller checks the active generation
+  before applying a page or moving its cursor.
 - The app's own events reach the store only once a relay accepted them
   (`NostrData.storeAcceptedEvent`). A repost or reaction shows before any
   relay answers, but if every relay refuses it, nothing of it stays in the
@@ -143,21 +203,19 @@
 - A live event that was already ingested this session (from another relay or
   an earlier page) is never counted as a new post again; it is already cached
   or shown.
-- A kind `3` timestamps a complete contact-list version, not an individual
-  `p` tag. Activity therefore presents a matching account as the current-state
-  relationship “Follows you”, coalesces repeated list versions to one row per
-  follower and account, and never displays the list event's `created_at` as the
-  moment the follow began. A completed full follower scan may remove stale
-  relationships; a true “started following” notification requires an observed
-  before/after transition.
-- Persisted follow activity is keyed by the follower-target relationship. The
-  confirming kind-3 event ID is version metadata, not storage identity, because
-  one contact-list event can include multiple accounts stored on the same device.
-- The new-posts counter promises posts that are already cached. Tapping it
-  waits until the ingester has written everything the relays delivered, then
-  merges those posts with the latest relay page, so they show even when the
-  relays answer slowly or not at all. A refresh that returns nothing while
-  posts were promised keeps the counter and reports the failure.
+- A kind `3` timestamps a complete contact-list version. Follow relationships
+  appear under Followers in the profile. Activity requests likes, zaps, replies
+  and mentions, and foreground banners accept those same kinds. Existing
+  follow observations remain in the local schema for profile ranking and
+  retention.
+- A latest refresh shows eligible new rows already on the device first. Storage
+  batches add verified rows to the active scope while requests are still running.
+  The pull indicator ends when the first new rows are shown or the configured
+  relays have settled. The refresh still folds in late rows and the live handoff.
+  If a source remains unanswered, the current reading window and older cursor
+  stay in place. Leaving the scope cancels that pull's latest
+  requests without affecting the live feed. Incomplete coverage keeps the
+  pending posts when the refresh cannot commit a page.
 - A relay's retry budget refills only after its connection has carried traffic
   (a received frame or an answered ping). A socket that opens and then fails on
   the first frame does not refill it, so a relay that cannot be used runs out
@@ -251,6 +309,10 @@
   shows its `JobState` (step, lists read, relays not answering) and nothing
   that its events did not report. **Recalculate Now** bypasses both deadlines and requests every
   direct follow's list even if fresh, then ranks once after the pass.
+  After a refused query, timeout or connection failure, Crew defers requests
+  of the same kind to that URL for one minute. Deferred sources stay pending
+  for the next pass. A recovered network clears these pauses. Latest Crew
+  outbox reads use the same rule with a separate cooldown for posts.
   Advance **Last calculated** only when saving a new calculation.
 - Preserve usable lists on incomplete reads. Retry outstanding work with
   backoff and show incomplete coverage. Keep the previous ranking on a failed
@@ -279,6 +341,13 @@ protection is enabled.
 
 - Advancing a cursor must not create gaps across relays with different latency.
 - Deduplication is by stable event identity and does not change cursor coverage.
+- Older pages that add no visible rows may advance automatically only with a
+  strictly earlier cursor and within the current load's boundary budget. At
+  the budget limit, the footer lets the reader continue. A request that
+  stalls or returns no usable cursor lets the reader retry at the same place.
+  The near-end callback cannot restart a paused load, and the skeleton is
+  shown only during an active request. Losing network or configured relay
+  availability does not mark the feed as exhausted.
 - Cached rows may be shown immediately, but cache display and network completion
   are separate states.
 - Refreshing or inserting events must preserve the visible reading position.
@@ -365,6 +434,11 @@ protection is enabled.
   a batch or connection limit must never become a total identity limit.
 - Rows keep public-key identity while metadata arrives so names and avatars can
   update without dropping contacts or changing navigation targets.
+- A profile header adds its banner strip only after the image is decoded.
+  While the address is pending or unavailable, the details use the ordinary
+  header layout. A single pull refreshes profile metadata and contacts, retries
+  the avatar and banner, and merges missing posts within the loaded range from
+  the store and current relay page. Older pagination keeps its own cursor.
 - The keys stored on this device (Keys list and sidebar) read the cache only, so
   their kind `0` is refreshed explicitly: at launch, on returning to the app,
   when the network comes back, when a key is added, on opening Keys and on
@@ -389,17 +463,27 @@ protection is enabled.
   and invisible-only names, so "Leo Wandersleb" or "Jack 🌱" are shown as
   written. `String.isValidUsername()` is the stricter rule for the handle typed
   in the profile editor and is never used to judge a published name.
-- A followers count is a lower bound until a scan completes
-  (`followedByRefreshedAt` is set). The UI shows it as "N+" and a running scan
-  never lowers or zeroes a stored count. Partial follower writes are throttled
-  and the completed scan reconciles the final list.
+- Until the first complete scan, the UI shows known followers as "N+". Partial
+  writes persist only newly discovered keys, in throttled batches. Only full
+  exhaustion establishes the full-scan timestamp and reconciles removed
+  followers. Incomplete scans retain prior counts and refresh timestamps.
 
 ## Required regression scenarios
 
+- The active Home collection drives the native tab bar's scroll behavior.
+  The collection registers with its screen and the selected tab's bottom
+  edge. An inert swipe preview does not register.
+
+- Partial deletion acknowledgements leave only outstanding relays in the
+  queue, including newly acknowledged publication destinations. A signed
+  deletion by the original author prevents an embedded repost from showing it.
+- Unliking an already confirmed like (`kind 7`) requests NIP-09 deletion of the
+  confirmed reaction event(s) using the shared deletion queue and ignores
+  taps while a like is still unconfirmed.
 - A relay that opens its socket and fails before delivering a frame exhausts
   its retries; opening alone never refills the budget.
-- Repeated kind `3` versions from one follower produce one current-state
-  Activity row, not multiple time-stamped follow notifications.
+- A profile's follower scan reports the accounts that follow it without
+  producing an Activity row or a foreground notification.
 - A slow relay responds after a fast relay without losing intermediate events.
 - More relay URLs than the concurrency limit still cover every author.
 - Crew reach uses an inline single-selection picker. The status rows and

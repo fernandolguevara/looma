@@ -32,7 +32,9 @@ consumed at signing call sites:
 - Like
 - Repost
 - New Post
+- Delete Post (including a repost)
 - Reply
+- Open Messages
 - New Message
 - Follow or Unfollow
 - Edit Profile
@@ -59,7 +61,7 @@ reuse an existing action whose label and security meaning match.
 
 `Moderation` covers every request to the moderation service that the person
 starts with this account: an appeal, and the staff tools that publish, review,
-decide, return a review, send official notifications or change roles. A report
+decide, recover signed evidence, return a review, send official notifications or change roles. A report
 filed from the moderation form uses `Public Report`. Requests the app makes on
 its own, such as reading the session, account status or a moderation queue,
 are reads and never prompt.
@@ -88,19 +90,28 @@ grant for the selected public key. Relay detail screens and the eventual list
 publication reuse that grant instead of prompting twice. Changing accounts or
 backgrounding the app invalidates it.
 
+`Open Messages` protects the inbox, the recipient picker and chats entered
+directly from profiles. Unlocking grants access only to that messaging visit
+in the current navigation stack and for the selected account. Opening a chat
+from the unlocked inbox shares the grant. Leaving the messaging routes,
+changing accounts or backgrounding the app requires a new unlock. Opening
+these screens uses device-owner authentication without creating a Nostr event.
+`New Message` controls authentication when sending and is independent.
+
 ## External relay read privacy
 
-`External Relay Reads` is stored per public key beside the signing policies,
+`Ask Before Contacting External Relays` is stored per public key beside the signing policies,
 but it is not a signing action and never reads the private key. A read-only
 account configures it too, since reading also reveals the device's IP address. It protects a
 network privacy boundary: a relay outside the selected account's configured
 set can observe the device IP address and the referenced event being requested.
 
-When enabled, event lookups may use the cache and configured relays normally.
-If the event still requires an explicit relay hint or an author's NIP-65 write
-relay outside that set, the card or thread shows `Authenticate and Load` before
-opening the external socket. Successful device-owner authentication approves
-only that visible lookup. When disabled, the existing automatic lookup remains.
+When enabled, exact event lookups may use the on-device cache and configured
+relays normally. When another source is needed, the card or thread shows
+`Authenticate and Load` before contacting any external source, including
+Primal's public cache, relay hints and the author's NIP-65 write relays. One
+successful device-owner authentication approves all of those sources for that
+visible lookup. When disabled, all of those sources can be tried automatically.
 
 Every lookup that can reach an external relay takes `allowsExternalRelayReads`
 explicitly; none defaults to allowing it, so a new call site has to decide.
@@ -137,6 +148,10 @@ those posts still follow the active account’s authentication preference.
   settings, and can configure External Relay Reads.
 - With External Relay Reads protection enabled, a profile page never routes to
   the author's write relays until approved; Crew routing is unaffected.
+- With relay-read protection enabled, a public cache outside the configured
+  relay list requires approval even for a reference with no relay hints.
+  Explicitly configuring that exact cache URL lets it behave like any other
+  configured relay. Canceling authentication keeps all outside sources gated.
 - Canceling Relay Changes authentication in the welcome relay step leaves the
   relay configuration unchanged.
 - An identity switch while authentication is pending cannot authorize the new

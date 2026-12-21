@@ -1,5 +1,7 @@
 import XCTest
 import NostrKit
+import GRDB
+import SwiftUI
 @testable import a
 
 final class ThreadProtocolTests: XCTestCase {
@@ -113,6 +115,42 @@ final class ThreadProtocolTests: XCTestCase {
     XCTAssertEqual(tagValue("p", in: draft), rootAuthor)
     XCTAssertTrue(draft.nips.contains(.nip22))
     XCTAssertFalse(draft.nips.contains(.nip10))
+  }
+
+  func testVoiceReplyKeepsItsNIP22TargetInTheThreadAndProfile() async throws {
+    let root = ThreadReference.event(id: rootID, kind: 1222, publicKey: rootAuthor, relayHints: [])
+    let target = ThreadTarget(focused: root)
+    let strategy = NIP22ThreadStrategy()
+    let draft = try strategy.makeReplyDraft(
+      content: "https://cdn.example.com/reply.ogg", target: target, parseProfileMentions: false
+    )
+    let event = try NostrEventFactory.signedEvent(
+      privateKeyHex: String(repeating: "1", count: 64),
+      kind: .custom(1244), tags: draft.tags, content: draft.content,
+      createdAt: Timestamp(timestamp: 100)
+    )
+    let query = try strategy.replyQuery(for: target, cursor: nil, limit: 10)
+    XCTAssertEqual(query.eventKinds, [1111, 1244])
+    let item = try XCTUnwrap(ThreadItem(event: event))
+    XCTAssertTrue(strategy.isDirectChild(item, of: target))
+    XCTAssertEqual(item.kind, 1244)
+    XCTAssertEqual(item.parent?.eventID, rootID)
+    XCTAssertNil(FeedItem(networkEvent: event))
+    let profilePost = try XCTUnwrap(FeedItem(networkEvent: event, includeReplies: true))
+    XCTAssertEqual(profilePost.nativeThreadTarget, item.target)
+    XCTAssertEqual(ThreadReplyContext(feedItem: profilePost)?.target.focused.eventID, rootID)
+    XCTAssertEqual(LookupOnlyEvent(event: event)?.post, profilePost)
+
+    let store = try NostrEventStore(writer: DatabaseQueue())
+    try await store.insert([event])
+    let cutoff = Date(timeIntervalSince1970: 1_000)
+    XCTAssertTrue(FeedStoreReader.items(scope: .global, through: cutoff, limit: 10, store: store).isEmpty)
+    XCTAssertEqual(
+      FeedStoreReader.items(scope: .profile(pubkey: event.publicKey), through: cutoff, limit: 10, store: store),
+      [profilePost]
+    )
+    let engagement = await EventEngagementReader.engagement(for: [rootID], store: store)
+    XCTAssertEqual(engagement.replyIDs(to: rootID), [event.id])
   }
 
   func testNIP22NestedReplyPreservesRootAndTargetsCommentParent() throws {
@@ -479,6 +517,47 @@ final class ThreadControllerTests: XCTestCase {
     controller.cancel()
 
     XCTAssertEqual(repository.cancelCount, 2)
+  }
+
+  @MainActor
+  func testConversationConnectorFollowsContentHeight() {
+    let proposal = CGSize(width: 340, height: 1_000)
+
+    func ancestorHeight(contentHeight: CGFloat) -> CGFloat {
+      let row = ThreadConversationRow {
+        Circle().frame(width: 44, height: 44)
+      } content: {
+        Color.clear.frame(height: contentHeight)
+      }
+      return UIHostingController(rootView: row).sizeThatFits(in: proposal).height
+    }
+
+    XCTAssertEqual(ancestorHeight(contentHeight: 36), 68, accuracy: 1)
+    XCTAssertEqual(ancestorHeight(contentHeight: 84), 104, accuracy: 1)
+
+    let earlier = ThreadConversationRow(avatarHeight: 0, bottomPadding: 0) {
+      EmptyView()
+    } content: {
+      Text("Show Earlier Notes").frame(minHeight: 44)
+    }
+    let height = UIHostingController(rootView: earlier).sizeThatFits(in: proposal).height
+    XCTAssertEqual(height, 44, accuracy: 1)
+  }
+
+  func testReplySummaryConnectorStaysInAvatarGutterInBothLayoutDirections() {
+    let row = CGRect(x: 0, y: 0, width: 320, height: 240)
+    let leftAvatars = CGRect(x: 50, y: 206, width: 38, height: 22)
+    let rightAvatars = CGRect(x: row.maxX - leftAvatars.maxX, y: 206, width: 38, height: 22)
+
+    let left = ThreadReplySummaryConnector(avatarStack: leftAvatars, layoutDirection: .leftToRight)
+      .path(in: row)
+    let right = ThreadReplySummaryConnector(avatarStack: rightAvatars, layoutDirection: .rightToLeft)
+      .path(in: row)
+
+    XCTAssertEqual(left.boundingRect, CGRect(x: 20, y: 44, width: 25, height: 173))
+    XCTAssertEqual(right.boundingRect, CGRect(x: 275, y: 44, width: 25, height: 173))
+    XCTAssertEqual(left.currentPoint, CGPoint(x: 45, y: leftAvatars.midY))
+    XCTAssertEqual(right.currentPoint, CGPoint(x: 275, y: rightAvatars.midY))
   }
 
   func testControllerResolvesCachedAncestorsOldestFirstWithoutAskingRelays() {

@@ -230,7 +230,27 @@ enum ComposerAttachmentProcessor {
                 fullQuality: fullQuality,
                 maximumByteCount: maximumByteCount
             )
-        case .audio, .file:
+        case .audio:
+            guard attachment.byteCount <= maximumByteCount else {
+                throw ComposerAttachmentError.preparedFileTooLarge(
+                    attachment.fileName,
+                    maximumByteCount
+                )
+            }
+            let waveform = await VoiceMessageWaveform.load(from: attachment.sourceURL)
+            let audioMetadata = NIPA0.imetaMetadataTags(
+                samples: waveform.samples,
+                duration: waveform.duration
+            )
+            return PreparedComposerAttachment(
+                uploadFile: uploadFile(
+                    for: attachment,
+                    at: attachment.sourceURL,
+                    additionalMetadataTags: audioMetadata
+                ),
+                disposableURL: nil
+            )
+        case .file:
             guard attachment.byteCount <= maximumByteCount else {
                 throw ComposerAttachmentError.preparedFileTooLarge(
                     attachment.fileName,
@@ -532,15 +552,18 @@ enum ComposerAttachmentProcessor {
         for attachment: ComposerAttachment,
         at url: URL,
         byteCount: Int64? = nil,
-        dimensions: String? = nil
+        dimensions: String? = nil,
+        additionalMetadataTags: [[String]] = []
     ) -> FileCloudUploadFile {
-        FileCloudUploadFile(
+        var metadataTags = dimensions.map { [["dim", $0]] } ?? []
+        metadataTags.append(contentsOf: additionalMetadataTags)
+        return FileCloudUploadFile(
             fileURL: url,
             fileName: url.lastPathComponent,
             mimeType: UTType(filenameExtension: url.pathExtension)?.preferredMIMEType
                 ?? attachment.mimeType,
             byteCount: byteCount ?? attachment.byteCount,
-            metadataTags: dimensions.map { [["dim", $0]] } ?? []
+            metadataTags: metadataTags
         )
     }
 
@@ -581,17 +604,105 @@ struct QuoteComposerContext: Identifiable, Hashable {
 }
 
 enum ComposerRelaySelection {
+    static func addresses(available: [String], write: [String], selection: Set<String>?) -> Set<String> {
+        (selection ?? Set(write)).intersection(available)
+    }
+
     static func urls(from addresses: Set<String>) -> [URL] {
         addresses.compactMap(URL.init(string:))
     }
 }
 
+private enum ComposerFormat: CaseIterable, Hashable {
+    case note
+    case picture
+    case voice
+    case poll
+
+    var title: String {
+        switch self {
+        case .note: String(localized: "Note")
+        case .picture: String(localized: "Picture")
+        case .voice: String(localized: "Voice")
+        case .poll: String(localized: "Poll")
+        }
+    }
+}
+
+private struct ComposerFormatSelector: View {
+    @Binding var selection: ComposerFormat
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isEnabled) private var isEnabled
+    @GestureState(resetTransaction: Transaction(animation: .smooth(duration: 0.25)))
+    private var translation: CGFloat = 0
+
+    private var formats: [ComposerFormat] { ComposerFormat.allCases }
+    private var currentIndex: Int { formats.firstIndex(of: selection) ?? 0 }
+    private var swipeWidth: CGFloat { SlidingSectionSelector<ComposerFormat>.width / 2 }
+
+    var body: some View {
+        SlidingSectionSelector(
+            sections: formats,
+            title: \.title,
+            accessibilityTitle: "Post Format",
+            selection: selection,
+            swipeProgress: { swipeProgress },
+            minimumLabelHeight: 44,
+            onSelect: select
+        )
+        .contentShape(Rectangle())
+        .highPriorityGesture(
+            DragGesture()
+                .updating($translation) { value, translation, _ in
+                    guard abs(value.translation.width) > abs(value.translation.height) else { return }
+                    translation = value.translation.width
+                }
+                .onEnded { value in
+                    guard abs(value.translation.width) > abs(value.translation.height) else { return }
+                    let step = FeedSectionPaging.step(
+                        translation: value.translation.width,
+                        velocity: value.velocity.width,
+                        width: swipeWidth
+                    )
+                    let targetIndex = min(max(currentIndex + step, 0), formats.count - 1)
+                    select(formats[targetIndex])
+                },
+            including: isEnabled ? .all : .none
+        )
+    }
+
+    private var swipeProgress: CGFloat {
+        guard !reduceMotion else { return 0 }
+        let lowerBound = -CGFloat(currentIndex)
+        let upperBound = CGFloat(max(0, formats.count - 1 - currentIndex))
+        return min(max(-translation / swipeWidth, lowerBound), upperBound)
+    }
+
+    private func select(_ format: ComposerFormat) {
+        guard selection != format else { return }
+        withAnimation(reduceMotion ? nil : .smooth(duration: 0.25)) {
+            selection = format
+        }
+    }
+}
+
 struct NewEventView: View {
     let quoteContext: QuoteComposerContext?
+    private let focusesOnOpen: Bool
+    private let composerHorizontalInset: CGFloat = 16
+    private let avatarSize: CGFloat = 44
+    private let avatarSpacing: CGFloat = 12
 
-    @State private var selectedPostingOptions: Set<String> = []
+    @State private var selectedPostingOptions: Set<String>?
+    @State private var isPostingRelaysPresented = false
+    @State private var format: ComposerFormat = .note
+    @State private var pollDraft = NIP88.PollDraft()
+    @State private var isPollSettingsExpanded = false
+    @FocusState private var focusedPollChoiceID: NIP88.PollDraft.Choice.ID?
     @State private var selectedUploadProviderID = ""
     @State private var newEvent = ""
+    @State private var pictureTitle = ""
     @State private var contentWarning: ComposerContentWarning = .none
 
     private var includeSensitiveContent: Bool { contentWarning.isSensitive }
@@ -599,9 +710,18 @@ struct NewEventView: View {
     @State private var isPosting = false
     @State private var isImportingAttachments = false
     @State private var isPhotoPickerPresented = false
+    @State private var isPicturePickerPresented = false
     @State private var isFileImporterPresented = false
+    @State private var isVoiceFileImporterPresented = false
     @State private var photoPickerItems: [PhotosPickerItem] = []
+    @State private var picturePickerItems: [PhotosPickerItem] = []
     @State private var attachments: [ComposerAttachment] = []
+    @State private var pictureAttachments: [ComposerAttachment] = []
+    @State private var voiceAttachment: ComposerAttachment?
+    @State private var voicePreviewWaveform: VoiceMessageWaveform?
+    @StateObject private var voiceRecorder = VoiceMessageRecorder()
+    @State private var isPreparingVoiceRecording = false
+    @State private var voiceStartTask: Task<Void, Never>?
     @State private var postingStatus: String?
     @State private var composerAlert: ComposerAlert?
     @State private var composerSelection = NSRange(location: 0, length: 0)
@@ -614,7 +734,9 @@ struct NewEventView: View {
     // TOOLBAR STATE
     @StateObject var toolbarState = ToolbarState()
     @ObservedObject private var fileCloudProviders = FileCloudProviderStore.shared
-    @Environment(\.presentationMode) var presentationMode
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ObservedObject private var storedRelays = NostrData.shared.storedRelays
     @Environment(\.modelContext) private var modelContext
     @EnvironmentObject var coordinator: Coordinator
     @EnvironmentObject var keyManager: KeyManager
@@ -622,141 +744,58 @@ struct NewEventView: View {
     @EnvironmentObject private var contentSafety: ContentSafetyStore
     @Query(sort: \RUserProfile.createdAt, order: .reverse) private var userProfiles: [RUserProfile]
 
-    init(quoteContext: QuoteComposerContext? = nil) {
+    init(quoteContext: QuoteComposerContext? = nil, focusesOnOpen: Bool = false) {
         self.quoteContext = quoteContext
+        self.focusesOnOpen = focusesOnOpen
     }
 
     var body: some View {
-        VStack {
-            HStack {
-                Button {
-                    cancelComposer()
-                } label: {
-                    Text("Cancel")
-                }
-                .buttonStyle(.plain)
-
-                Spacer()
-
-                Button {
-                    Task {
-                        await postEvent()
-                    }
-                } label: {
-                    ZStack {
-                        Text("Post")
-                            .opacity(isPosting ? 0 : 1)
-
-                        if isPosting {
-                            ProgressView()
-                                .controlSize(.small)
-                                .tint(Color(uiColor: .systemBackground))
-                        }
-                    }
-                }
-                .buttonStyle(ComposerPostButtonStyle())
-                .disabled(!canPost || isPosting)
-            }
-            ScrollView {
-                HStack(alignment: .top) {
-                    AvatarView(
-                        publicKey: composerPublicKey,
-                        url: composerAvatarURL,
-                        size: 70
-                    )
-                    VStack(alignment: .leading, spacing: 10) {
-                        NostrComposerInput(
-                            text: $newEvent,
-                            selection: $composerSelection,
-                            activeMentionQuery: $activeMentionQuery,
-                            placeholder: quoteContext == nil ? "Share something" : "Add a comment"
+        NavigationStack {
+            List {
+                Section {
+                    composerHeader
+                        .listRowInsets(
+                            EdgeInsets(top: 16, leading: 0, bottom: format == .poll ? 0 : 12, trailing: 0)
                         )
+                        .listRowBackground(Color.clear)
+                }
+                .listSectionMargins(.horizontal, composerHorizontalInset)
 
-                        switch activeMentionQuery?.kind {
-                        case .mention?:
-                            if !mentionSuggestions.isEmpty || peopleSearch.isSearchingRelays {
-                                ComposerMentionSuggestionList(
-                                    profiles: mentionSuggestions,
-                                    isSearching: peopleSearch.isSearchingRelays,
-                                    onSelect: insertMention
-                                )
-                            }
-                        case .hashtag?:
-                            if !hashtagSuggestions.isEmpty {
-                                HashtagSuggestionList(
-                                    suggestions: hashtagSuggestions,
-                                    onSelect: insertHashtag
-                                )
-                            }
-                        case nil:
-                            EmptyView()
-                        }
-
-                        ComposerMentionPreviewList(
-                            publicKeys: detectedMentionPublicKeys,
-                            profile: profile
-                        )
-
-                        ComposerQuotedReferenceList(content: newEvent)
-
-                        if let quoteContext {
-                            OutgoingNotePreview(
-                                event: quoteContext.event,
-                                authorDisplayName: quoteContext.authorDisplayName,
-                                authorAvatarURL: quoteContext.authorAvatarURL
-                            )
-                        }
-
-                        if !attachments.isEmpty {
-                            ComposerAttachmentStrip(
-                                attachments: $attachments,
-                                isInteractionDisabled: isPosting,
-                                onRemove: removeAttachment
-                            )
-                        }
-                    }
+                if format == .poll {
+                    pollFields
+                    pollSettings
                 }
             }
-            Spacer()
-
-            HStack(spacing: 12) {
-                attachmentMenu
-
-                if isImportingAttachments {
-                    ProgressView()
-                        .controlSize(.small)
-                        .accessibilityLabel("Importing attachments")
-                } else if let postingStatus {
-                    Text(postingStatus)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                } else if !attachments.isEmpty {
-                    Text(selectedUploadProvider?.title ?? "Choose an upload service")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-
-                Spacer(minLength: 0)
-            }
-
-            PostingOn(
-                selectedOptions: $selectedPostingOptions,
-                contentWarning: $contentWarning
-            )
+            .listStyle(.insetGrouped)
+            .listSectionSpacing(6)
+            .contentMargins(.top, 0, for: .scrollContent)
+            .scrollContentBackground(.hidden)
+            .scrollDismissesKeyboard(.interactively)
             .disabled(isPosting)
-            if let publicKey = keyManager.selectedPublicKeyHex, !contentSafety.canPublish(as: publicKey) {
-                Label(AppPublicationError.accountRestricted.localizedDescription, systemImage: "hand.raised")
-                    .font(.footnote)
+            .safeAreaInset(edge: .bottom, spacing: 0) { postingBar }
+            .navigationTitle(quoteContext == nil ? "New Post" : "Quote Post")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel", action: cancelComposer)
+                }
             }
         }
-        .padding()
+        .sheet(isPresented: $isPostingRelaysPresented) {
+            PostingOn(addresses: availablePostingRelays, selectedOptions: postingRelayBinding)
+        }
         .photosPicker(
             isPresented: $isPhotoPickerPresented,
             selection: $photoPickerItems,
             maxSelectionCount: maximumPhotoPickerSelectionCount,
             matching: .any(of: [.images, .videos]),
+            preferredItemEncoding: .current
+        )
+        .photosPicker(
+            isPresented: $isPicturePickerPresented,
+            selection: $picturePickerItems,
+            maxSelectionCount: maximumPicturePickerSelectionCount,
+            matching: .images,
             preferredItemEncoding: .current
         )
         .fileImporter(
@@ -765,25 +804,49 @@ struct NewEventView: View {
             allowsMultipleSelection: false,
             onCompletion: importFile
         )
+        .fileImporter(
+            isPresented: $isVoiceFileImporterPresented,
+            allowedContentTypes: [.audio],
+            allowsMultipleSelection: false,
+            onCompletion: importVoiceFile
+        )
         .onChange(of: photoPickerItems) { _, items in
             guard !items.isEmpty else { return }
             Task {
-                await importPhotoPickerItems(items)
+                await importPhotoPickerItems(items, target: .note)
+            }
+        }
+        .onChange(of: picturePickerItems) { _, items in
+            guard !items.isEmpty else { return }
+            Task {
+                await importPhotoPickerItems(items, target: .picture)
             }
         }
         .onChange(of: activeMentionQuery) { _, _ in
             scheduleMentionSearch()
+        }
+        .onChange(of: detectedMentionPublicKeys, initial: true) { _, publicKeys in
+            guard !publicKeys.isEmpty else { return }
+            ProfileMetadataHydrator.shared.requestMissingProfiles(
+                publicKeys: publicKeys,
+                nostrData: nostrData,
+                allowsExternalRelayReads: !keyManager.requiresAuthenticationForExternalRelayReads
+            )
         }
         .onAppear {
             if selectedUploadProviderID.isEmpty {
                 selectedUploadProviderID = fileCloudProviders.selectedProviderID
             }
         }
+        .onChange(of: keyManager.selectedPublicKeyHex) { _, _ in
+            selectedPostingOptions = nil
+            isPostingRelaysPresented = false
+        }
         .onDisappear {
             peopleSearch.cancel()
-            cleanupAttachments()
+            cleanupAllMedia()
         }
-        .interactiveDismissDisabled(isPosting || isImportingAttachments)
+        .interactiveDismissDisabled(isPosting || isImportingAttachments || isVoiceInteractionActive)
         .alert(item: $composerAlert) { alert in
             Alert(
                 title: Text(alert.title),
@@ -798,7 +861,17 @@ struct NewEventView: View {
     }
 
     private var hasPostContent: Bool {
-        !trimmedEventContent.isEmpty || !attachments.isEmpty || quoteContext != nil
+        switch format {
+        case .note:
+            return !trimmedEventContent.isEmpty || !attachments.isEmpty || quoteContext != nil
+        case .picture:
+            return !pictureAttachments.isEmpty
+                && pictureAttachments.allSatisfy { $0.kind == .image }
+        case .voice:
+            return voiceAttachment != nil && !isVoiceInteractionActive
+        case .poll:
+            return pollDraft.canPublish(question: newEvent)
+        }
     }
 
     private var canPost: Bool {
@@ -812,6 +885,17 @@ struct NewEventView: View {
             ?? fileCloudProviders.selectedProvider
     }
 
+    private var audioCapableProviders: [FileCloudProvider] {
+        fileCloudProviders.enabledProviders.filter { MediaUploadPolicy.supports(.audio, provider: $0) }
+    }
+
+    private var selectedAudioUploadProvider: FileCloudProvider? {
+        if let selected = selectedUploadProvider, MediaUploadPolicy.supports(.audio, provider: selected) {
+            return selected
+        }
+        return audioCapableProviders.first ?? selectedUploadProvider
+    }
+
     private var maximumPhotoPickerSelectionCount: Int {
         if attachments.isEmpty {
             return MediaUploadPolicy.maximumImageCount
@@ -820,47 +904,523 @@ struct NewEventView: View {
         return max(1, MediaUploadPolicy.maximumImageCount - attachments.count)
     }
 
-    private var attachmentMenu: some View {
+    private var maximumPicturePickerSelectionCount: Int {
+        max(1, NostrPicturePost.maximumPictures - pictureAttachments.count)
+    }
+
+    private var isVoiceInteractionActive: Bool {
+        isPreparingVoiceRecording || voiceRecorder.isRecording
+    }
+
+    private var composerHeader: some View {
+        HStack(alignment: .top, spacing: avatarSpacing) {
+            AvatarView(publicKey: composerPublicKey, url: composerAvatarURL, size: avatarSize)
+            VStack(alignment: .leading, spacing: 12) {
+                composerIdentity
+                switch format {
+                case .note:
+                    composerEditor
+                    if !attachments.isEmpty {
+                        ComposerAttachmentStrip(
+                            attachments: $attachments,
+                            isInteractionDisabled: isPosting,
+                            onRemove: removeAttachment
+                        )
+                    }
+                    attachmentControls
+                case .picture:
+                    TextField("Title", text: $pictureTitle)
+                        .font(.headline)
+                        .textFieldStyle(.plain)
+                    composerEditor
+                    if !pictureAttachments.isEmpty {
+                        ComposerAttachmentStrip(
+                            attachments: $pictureAttachments,
+                            isInteractionDisabled: isPosting,
+                            onRemove: removePictureAttachment
+                        )
+                    }
+                    pictureControls
+                case .voice:
+                    voiceComposerContent
+                case .poll:
+                    composerEditor
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private var composerIdentity: some View {
+        let name = Text(verbatim: composerName).fontWeight(.semibold)
+        let relays = Text("on ^[\(selectedRelayURLs().count) relay](inflect: true)")
+            .foregroundStyle(.tint)
+        return Button {
+            isPostingRelaysPresented = true
+        } label: {
+            Text("\(name) \(relays)")
+                .font(.subheadline)
+                .multilineTextAlignment(.leading)
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint("Choose posting relays")
+        .disabled(isPosting)
+    }
+
+    private var composerName: String {
+        if let publicKey = selectedPublicKeyHex,
+           let name = profile(for: publicKey)?.name, name.isValidName() {
+            return name
+        }
+        guard !composerPublicKey.isEmpty else { return "Your Account" }
+        return String(composerPublicKey.prefix(12)) + "…"
+    }
+
+    private var pollFields: some View {
+        Section {
+            ForEach(Array(pollDraft.choices.enumerated()), id: \.element.id) { index, choice in
+                let number = index + 1
+                HStack {
+                    TextField("Option \(number)", text: pollChoiceText(choice), axis: .vertical)
+                        .focused($focusedPollChoiceID, equals: choice.id)
+                        .padding(.vertical, 5)
+                    if pollDraft.choices.count > 2 {
+                        Button(role: .destructive) {
+                            if focusedPollChoiceID == choice.id {
+                                focusedPollChoiceID = nil
+                            }
+                            withAnimation(reduceMotion ? nil : .default) {
+                                pollDraft.choices.removeAll { $0.id == choice.id }
+                            }
+                        } label: {
+                            Image(systemName: "minus.circle")
+                                .foregroundStyle(.secondary)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Remove option \(number)")
+                    }
+                }
+                .frame(minHeight: 44)
+                .listRowInsets(.vertical, 0)
+            }
+            if pollDraft.choices.count < NostrPoll.maximumOptions {
+                Button("Add option…") {
+                    let choice = NIP88.PollDraft.Choice()
+                    withAnimation(reduceMotion ? nil : .default) {
+                        pollDraft.choices.append(choice)
+                    }
+                    focusedPollChoiceID = choice.id
+                }
+            }
+        }
+        .listSectionMargins(.leading, pollSectionLeadingInset)
+        .listSectionMargins(.trailing, composerHorizontalInset)
+    }
+
+    private var pollSectionLeadingInset: CGFloat {
+        composerHorizontalInset + avatarSize + avatarSpacing
+    }
+
+    private var pollSettings: some View {
+        Section {
+            DisclosureGroup("Poll Settings", isExpanded: $isPollSettingsExpanded) {
+                Toggle("Allow multiple answers", isOn: $pollDraft.allowsMultipleAnswers)
+                Toggle("Set closing date", isOn: pollHasClosingDate)
+                if let endsAt = pollDraft.endsAt {
+                    DatePicker("Closing date and time", selection: pollClosingDate(defaultDate: endsAt))
+                        .labelsHidden()
+                    if endsAt <= .now {
+                        Text("Choose a future closing date.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+        .listSectionMargins(.leading, pollSectionLeadingInset)
+        .listSectionMargins(.trailing, composerHorizontalInset)
+    }
+
+    private var pollHasClosingDate: Binding<Bool> {
+        Binding {
+            pollDraft.endsAt != nil
+        } set: { enabled in
+            withAnimation(reduceMotion ? nil : .default) {
+                pollDraft.endsAt = enabled ? (pollDraft.endsAt ?? .now.addingTimeInterval(86_400)) : nil
+            }
+        }
+    }
+
+    private func pollClosingDate(defaultDate: Date) -> Binding<Date> {
+        Binding {
+            pollDraft.endsAt ?? defaultDate
+        } set: { date in
+            guard pollDraft.endsAt != nil else { return }
+            pollDraft.endsAt = date
+        }
+    }
+
+    private func pollChoiceText(_ choice: NIP88.PollDraft.Choice) -> Binding<String> {
+        // The list can keep reading the field until the removal animation finishes.
+        Binding {
+            pollDraft.choices.first { $0.id == choice.id }?.text ?? choice.text
+        } set: { text in
+            guard let index = pollDraft.choices.firstIndex(where: { $0.id == choice.id }) else { return }
+            pollDraft.choices[index].text = text
+        }
+    }
+
+    private var composerEditor: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            NostrComposerInput(
+                text: $newEvent,
+                selection: $composerSelection,
+                activeMentionQuery: $activeMentionQuery,
+                placeholder: editorPlaceholder,
+                pillStyle: .composer { profile(for: $0)?.name },
+                focusesOnOpen: focusesOnOpen
+            )
+
+            switch activeMentionQuery?.kind {
+            case .mention?:
+                if !mentionSuggestions.isEmpty || peopleSearch.isSearchingRelays {
+                    ComposerMentionSuggestionList(
+                        profiles: mentionSuggestions,
+                        isSearching: peopleSearch.isSearchingRelays,
+                        onSelect: insertMention
+                    )
+                }
+            case .hashtag?:
+                if !hashtagSuggestions.isEmpty {
+                    HashtagSuggestionList(suggestions: hashtagSuggestions, onSelect: insertHashtag)
+                }
+            case nil:
+                EmptyView()
+            }
+
+            ComposerMentionPreviewList(publicKeys: detectedMentionPublicKeys, profile: profile)
+            if format == .note || format == .picture {
+                ComposerQuotedReferenceList(content: newEvent)
+            }
+            if let quoteContext {
+                OutgoingNotePreview(
+                    event: quoteContext.event,
+                    authorDisplayName: quoteContext.authorDisplayName,
+                    authorAvatarURL: quoteContext.authorAvatarURL
+                )
+            }
+        }
+    }
+
+    private var editorPlaceholder: String {
+        switch format {
+        case .poll:
+            return "Ask a question"
+        case .picture:
+            return "Add a caption"
+        case .note, .voice:
+            return quoteContext == nil ? "What's up?" : "Add a comment"
+        }
+    }
+
+    private var contentWarningMenu: some View {
         Menu {
+            Picker("Content Warning", selection: $contentWarning) {
+                ForEach(ComposerContentWarning.allCases) { warning in
+                    Text(warning.rawValue).tag(warning)
+                }
+            }
+        } label: {
+            Image(systemName: contentWarning.isSensitive ? "exclamationmark.bubble.fill" : "exclamationmark.bubble")
+                .font(.subheadline.weight(.medium))
+                .imageScale(.large)
+                .foregroundStyle(contentWarning.isSensitive ? Color.accentColor : Color.secondary)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Content Warning")
+        .accessibilityValue(contentWarning.rawValue)
+        .disabled(isPosting || isImportingAttachments)
+    }
+
+    private var attachmentControls: some View {
+        HStack(spacing: 0) {
             Button {
                 isPhotoPickerPresented = true
             } label: {
-                Label("Photo or Video", systemImage: "photo.on.rectangle")
+                Image(systemName: "photo.on.rectangle")
+                    .font(.subheadline.weight(.medium))
+                    .imageScale(.large)
+                    .frame(width: 44, height: 44, alignment: .leading)
+                    .contentShape(Rectangle())
             }
+            .accessibilityLabel("Photo or Video")
             .disabled(!canPresentPhotoPicker)
 
             Button {
                 isFileImporterPresented = true
             } label: {
-                Label("File", systemImage: "doc")
+                Image(systemName: "doc")
+                    .font(.subheadline.weight(.medium))
+                    .imageScale(.large)
+                    .frame(width: 44, height: 44, alignment: .leading)
+                    .contentShape(Rectangle())
             }
+            .accessibilityLabel("Attach File")
             .disabled(!attachments.isEmpty)
 
-            if !fileCloudProviders.enabledProviders.isEmpty {
-                Divider()
+            if !attachments.isEmpty, !fileCloudProviders.enabledProviders.isEmpty {
+                uploadServicePicker(providers: fileCloudProviders.enabledProviders, selectionTitle: selectedUploadProvider?.title)
+            }
+        }
+        .buttonStyle(.borderless)
+        .disabled(isPosting || isImportingAttachments)
+    }
 
-                Picker("Upload Service", selection: $selectedUploadProviderID) {
-                    ForEach(fileCloudProviders.enabledProviders) { provider in
-                        Text(provider.title).tag(provider.id)
+    private var pictureControls: some View {
+        HStack(spacing: 12) {
+            Button {
+                isPicturePickerPresented = true
+            } label: {
+                Label(
+                    pictureAttachments.isEmpty ? "Add Photos" : "Add More",
+                    systemImage: "photo.on.rectangle"
+                )
+                .font(.subheadline.weight(.medium))
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .disabled(!canPresentPicturePicker)
+
+            if !pictureAttachments.isEmpty, !fileCloudProviders.enabledProviders.isEmpty {
+                uploadServicePicker(
+                    providers: fileCloudProviders.enabledProviders,
+                    selectionTitle: selectedUploadProvider?.title
+                )
+            }
+        }
+        .buttonStyle(.borderless)
+        .disabled(isPosting || isImportingAttachments)
+    }
+
+    @ViewBuilder
+    private var voiceComposerContent: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if isVoiceInteractionActive {
+                HStack(spacing: 12) {
+                    Image(systemName: "mic.fill")
+                        .foregroundStyle(Color.red)
+
+                    if let startedAt = voiceRecorder.startedAt {
+                        TimelineView(.periodic(from: startedAt, by: 1)) { context in
+                            Text(
+                                VoiceMessageRecordingPolicy.durationString(
+                                    context.date.timeIntervalSince(startedAt)
+                                )
+                            )
+                            .font(.body.monospacedDigit())
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                        }
+                    } else {
+                        ProgressView()
+                            .controlSize(.small)
+                            .accessibilityLabel("Preparing microphone")
                     }
+
+                    Spacer(minLength: 8)
+
+                    Button("Cancel", action: cancelVoiceRecording)
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .frame(minHeight: 44)
+
+                    Button {
+                        finishVoiceRecording()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "stop.circle.fill")
+                                .accessibilityHidden(true)
+                            Text("Stop")
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .buttonStyle(.inlineAction)
+                    .disabled(!voiceRecorder.isRecording)
+                }
+                .embedCard()
+            } else if let attachment = voiceAttachment {
+                VStack(alignment: .leading, spacing: 10) {
+                    VoiceMessagePlayer(
+                        url: attachment.sourceURL,
+                        knownWaveform: voicePreviewWaveform,
+                        controlColor: coordinator.accentColorSwitcher
+                    )
+                    .id(attachment.id)
+                    .embedCard()
+
+                    HStack(spacing: 12) {
+                        Text(ByteCountFormatter.string(fromByteCount: attachment.byteCount, countStyle: .file))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+
+                        if attachment.uploadResult != nil {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.green)
+                                .accessibilityLabel("Uploaded")
+                        }
+
+                        if !audioCapableProviders.isEmpty {
+                            uploadServicePicker(
+                                providers: audioCapableProviders,
+                                selectionTitle: selectedAudioUploadProvider?.title
+                            )
+                        }
+
+                        Spacer(minLength: 8)
+
+                        Button(role: .destructive, action: removeVoiceAttachment) {
+                            HStack(spacing: 5) {
+                                Image(systemName: "trash")
+                                    .accessibilityHidden(true)
+                                Text("Remove")
+                            }
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(.red)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(isPosting)
+                    }
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 16) {
+                        Button(action: startVoiceRecording) {
+                            HStack(spacing: 6) {
+                                Image(systemName: "mic.fill")
+                                    .accessibilityHidden(true)
+                                Text("Record Voice")
+                            }
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .frame(minHeight: 44)
+                        }
+                        .buttonStyle(.inlineAction)
+
+                        Button {
+                            isVoiceFileImporterPresented = true
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "waveform")
+                                    .accessibilityHidden(true)
+                                Text("Choose Audio")
+                            }
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .frame(minHeight: 44)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Text("Record or choose an audio clip to publish as a voice post.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                .disabled(isPosting || isImportingAttachments)
+            }
+        }
+    }
+
+    private func uploadServicePicker(providers: [FileCloudProvider], selectionTitle: String?) -> some View {
+        Menu {
+            Picker("Upload Service", selection: $selectedUploadProviderID) {
+                ForEach(providers) { provider in
+                    Text(provider.title).tag(provider.id)
                 }
             }
         } label: {
-            Image(systemName: "paperclip")
-                .font(.system(size: 18, weight: .medium))
-                .foregroundStyle(.primary)
-                .frame(width: 44, height: 44)
-                .contentShape(Circle())
+            HStack(spacing: 4) {
+                Text(selectionTitle ?? "Upload Service")
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.caption2.weight(.semibold))
+                    .accessibilityHidden(true)
+            }
+            .font(.footnote.weight(.medium))
+            .foregroundStyle(.tint)
+            .fixedSize(horizontal: true, vertical: false)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .disabled(isPosting || isImportingAttachments)
-        .accessibilityLabel("Add Attachment")
+        .buttonStyle(.borderless)
+    }
+
+    private var postingBar: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if let error = contentWarning.publicationError {
+                Text(error).font(.footnote).foregroundStyle(.red)
+            }
+            if let publicKey = keyManager.selectedPublicKeyHex, !contentSafety.canPublish(as: publicKey) {
+                Label(AppPublicationError.accountRestricted.localizedDescription, systemImage: "hand.raised")
+                    .font(.footnote)
+            }
+            if isImportingAttachments {
+                ProgressView().controlSize(.small).accessibilityLabel("Importing attachments")
+            } else if let postingStatus {
+                Text(postingStatus).font(.footnote).foregroundStyle(.secondary).lineLimit(1)
+            }
+            HStack(spacing: 8) {
+                contentWarningMenu
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if quoteContext == nil {
+                    ComposerFormatSelector(selection: $format)
+                        .disabled(isPosting || isImportingAttachments || isVoiceInteractionActive)
+                }
+                Button {
+                    Task { await postEvent() }
+                } label: {
+                    ZStack {
+                        Text("Post").opacity(isPosting ? 0 : 1)
+                        if isPosting {
+                            ProgressView().controlSize(.small)
+                                .tint(Color(uiColor: .systemBackground))
+                        }
+                    }
+                }
+                .buttonStyle(ComposerPostButtonStyle())
+                .disabled(!canPost || isPosting)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(.bar)
+        .overlay(alignment: .top) { Divider() }
     }
 
     private var canPresentPhotoPicker: Bool {
         attachments.isEmpty
             || (attachments.allSatisfy { $0.kind == .image }
                 && attachments.count < MediaUploadPolicy.maximumImageCount)
+    }
+
+    private var canPresentPicturePicker: Bool {
+        pictureAttachments.count < NostrPicturePost.maximumPictures
     }
 
     private var detectedMentionPublicKeys: [String] {
@@ -970,7 +1530,10 @@ struct NewEventView: View {
     @MainActor
     private func postEvent() async {
         guard hasPostContent, !isPosting else { return }
-        if !trimmedEventContent.isEmpty, !TextNoteFeedPolicy.accepts(content: trimmedEventContent) {
+        if format != .voice,
+            !trimmedEventContent.isEmpty,
+            !TextNoteFeedPolicy.accepts(content: trimmedEventContent)
+        {
             presentComposerAlert(title: "Couldn't Post", message: TextNoteFeedPolicy.rejectedContentMessage)
             return
         }
@@ -982,7 +1545,7 @@ struct NewEventView: View {
         composerAlert = nil
         MediaUploadDebug.log(
             attemptID,
-            "POST tapped textChars=\(trimmedEventContent.count) attachments=\(attachments.count) kinds=\(attachments.map { $0.kind.rawValue }.joined(separator: ","))"
+            "POST tapped format=\(format.title.lowercased()) textChars=\(trimmedEventContent.count) attachments=\(attachments.count) pictures=\(pictureAttachments.count) hasVoice=\(voiceAttachment != nil)"
         )
 
         guard keyManager.selectedPrivateKeyHex != nil else {
@@ -992,18 +1555,29 @@ struct NewEventView: View {
             return
         }
 
+        isPosting = true
         guard let privateKeyHex = await keyManager.authorizedPrivateKey(for: .newPost) else {
+            isPosting = false
             MediaUploadDebug.log(attemptID, "POST aborted reason=authentication")
             return
         }
 
-        guard let signer = privkey_to_pubkey(privkey: privateKeyHex), contentSafety.canPublish(as: signer) else {
+        guard let signer = privkey_to_pubkey(privkey: privateKeyHex),
+              signer == keyManager.selectedPublicKeyHex
+        else {
+            isPosting = false
+            presentComposerAlert(title: "Couldn't Post", message: "The selected account changed.")
+            return
+        }
+        guard contentSafety.canPublish(as: signer) else {
+            isPosting = false
             presentComposerAlert(title: "Account Restricted", message: AppPublicationError.accountRestricted.localizedDescription)
             return
         }
 
         let relayUrls = selectedRelayURLs()
         guard !relayUrls.isEmpty else {
+            isPosting = false
             let message = "Select at least one relay before posting."
             MediaUploadDebug.log(attemptID, "POST aborted reason=no-active-relay")
             presentComposerAlert(title: "Couldn't Post", message: message)
@@ -1017,38 +1591,123 @@ struct NewEventView: View {
         var pendingContent = composedContent(with: [])
 
         do {
-            isPosting = true
-            let uploadedAttachments = try await uploadAttachments(
-                privateKeyHex: privateKeyHex,
-                attemptID: attemptID
-            )
-            pendingContent = composedContent(with: uploadedAttachments)
-            let mediaMetadata = uploadedAttachments.map(\.metadataTags)
-            let draft = NIP01.textNote(
-                content: pendingContent,
-                isSensitive: includeSensitiveContent,
-                sensitiveReason: sensitiveContentReason,
-                mediaMetadata: mediaMetadata,
-                quoteTarget: quoteContext?.target
-            )
-            let postEvent = try PostEventContent(privateKeyHex: privateKeyHex, draft: draft)
-            let fallbackPostEvent: PostEventContent?
-
-            if draft.nips.contains(.nip27) {
-                let fallbackDraft = NIP01.textNote(
+            let draft: NostrWriteEventDraft
+            let fallbackDraft: NostrWriteEventDraft?
+            let mediaMetadata: [[[String]]]
+            switch format {
+            case .note:
+                let uploadedAttachments = try await uploadAttachments(
+                    attachments,
+                    provider: selectedUploadProvider,
+                    privateKeyHex: privateKeyHex,
+                    attemptID: attemptID
+                ) { index, uploaded in
+                    if attachments.indices.contains(index) {
+                        attachments[index].uploadResult = uploaded
+                    }
+                }
+                pendingContent = composedContent(with: uploadedAttachments)
+                mediaMetadata = uploadedAttachments.map(\.metadataTags)
+                draft = NIP01.textNote(
                     content: pendingContent,
                     isSensitive: includeSensitiveContent,
                     sensitiveReason: sensitiveContentReason,
                     mediaMetadata: mediaMetadata,
-                    parseProfileMentions: false,
                     quoteTarget: quoteContext?.target
                 )
-                fallbackPostEvent = try PostEventContent(
+                fallbackDraft = draft.nips.contains(.nip27)
+                    ? NIP01.textNote(
+                        content: pendingContent,
+                        isSensitive: includeSensitiveContent,
+                        sensitiveReason: sensitiveContentReason,
+                        mediaMetadata: mediaMetadata,
+                        parseProfileMentions: false,
+                        quoteTarget: quoteContext?.target
+                    )
+                    : nil
+            case .picture:
+                let uploadedPictures = try await uploadAttachments(
+                    pictureAttachments,
+                    provider: selectedUploadProvider,
                     privateKeyHex: privateKeyHex,
-                    draft: fallbackDraft
-                )
-            } else {
-                fallbackPostEvent = nil
+                    attemptID: attemptID
+                ) { index, uploaded in
+                    if pictureAttachments.indices.contains(index) {
+                        pictureAttachments[index].uploadResult = uploaded
+                    }
+                }
+                mediaMetadata = uploadedPictures.map(\.metadataTags)
+                guard let pictureDraft = NIP68.picturePost(
+                    title: pictureTitle,
+                    description: newEvent,
+                    mediaMetadata: mediaMetadata,
+                    isSensitive: includeSensitiveContent,
+                    sensitiveReason: sensitiveContentReason
+                ) else {
+                    isPosting = false
+                    postingStatus = nil
+                    presentComposerAlert(title: "Couldn't Post", message: "Add at least one photo.")
+                    return
+                }
+                pendingContent = pictureDraft.content
+                draft = pictureDraft
+                fallbackDraft = pictureDraft.nips.contains(.nip27)
+                    ? NIP68.picturePost(
+                        title: pictureTitle,
+                        description: newEvent,
+                        mediaMetadata: mediaMetadata,
+                        isSensitive: includeSensitiveContent,
+                        sensitiveReason: sensitiveContentReason,
+                        parseProfileMentions: false
+                    )
+                    : nil
+            case .voice:
+                guard let attachment = voiceAttachment else {
+                    isPosting = false
+                    presentComposerAlert(title: "Couldn't Post", message: "Record or choose an audio clip.")
+                    return
+                }
+                let uploadedVoice = try await uploadAttachments(
+                    [attachment],
+                    provider: selectedAudioUploadProvider,
+                    privateKeyHex: privateKeyHex,
+                    attemptID: attemptID
+                ) { _, uploaded in
+                    voiceAttachment?.uploadResult = uploaded
+                }
+                guard let uploaded = uploadedVoice.first,
+                    let voiceDraft = NIPA0.voiceMessage(
+                        audioURL: uploaded.url,
+                        metadataTags: uploaded.metadataTags,
+                        isSensitive: includeSensitiveContent,
+                        sensitiveReason: sensitiveContentReason
+                    )
+                else {
+                    isPosting = false
+                    postingStatus = nil
+                    presentComposerAlert(title: "Couldn't Post", message: "The uploaded audio address is invalid.")
+                    return
+                }
+                pendingContent = voiceDraft.content
+                mediaMetadata = [uploaded.metadataTags]
+                draft = voiceDraft
+                fallbackDraft = nil
+            case .poll:
+                guard let poll = pollDraft.publication(
+                    question: newEvent, relayURLs: relayUrls, contentWarning: contentWarning
+                ) else {
+                    isPosting = false
+                    presentComposerAlert(title: "Couldn't Post", message: "Check your poll options and closing date.")
+                    return
+                }
+                pendingContent = poll.content
+                mediaMetadata = []
+                draft = poll
+                fallbackDraft = nil
+            }
+            let postEvent = try PostEventContent(privateKeyHex: privateKeyHex, draft: draft)
+            let fallbackPostEvent = try fallbackDraft.map {
+                try PostEventContent(privateKeyHex: privateKeyHex, draft: $0)
             }
 
             MediaUploadDebug.log(
@@ -1077,8 +1736,27 @@ struct NewEventView: View {
         }
     }
 
+    private var availablePostingRelays: [String] {
+        guard storedRelays.activeOwnerPublicKey == keyManager.selectedPublicKeyHex else { return [] }
+        var seen = Set<String>()
+        return storedRelays.activeRelayAddresses.filter { seen.insert($0).inserted }
+    }
+
+    private var postingRelayBinding: Binding<Set<String>> {
+        Binding(
+            get: {
+                ComposerRelaySelection.addresses(
+                    available: availablePostingRelays, write: storedRelays.writeRelayAddresses,
+                    selection: selectedPostingOptions
+                )
+            },
+            set: { selectedPostingOptions = $0 }
+        )
+    }
+
     private func selectedRelayURLs() -> [URL] {
-        ComposerRelaySelection.urls(from: selectedPostingOptions)
+        ComposerRelaySelection.urls(from: postingRelayBinding.wrappedValue)
+            .sorted { $0.absoluteString < $1.absoluteString }
     }
 
     private func publish(
@@ -1165,10 +1843,11 @@ struct NewEventView: View {
         MediaUploadDebug.log(attemptID, "POST complete")
         EfimerousManager.shared.showMessage("Posted")
 
-        cleanupAttachments()
+        cleanupAllMedia()
         newEvent = ""
+        pictureTitle = ""
         contentWarning = .none
-        presentationMode.wrappedValue.dismiss()
+        dismiss()
     }
 
     @MainActor
@@ -1193,6 +1872,7 @@ struct NewEventView: View {
 
     @discardableResult
     private func savePendingPost(content: String? = nil) -> Bool {
+        guard format == .note else { return false }
         let content = (content ?? trimmedEventContent)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !content.isEmpty else {
@@ -1212,25 +1892,28 @@ struct NewEventView: View {
 
     @MainActor
     private func uploadAttachments(
+        _ items: [ComposerAttachment],
+        provider: FileCloudProvider?,
         privateKeyHex: String,
-        attemptID: String
+        attemptID: String,
+        onUploaded: (Int, FileCloudUploadResult) -> Void
     ) async throws -> [FileCloudUploadResult] {
-        guard !attachments.isEmpty else { return [] }
-        guard let provider = selectedUploadProvider else {
+        guard !items.isEmpty else { return [] }
+        guard let provider else {
             MediaUploadDebug.log(attemptID, "UPLOAD aborted reason=no-selected-provider")
             throw FileCloudUploadError.noProvider
         }
 
         MediaUploadDebug.log(
             attemptID,
-            "UPLOAD batch provider=\(provider.title) providerID=\(provider.id) mode=\(provider.uploadMode.rawValue) endpoint=\(MediaUploadDebug.endpointLabel(provider.endpointURL)) count=\(attachments.count) fullQuality=\(fileCloudProviders.usesFullQualityUploads)"
+            "UPLOAD batch provider=\(provider.title) providerID=\(provider.id) mode=\(provider.uploadMode.rawValue) endpoint=\(MediaUploadDebug.endpointLabel(provider.endpointURL)) count=\(items.count) fullQuality=\(fileCloudProviders.usesFullQualityUploads)"
         )
 
         var results: [FileCloudUploadResult] = []
-        results.reserveCapacity(attachments.count)
+        results.reserveCapacity(items.count)
 
-        for index in attachments.indices {
-            if let uploaded = attachments[index].uploadResult {
+        for index in items.indices {
+            if let uploaded = items[index].uploadResult {
                 MediaUploadDebug.log(
                     attemptID,
                     "UPLOAD reuse index=\(index + 1) host=\(uploaded.url.host ?? "unknown")"
@@ -1239,7 +1922,7 @@ struct NewEventView: View {
                 continue
             }
 
-            let attachment = attachments[index]
+            let attachment = items[index]
             guard MediaUploadPolicy.supports(attachment.kind, provider: provider) else {
                 MediaUploadDebug.log(
                     attemptID,
@@ -1251,9 +1934,9 @@ struct NewEventView: View {
                 )
             }
 
-            postingStatus = attachments.count == 1
+            postingStatus = items.count == 1
                 ? "Preparing \(attachment.kindLabel.lowercased())"
-                : "Preparing \(index + 1) of \(attachments.count)"
+                : "Preparing \(index + 1) of \(items.count)"
             MediaUploadDebug.log(
                 attemptID,
                 "PREPARE start index=\(index + 1) kind=\(attachment.kind.rawValue) sourceBytes=\(attachment.byteCount) mime=\(attachment.mimeType) captureLocation=\(attachment.includesCaptureLocation)"
@@ -1272,16 +1955,16 @@ struct NewEventView: View {
                 "PREPARE complete index=\(index + 1) outputBytes=\(prepared.uploadFile.byteCount) mime=\(prepared.uploadFile.mimeType) derivedFile=\(prepared.disposableURL != nil) tags=\(prepared.uploadFile.metadataTags.compactMap(\.first).joined(separator: ","))"
             )
 
-            postingStatus = attachments.count == 1
+            postingStatus = items.count == 1
                 ? "Uploading \(attachment.kindLabel.lowercased())"
-                : "Uploading \(index + 1) of \(attachments.count)"
+                : "Uploading \(index + 1) of \(items.count)"
             let uploaded = try await FileCloudUploader.upload(
                 prepared.uploadFile,
                 using: provider,
                 privateKeyHex: privateKeyHex,
                 attemptID: attemptID
             )
-            attachments[index].uploadResult = uploaded
+            onUploaded(index, uploaded)
             results.append(uploaded)
         }
 
@@ -1301,13 +1984,21 @@ struct NewEventView: View {
         return components.joined(separator: "\n\n")
     }
 
+    private enum PhotoImportTarget {
+        case note
+        case picture
+    }
+
     @MainActor
-    private func importPhotoPickerItems(_ items: [PhotosPickerItem]) async {
+    private func importPhotoPickerItems(_ items: [PhotosPickerItem], target: PhotoImportTarget) async {
         guard !isPosting else { return }
         isImportingAttachments = true
         defer {
             isImportingAttachments = false
-            photoPickerItems = []
+            switch target {
+            case .note: photoPickerItems = []
+            case .picture: picturePickerItems = []
+            }
         }
 
         for item in items {
@@ -1320,7 +2011,7 @@ struct NewEventView: View {
                 }
                 importedURL = transferredFile.url
                 let suggestedType = item.supportedContentTypes.first {
-                    $0.conforms(to: .image) || $0.conforms(to: .movie) || $0.conforms(to: .video)
+                    $0.conforms(to: .image) || (target == .note && ($0.conforms(to: .movie) || $0.conforms(to: .video)))
                 }
                 let attachment = try await Task.detached(priority: .userInitiated) {
                     try ComposerAttachment(
@@ -1328,10 +2019,15 @@ struct NewEventView: View {
                         suggestedContentType: suggestedType
                     )
                 }.value
-                try addAttachment(attachment)
+                switch target {
+                case .note:
+                    try addAttachment(attachment)
+                case .picture:
+                    try addPictureAttachment(attachment)
+                }
                 MediaUploadDebug.log(
                     "COMPOSER",
-                    "IMPORT added kind=\(attachment.kind.rawValue) bytes=\(attachment.byteCount) mime=\(attachment.mimeType) total=\(attachments.count)"
+                    "IMPORT added kind=\(attachment.kind.rawValue) bytes=\(attachment.byteCount) mime=\(attachment.mimeType)"
                 )
                 importedURL = nil
             } catch {
@@ -1347,6 +2043,27 @@ struct NewEventView: View {
 
     @MainActor
     private func importFile(_ result: Result<[URL], Error>) {
+        importSecurityScopedFile(result) { attachment in
+            try addAttachment(attachment)
+        }
+    }
+
+    @MainActor
+    private func importVoiceFile(_ result: Result<[URL], Error>) {
+        importSecurityScopedFile(result) { attachment in
+            guard attachment.kind == .audio else {
+                ComposerAttachmentFileStore.remove(attachment.sourceURL)
+                throw ComposerAttachmentError.incompatibleSelection
+            }
+            setVoiceAttachment(attachment)
+        }
+    }
+
+    @MainActor
+    private func importSecurityScopedFile(
+        _ result: Result<[URL], Error>,
+        onImported: @escaping @MainActor (ComposerAttachment) throws -> Void
+    ) {
         do {
             guard let sourceURL = try result.get().first else { return }
             isImportingAttachments = true
@@ -1364,10 +2081,10 @@ struct NewEventView: View {
                             throw error
                         }
                     }.value
-                    try addAttachment(attachment)
+                    try onImported(attachment)
                     MediaUploadDebug.log(
                         "COMPOSER",
-                        "IMPORT added kind=\(attachment.kind.rawValue) bytes=\(attachment.byteCount) mime=\(attachment.mimeType) total=\(attachments.count)"
+                        "IMPORT added kind=\(attachment.kind.rawValue) bytes=\(attachment.byteCount) mime=\(attachment.mimeType)"
                     )
                 } catch {
                     let message = userFacingErrorMessage(error)
@@ -1394,6 +2111,21 @@ struct NewEventView: View {
         attachments.append(attachment)
     }
 
+    private func addPictureAttachment(_ attachment: ComposerAttachment) throws {
+        guard attachment.kind == .image,
+            MediaUploadPolicy.canAdd(
+                attachment.kind,
+                to: pictureAttachments.map(\.kind),
+                maximumImageCount: NostrPicturePost.maximumPictures
+            )
+        else {
+            ComposerAttachmentFileStore.remove(attachment.sourceURL)
+            throw ComposerAttachmentError.incompatibleSelection
+        }
+
+        pictureAttachments.append(attachment)
+    }
+
     private func removeAttachment(id: UUID) {
         guard let index = attachments.firstIndex(where: { $0.id == id }) else { return }
         let attachment = attachments.remove(at: index)
@@ -1404,14 +2136,94 @@ struct NewEventView: View {
         )
     }
 
-    private func cancelComposer() {
-        cleanupAttachments()
-        presentationMode.wrappedValue.dismiss()
+    private func removePictureAttachment(id: UUID) {
+        guard let index = pictureAttachments.firstIndex(where: { $0.id == id }) else { return }
+        let attachment = pictureAttachments.remove(at: index)
+        ComposerAttachmentFileStore.remove(attachment.sourceURL)
+        MediaUploadDebug.log(
+            "COMPOSER",
+            "REMOVE picture bytes=\(attachment.byteCount) remaining=\(pictureAttachments.count)"
+        )
     }
 
-    private func cleanupAttachments() {
+    @MainActor
+    private func startVoiceRecording() {
+        guard !isVoiceInteractionActive, !isPosting, !isImportingAttachments else { return }
+        VoiceMessagePlaybackCoordinator.shared.pauseActivePlayback()
+        isPreparingVoiceRecording = true
+        voiceStartTask?.cancel()
+        voiceStartTask = Task { @MainActor in
+            defer { isPreparingVoiceRecording = false }
+            do {
+                try await voiceRecorder.start()
+            } catch is CancellationError {
+                voiceRecorder.cancel()
+            } catch {
+                voiceRecorder.cancel()
+                presentComposerAlert(title: "Couldn't Record", message: userFacingErrorMessage(error))
+            }
+        }
+    }
+
+    @MainActor
+    private func finishVoiceRecording() {
+        voiceStartTask?.cancel()
+        voiceStartTask = nil
+        isPreparingVoiceRecording = false
+
+        do {
+            let recorded = try voiceRecorder.finish()
+            setVoiceAttachment(recorded)
+        } catch {
+            voiceRecorder.cancel()
+            presentComposerAlert(title: "Couldn't Record", message: userFacingErrorMessage(error))
+        }
+    }
+
+    @MainActor
+    private func cancelVoiceRecording() {
+        voiceStartTask?.cancel()
+        voiceStartTask = nil
+        isPreparingVoiceRecording = false
+        voiceRecorder.cancel()
+    }
+
+    @MainActor
+    private func setVoiceAttachment(_ attachment: ComposerAttachment) {
+        removeVoiceAttachment()
+        voiceAttachment = attachment
+        let sourceURL = attachment.sourceURL
+        let attachmentID = attachment.id
+        Task { @MainActor in
+            let waveform = await VoiceMessageWaveform.load(from: sourceURL)
+            guard voiceAttachment?.id == attachmentID else { return }
+            voicePreviewWaveform = waveform
+        }
+    }
+
+    @MainActor
+    private func removeVoiceAttachment() {
+        VoiceMessagePlaybackCoordinator.shared.pauseActivePlayback()
+        if let voiceAttachment {
+            ComposerAttachmentFileStore.remove(voiceAttachment.sourceURL)
+        }
+        voiceAttachment = nil
+        voicePreviewWaveform = nil
+    }
+
+    private func cancelComposer() {
+        guard !isPosting, !isImportingAttachments else { return }
+        cleanupAllMedia()
+        dismiss()
+    }
+
+    private func cleanupAllMedia() {
+        cancelVoiceRecording()
         attachments.forEach { ComposerAttachmentFileStore.remove($0.sourceURL) }
         attachments.removeAll(keepingCapacity: false)
+        pictureAttachments.forEach { ComposerAttachmentFileStore.remove($0.sourceURL) }
+        pictureAttachments.removeAll(keepingCapacity: false)
+        removeVoiceAttachment()
     }
 
     private func shortErrorMessage(_ error: Error) -> String {
@@ -1579,71 +2391,8 @@ enum ComposerAttachmentCollection {
         attachments.forEach { ComposerAttachmentFileStore.remove($0.sourceURL) }
         attachments.removeAll(keepingCapacity: false)
     }
-}
 
-struct ComposerAttachmentPickerButton: View {
-    enum LabelStyle {
-        case plus
-        case paperclip
-    }
-
-    @Binding var attachments: [ComposerAttachment]
-    @Binding var isImporting: Bool
-    let labelStyle: LabelStyle
-    let isDisabled: Bool
-    let onError: (String) -> Void
-
-    @State private var isPhotoPickerPresented = false
-    @State private var isFileImporterPresented = false
-    @State private var photoPickerItems: [PhotosPickerItem] = []
-
-    var body: some View {
-        Menu {
-            Button {
-                isPhotoPickerPresented = true
-            } label: {
-                Label("Photo or Video", systemImage: "photo.on.rectangle")
-            }
-            .disabled(!canPresentPhotoPicker)
-
-            Button {
-                isFileImporterPresented = true
-            } label: {
-                Label("File", systemImage: "doc")
-            }
-            .disabled(!attachments.isEmpty)
-        } label: {
-            Image(systemName: labelStyle == .plus ? "plus" : "paperclip")
-                .font(.system(size: 20, weight: .medium))
-                .frame(width: 44, height: 44)
-                .contentShape(Circle())
-                .glassEffect(.regular.interactive(), in: Circle())
-        }
-        .buttonStyle(.plain)
-        .disabled(isDisabled || isImporting)
-        .accessibilityLabel("Add Attachment")
-        .photosPicker(
-            isPresented: $isPhotoPickerPresented,
-            selection: $photoPickerItems,
-            maxSelectionCount: maximumPhotoPickerSelectionCount,
-            matching: .any(of: [.images, .videos]),
-            preferredItemEncoding: .current
-        )
-        .fileImporter(
-            isPresented: $isFileImporterPresented,
-            allowedContentTypes: [.data, .audio],
-            allowsMultipleSelection: false,
-            onCompletion: importFile
-        )
-        .onChange(of: photoPickerItems) { _, items in
-            guard !items.isEmpty else { return }
-            Task {
-                await importPhotoPickerItems(items)
-            }
-        }
-    }
-
-    private var maximumPhotoPickerSelectionCount: Int {
+    static func maximumPhotoSelectionCount(in attachments: [ComposerAttachment]) -> Int {
         if attachments.isEmpty {
             return MediaUploadPolicy.maximumImageCount
         }
@@ -1651,10 +2400,67 @@ struct ComposerAttachmentPickerButton: View {
         return max(1, MediaUploadPolicy.maximumImageCount - attachments.count)
     }
 
-    private var canPresentPhotoPicker: Bool {
+    static func canAddPhotoOrVideo(to attachments: [ComposerAttachment]) -> Bool {
         attachments.isEmpty
             || (attachments.allSatisfy { $0.kind == .image }
                 && attachments.count < MediaUploadPolicy.maximumImageCount)
+    }
+}
+
+extension View {
+    /// Attaches shared photo/video and file pickers that import attachments into a composer draft.
+    func composerAttachmentPickers(
+        attachments: Binding<[ComposerAttachment]>,
+        isImporting: Binding<Bool>,
+        isPhotoPickerPresented: Binding<Bool>,
+        isFileImporterPresented: Binding<Bool>,
+        isDisabled: Bool,
+        onError: @escaping (String) -> Void
+    ) -> some View {
+        modifier(
+            ComposerAttachmentPickingModifier(
+                attachments: attachments,
+                isImporting: isImporting,
+                isPhotoPickerPresented: isPhotoPickerPresented,
+                isFileImporterPresented: isFileImporterPresented,
+                isDisabled: isDisabled,
+                onError: onError
+            )
+        )
+    }
+}
+
+private struct ComposerAttachmentPickingModifier: ViewModifier {
+    @Binding var attachments: [ComposerAttachment]
+    @Binding var isImporting: Bool
+    @Binding var isPhotoPickerPresented: Bool
+    @Binding var isFileImporterPresented: Bool
+    let isDisabled: Bool
+    let onError: (String) -> Void
+
+    @State private var photoPickerItems: [PhotosPickerItem] = []
+
+    func body(content: Content) -> some View {
+        content
+            .photosPicker(
+                isPresented: $isPhotoPickerPresented,
+                selection: $photoPickerItems,
+                maxSelectionCount: ComposerAttachmentCollection.maximumPhotoSelectionCount(in: attachments),
+                matching: .any(of: [.images, .videos]),
+                preferredItemEncoding: .current
+            )
+            .fileImporter(
+                isPresented: $isFileImporterPresented,
+                allowedContentTypes: [.data, .audio],
+                allowsMultipleSelection: false,
+                onCompletion: importFile
+            )
+            .onChange(of: photoPickerItems) { _, items in
+                guard !items.isEmpty else { return }
+                Task {
+                    await importPhotoPickerItems(items)
+                }
+            }
     }
 
     @MainActor
@@ -1745,7 +2551,59 @@ struct ComposerAttachmentPickerButton: View {
     }
 }
 
-private struct ComposerPostButtonStyle: ButtonStyle {
+struct ComposerAttachmentPickerButton: View {
+    enum LabelStyle {
+        case plus
+        case paperclip
+    }
+
+    @Binding var attachments: [ComposerAttachment]
+    @Binding var isImporting: Bool
+    let labelStyle: LabelStyle
+    let isDisabled: Bool
+    let onError: (String) -> Void
+
+    @State private var isPhotoPickerPresented = false
+    @State private var isFileImporterPresented = false
+
+    var body: some View {
+        Menu {
+            Button {
+                isPhotoPickerPresented = true
+            } label: {
+                Label("Photo or Video", systemImage: "photo.on.rectangle")
+            }
+            .disabled(!ComposerAttachmentCollection.canAddPhotoOrVideo(to: attachments))
+
+            Button {
+                isFileImporterPresented = true
+            } label: {
+                Label("File", systemImage: "doc")
+            }
+            .disabled(!attachments.isEmpty)
+        } label: {
+            Image(systemName: labelStyle == .plus ? "plus" : "paperclip")
+                .font(.system(size: 20, weight: .medium))
+                .frame(width: 44, height: 44)
+                .contentShape(Circle())
+                .glassEffect(.regular.interactive(), in: Circle())
+        }
+        .buttonStyle(.plain)
+        .disabled(isDisabled || isImporting)
+        .accessibilityLabel("Add Attachment")
+        .composerAttachmentPickers(
+            attachments: $attachments,
+            isImporting: $isImporting,
+            isPhotoPickerPresented: $isPhotoPickerPresented,
+            isFileImporterPresented: $isFileImporterPresented,
+            isDisabled: isDisabled,
+            onError: onError
+        )
+    }
+}
+
+struct ComposerPostButtonStyle: ButtonStyle {
+    var fillsWidth = false
     @Environment(\.isEnabled) private var isEnabled
 
     func makeBody(configuration: Configuration) -> some View {
@@ -1754,8 +2612,9 @@ private struct ComposerPostButtonStyle: ButtonStyle {
             .foregroundStyle(
                 isEnabled ? Color(uiColor: .systemBackground) : Color(uiColor: .secondaryLabel)
             )
-            .frame(minWidth: 58, minHeight: 34)
-            .padding(.horizontal, 4)
+            .frame(maxWidth: fillsWidth ? .infinity : nil)
+            .frame(minWidth: fillsWidth ? nil : 58, minHeight: fillsWidth ? 48 : 44)
+            .padding(.horizontal, fillsWidth ? 16 : 4)
             .background(
                 isEnabled ? Color(uiColor: .label) : Color(uiColor: .secondarySystemFill),
                 in: Capsule()
@@ -1835,8 +2694,12 @@ enum ComposerMentionEditing {
                     length: selection.location - candidateLocation - 1
                 )
                 let query = source.substring(with: queryRange)
+                let normalizedQuery = query.lowercased()
                 guard query.utf16.count <= 256,
-                    !query.unicodeScalars.contains(where: { CharacterSet.whitespacesAndNewlines.contains($0) })
+                    !query.unicodeScalars.contains(where: { CharacterSet.whitespacesAndNewlines.contains($0) }),
+                    NIP27.profilePublicKey(fromToken: query) == nil,
+                    !normalizedQuery.hasPrefix("npub1"),
+                    !normalizedQuery.hasPrefix("nprofile1")
                 else {
                     return nil
                 }
@@ -1934,10 +2797,17 @@ enum ComposerMentionEditing {
 /// What a pill field draws as pills, how it labels them, what it tints, and
 /// which word at the caret it completes. The text itself never changes.
 struct TextPillStyle {
+    enum TokenAppearance: Equatable {
+        case pill
+        case inlineBoldTint
+    }
+
     /// Ranges of the text (UTF-16) drawn as pills, sorted and not overlapping.
     let pillRanges: (String) -> [NSRange]
     /// What a pill shows for the text it stands for.
     let label: (String) -> String
+    /// How a token is drawn: compact capsule pill or inline bold tinted text.
+    var appearance: (String) -> TokenAppearance = { _ in .pill }
     /// Ranges drawn in the tint color without becoming pills.
     var tintedRanges: (String) -> [NSRange] = { _ in [] }
     /// The word being completed at the caret.
@@ -1946,13 +2816,20 @@ struct TextPillStyle {
     var autocapitalization: UITextAutocapitalizationType = .sentences
     var autocorrection: UITextAutocorrectionType = .default
 
-    /// New Post: quoted notes, events and addresses become pills; `@` and `#`
-    /// are completed.
-    static let composer = TextPillStyle(
-        pillRanges: ComposerReferencePills.ranges(in:),
-        label: ComposerReferencePills.label(for:),
-        activeQuery: ComposerMentionEditing.activeQuery(in:selection:)
-    )
+    /// New Post: quoted notes, events and addresses become pills; profile
+    /// mentions render as bold tinted `@username` text; `@` and `#` are completed.
+    static func composer(
+        profileName: @escaping (String) -> String? = { _ in nil }
+    ) -> TextPillStyle {
+        TextPillStyle(
+            pillRanges: ComposerReferencePills.ranges(in:),
+            label: { ComposerReferencePills.label(for: $0, profileName: profileName) },
+            appearance: ComposerReferencePills.appearance(for:),
+            activeQuery: ComposerMentionEditing.activeQuery(in:selection:)
+        )
+    }
+
+    static let composer = composer()
 }
 
 /// The text field with pills: the post in New Post and a watcher's filters.
@@ -1962,6 +2839,7 @@ struct NostrComposerInput: View {
     @Binding var activeMentionQuery: ComposerMentionQuery?
     let placeholder: String
     var pillStyle: TextPillStyle = .composer
+    var focusesOnOpen = false
 
     var body: some View {
         ZStack(alignment: .topLeading) {
@@ -1977,7 +2855,8 @@ struct NostrComposerInput: View {
                 text: $text,
                 selection: $selection,
                 activeMentionQuery: $activeMentionQuery,
-                pillStyle: pillStyle
+                pillStyle: pillStyle,
+                focusesOnOpen: focusesOnOpen
             )
         }
     }
@@ -2011,23 +2890,46 @@ enum ComposerReferencePills {
         let addressRanges = NostrAddressLinks.matches(in: text)
             .filter { coordinates.contains($0.reference.coordinate) }
             .map { NSRange($0.range, in: text) }
+        let profileRanges = NIP27.profileMentionRanges(in: text)
+            .map { NSRange($0, in: text) }
 
         var ranges: [NSRange] = []
-        for range in (eventRanges + addressRanges).sorted(by: { $0.location < $1.location })
+        for range in (eventRanges + addressRanges + profileRanges).sorted(by: { $0.location < $1.location })
         where ranges.last.map({ NSMaxRange($0) <= range.location }) ?? true {
             ranges.append(range)
         }
         return ranges
     }
 
-    /// "nevent1qqs…mctwt": the kind of identifier and its two ends.
-    static func label(for token: String) -> String {
-        var bare = token
-        if bare.lowercased().hasPrefix("nostr:") {
-            bare.removeFirst("nostr:".count)
+    /// `@name` for a known profile, or a short identifier (`npub1…` / `nevent1…`).
+    static func label(
+        for token: String,
+        profileName: (String) -> String? = { _ in nil }
+    ) -> String {
+        let bare = strippedReferenceToken(token)
+        if let publicKey = NIP27.profilePublicKey(fromToken: bare) {
+            return VerseWatcher.Summary.text(
+                for: .person(publicKey: publicKey),
+                name: profileName
+            )
         }
         guard bare.count > 18 else { return bare }
         return "\(bare.prefix(10))…\(bare.suffix(5))"
+    }
+
+    static func appearance(for token: String) -> TextPillStyle.TokenAppearance {
+        let bare = strippedReferenceToken(token)
+        return NIP27.profilePublicKey(fromToken: bare) != nil ? .inlineBoldTint : .pill
+    }
+
+    private static func strippedReferenceToken(_ token: String) -> String {
+        var bare = token
+        if bare.lowercased().hasPrefix("nostr:") {
+            bare.removeFirst("nostr:".count)
+        } else if bare.hasPrefix("@") {
+            bare.removeFirst()
+        }
+        return bare
     }
 
     /// Where a position of the post's text falls on screen. Inside a pill it
@@ -2061,11 +2963,23 @@ enum ComposerReferencePills {
 private extension NSAttributedString.Key {
     /// On a pill: the full reference it stands for in the post's text.
     static let composerReferenceToken = NSAttributedString.Key("composerReferenceToken")
+    /// On a pill: the text drawn inside the pill, so resolved profile names update in place.
+    static let composerPillLabel = NSAttributedString.Key("composerPillLabel")
 }
 
 /// The composer's text view. Copy and cut put the post's text on the
 /// pasteboard, so a pill copies as its whole reference.
 private final class ComposerTextView: UITextView {
+    var requestsInitialFocus = false
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        // The existing UIKit editor owns focus once it is attached to the sheet.
+        if requestsInitialFocus, window != nil, becomeFirstResponder() {
+            requestsInitialFocus = false
+        }
+    }
+
     override func copy(_ sender: Any?) {
         guard let text = selectedPostText else { return super.copy(sender) }
         UIPasteboard.general.string = text
@@ -2125,6 +3039,34 @@ private enum ComposerTextAttributes {
         }
         return ranges
     }
+
+    static func renderedPillsMatch(
+        _ attributed: NSAttributedString,
+        text: String,
+        style: TextPillStyle
+    ) -> Bool {
+        let ranges = style.pillRanges(text)
+        var rendered: [(token: String, label: String)] = []
+        attributed.enumerateAttribute(
+            .composerReferenceToken,
+            in: NSRange(location: 0, length: attributed.length)
+        ) { value, range, _ in
+            guard let token = value as? String else { return }
+            let label = attributed.attribute(
+                .composerPillLabel,
+                at: range.location,
+                effectiveRange: nil
+            ) as? String ?? ""
+            rendered.append((token, label))
+        }
+        guard ranges.count == rendered.count else { return false }
+        let source = text as NSString
+        return zip(ranges, rendered).allSatisfy { range, pill in
+            guard NSMaxRange(range) <= source.length else { return false }
+            let token = source.substring(with: range)
+            return token == pill.token && style.label(token) == pill.label
+        }
+    }
 }
 
 private struct NostrComposerTextView: UIViewRepresentable {
@@ -2132,9 +3074,11 @@ private struct NostrComposerTextView: UIViewRepresentable {
     @Binding var selection: NSRange
     @Binding var activeMentionQuery: ComposerMentionQuery?
     let pillStyle: TextPillStyle
+    let focusesOnOpen: Bool
 
     func makeUIView(context: Context) -> UITextView {
         let textView = ComposerTextView()
+        textView.requestsInitialFocus = focusesOnOpen
         textView.delegate = context.coordinator
         textView.backgroundColor = .clear
         textView.isOpaque = false
@@ -2171,11 +3115,18 @@ private struct NostrComposerTextView: UIViewRepresentable {
         textView.adjustsFontForContentSizeCategory = true
 
         let textChangedExternally = ComposerTextAttributes.postText(from: textView.attributedText) != text
-        if textChangedExternally {
+        let pillsChangedExternally = !textChangedExternally
+            && textView.markedTextRange == nil
+            && !ComposerTextAttributes.renderedPillsMatch(
+                textView.attributedText,
+                text: text,
+                style: pillStyle
+            )
+        if textChangedExternally || pillsChangedExternally {
             context.coordinator.applyHighlighting(
                 to: textView,
                 text: text,
-                selectedRange: selection
+                selectedRange: textChangedExternally ? selection : nil
             )
         } else if context.coordinator.postSelection(of: textView) != selection {
             context.coordinator.applySelection(selection, to: textView)
@@ -2320,6 +3271,7 @@ private struct NostrComposerTextView: UIViewRepresentable {
                 pills: pills,
                 tinted: parent.pillStyle.tintedRanges(text),
                 label: parent.pillStyle.label,
+                appearance: parent.pillStyle.appearance,
                 font: font,
                 textColor: textView.textColor ?? .label,
                 tintColor: textView.tintColor.resolvedColor(with: textView.traitCollection),
@@ -2356,6 +3308,7 @@ private struct NostrComposerTextView: UIViewRepresentable {
             pills: [NSRange],
             tinted: [NSRange],
             label: (String) -> String,
+            appearance: (String) -> TextPillStyle.TokenAppearance,
             font: UIFont,
             textColor: UIColor,
             tintColor: UIColor,
@@ -2369,8 +3322,7 @@ private struct NostrComposerTextView: UIViewRepresentable {
                 ]
             )
 
-            let descriptor = font.fontDescriptor.withSymbolicTraits(.traitBold) ?? font.fontDescriptor
-            let boldFont = UIFont(descriptor: descriptor, size: font.pointSize)
+            let boldFont = boldBodyFont(from: font)
 
             for range in NostrInlineText.emphasisRanges(in: text) {
                 attributed.addAttribute(
@@ -2392,6 +3344,7 @@ private struct NostrComposerTextView: UIViewRepresentable {
                     with: pillString(
                         token: token,
                         label: label(token),
+                        appearance: appearance(token),
                         font: font,
                         tintColor: tintColor,
                         traitCollection: traitCollection
@@ -2402,50 +3355,84 @@ private struct NostrComposerTextView: UIViewRepresentable {
             return attributed
         }
 
-        /// One character that draws a quoted reference as a tinted capsule.
+        private static func boldBodyFont(from font: UIFont) -> UIFont {
+            let descriptor = font.fontDescriptor.withSymbolicTraits(.traitBold) ?? font.fontDescriptor
+            return UIFont(descriptor: descriptor, size: font.pointSize)
+        }
+
+        /// One character that draws a quoted reference as a tinted capsule or a
+        /// mention as inline bold tinted text while keeping the raw token.
         private static func pillString(
             token: String,
             label: String,
+            appearance: TextPillStyle.TokenAppearance,
             font: UIFont,
             tintColor: UIColor,
             traitCollection: UITraitCollection
         ) -> NSAttributedString {
-            let labelFont = UIFont.preferredFont(
-                forTextStyle: .subheadline,
-                compatibleWith: traitCollection
-            )
-            let labelAttributes: [NSAttributedString.Key: Any] = [
-                .font: labelFont,
-                .foregroundColor: tintColor,
-            ]
-            let labelSize = (label as NSString).size(withAttributes: labelAttributes)
-            let horizontalPadding: CGFloat = 8
-            let size = CGSize(
-                width: ceil(labelSize.width) + horizontalPadding * 2,
-                height: ceil(font.lineHeight)
-            )
-
+            let size: CGSize
+            let image: UIImage
+            let boundsOriginY: CGFloat
             let format = UIGraphicsImageRendererFormat(for: traitCollection)
-            let image = UIGraphicsImageRenderer(size: size, format: format).image { _ in
-                let capsule = UIBezierPath(
-                    roundedRect: CGRect(origin: .zero, size: size),
-                    cornerRadius: size.height / 2
+
+            switch appearance {
+            case .pill:
+                let labelFont = UIFont.preferredFont(
+                    forTextStyle: .subheadline,
+                    compatibleWith: traitCollection
                 )
-                tintColor.withAlphaComponent(0.16).setFill()
-                capsule.fill()
-                (label as NSString).draw(
-                    at: CGPoint(x: horizontalPadding, y: (size.height - labelSize.height) / 2),
-                    withAttributes: labelAttributes
+                let labelAttributes: [NSAttributedString.Key: Any] = [
+                    .font: labelFont,
+                    .foregroundColor: tintColor,
+                ]
+                let labelSize = (label as NSString).size(withAttributes: labelAttributes)
+                let horizontalPadding: CGFloat = 8
+                size = CGSize(
+                    width: ceil(labelSize.width) + horizontalPadding * 2,
+                    height: ceil(font.lineHeight)
                 )
+                boundsOriginY = font.descender
+                image = UIGraphicsImageRenderer(size: size, format: format).image { _ in
+                    let capsule = UIBezierPath(
+                        roundedRect: CGRect(origin: .zero, size: size),
+                        cornerRadius: size.height / 2
+                    )
+                    tintColor.withAlphaComponent(0.16).setFill()
+                    capsule.fill()
+                    (label as NSString).draw(
+                        at: CGPoint(x: horizontalPadding, y: (size.height - labelSize.height) / 2),
+                        withAttributes: labelAttributes
+                    )
+                }
+
+            case .inlineBoldTint:
+                let boldFont = boldBodyFont(from: font)
+                let labelAttributes: [NSAttributedString.Key: Any] = [
+                    .font: boldFont,
+                    .foregroundColor: tintColor,
+                ]
+                let labelSize = (label as NSString).size(withAttributes: labelAttributes)
+                size = CGSize(
+                    width: ceil(labelSize.width),
+                    height: ceil(max(labelSize.height, boldFont.lineHeight))
+                )
+                boundsOriginY = boldFont.ascender - size.height
+                image = UIGraphicsImageRenderer(size: size, format: format).image { _ in
+                    (label as NSString).draw(at: .zero, withAttributes: labelAttributes)
+                }
             }
 
             let attachment = NSTextAttachment(image: image)
-            attachment.bounds = CGRect(x: 0, y: font.descender, width: size.width, height: size.height)
+            attachment.bounds = CGRect(x: 0, y: boundsOriginY, width: size.width, height: size.height)
             attachment.accessibilityLabel = label
 
             let pill = NSMutableAttributedString(attachment: attachment)
             pill.addAttributes(
-                [.composerReferenceToken: token, .font: font],
+                [
+                    .composerReferenceToken: token,
+                    .composerPillLabel: label,
+                    .font: font,
+                ],
                 range: NSRange(location: 0, length: pill.length)
             )
             return pill

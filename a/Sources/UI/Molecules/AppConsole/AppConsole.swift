@@ -1,3 +1,4 @@
+import AudioToolbox
 import Foundation
 import SwiftData
 /// Secured persisted database
@@ -76,6 +77,8 @@ final class ForegroundActivityNotificationCenter: ObservableObject {
 
   private let maximumQueuedItems = 8
   private let maximumDeliveredIDs = 200
+  private(set) var allowedKinds: Set<ActivityKind> = ActivityKind.notificationKinds
+  private(set) var playsSound = false
 
   func configure(nostrData: NostrData) {
     guard self.nostrData == nil else { return }
@@ -102,6 +105,15 @@ final class ForegroundActivityNotificationCenter: ObservableObject {
     nostrData?.fetchActivity(forPublicKey: publicKey, force: true)
   }
 
+  func setPreferences(allowedKinds: Set<ActivityKind>, playsSound: Bool) {
+    self.allowedKinds = allowedKinds
+    self.playsSound = playsSound
+    queuedItems.removeAll { !allowedKinds.contains($0.kind) }
+    if let currentItem, !allowedKinds.contains(currentItem.kind) {
+      dismissCurrent()
+    }
+  }
+
   func dismissCurrent() {
     dismissalTask?.cancel()
     dismissalTask = nil
@@ -111,10 +123,11 @@ final class ForegroundActivityNotificationCenter: ObservableObject {
     presentNextIfNeeded()
   }
 
-  private func receive(_ items: [ActivityItem]) {
+  func receive(_ items: [ActivityItem]) {
     guard let activePublicKey else { return }
 
     let eligibleItems = items
+      .filter { allowedKinds.contains($0.kind) }
       .filter { $0.targetPublicKey == activePublicKey }
       .filter { $0.actorPublicKey != activePublicKey }
       .filter { $0.createdAtTimestamp >= foregroundStartedAtTimestamp }
@@ -145,6 +158,9 @@ final class ForegroundActivityNotificationCenter: ObservableObject {
 
     withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
       currentItem = queuedItems.removeFirst()
+    }
+    if playsSound {
+      AudioServicesPlaySystemSound(1007)
     }
     dismissalTask = Task { [weak self] in
       try? await Task.sleep(nanoseconds: 4_000_000_000)

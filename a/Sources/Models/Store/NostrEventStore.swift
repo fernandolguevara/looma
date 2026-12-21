@@ -127,6 +127,32 @@ final class NostrEventStore: @unchecked Sendable {
         ) WITHOUT ROWID
         """)
     }
+    migrator.registerMigration("event-source-relay") { db in
+      try db.execute(sql: "ALTER TABLE events ADD COLUMN source_relay_url TEXT")
+    }
+    migrator.registerMigration("event-expiration") { db in
+      try db.execute(sql: """
+        ALTER TABLE events ADD COLUMN expires_at INTEGER;
+        UPDATE events SET expires_at = (
+          SELECT MIN(CAST(value AS INTEGER)) FROM tags WHERE event = events.rowid
+            AND name = 'expiration' AND value <> '' AND value NOT GLOB '*[^0-9]*'
+        ) WHERE rowid IN (SELECT event FROM tags WHERE name = 'expiration');
+        """)
+    }
+    migrator.registerMigration("post-deletion-delivery") { db in
+      try db.execute(sql: """
+        CREATE TABLE post_publication_relays(
+          event_id TEXT NOT NULL, relay_url TEXT NOT NULL, PRIMARY KEY(event_id, relay_url)
+        ) WITHOUT ROWID;
+        CREATE TABLE post_deletion_requests(
+          event_id TEXT PRIMARY KEY, pubkey TEXT NOT NULL, json TEXT NOT NULL
+        ) WITHOUT ROWID;
+        CREATE TABLE pending_post_deletions(
+          event_id TEXT NOT NULL REFERENCES post_deletion_requests(event_id) ON DELETE CASCADE,
+          relay_url TEXT NOT NULL, PRIMARY KEY(event_id, relay_url)
+        ) WITHOUT ROWID;
+        """)
+    }
     return migrator
   }
 
@@ -182,26 +208,68 @@ final class NostrEventStore: @unchecked Sendable {
   /// not. Verification runs before the write, off the caller's actor.
   @discardableResult
   func insert(_ events: [Event]) async throws -> [String] {
-    var seen = Set<String>()
-    let candidates = events.filter {
-      !Self.isEphemeral($0.kind.integerValue) && seen.insert($0.id).inserted
-    }
-    guard !candidates.isEmpty else { return [] }
+    try await insertDeliveries(events.map { Delivery(event: $0) })
+  }
 
-    // The same event arrives from several relays: skip the ones already
-    // stored before paying for their signatures.
-    let candidateIDs = candidates.map(\.id)
-    let known = try await writer.read { db in
-      Set(try String.fetchAll(
-        db,
-        sql: "SELECT id FROM events WHERE id IN (\(Array(repeating: "?", count: candidateIDs.count).joined(separator: ",")))",
-        arguments: StatementArguments(candidateIDs)
-      ))
+  struct Delivery {
+    let event: Event
+    var relayURL: URL? = nil
+  }
+
+  /// Records a directly observed relay alongside a verified original. A
+  /// second delivery can fill in the source of an older cached event.
+  @discardableResult
+  func insertDeliveries(_ deliveries: [Delivery]) async throws -> [String] {
+    var candidates: [String: Delivery] = [:]
+    var candidateOrder: [String] = []
+    for delivery in deliveries where !Self.isEphemeral(delivery.event.kind.integerValue) {
+      let id = delivery.event.id
+      if let previous = candidates[id] {
+        if previous.relayURL == nil, delivery.relayURL != nil,
+          NostrEventVerifier.shared.isValid(delivery.event)
+        {
+          candidates[id] = delivery
+        }
+      } else {
+        candidateOrder.append(id)
+        candidates[id] = delivery
+      }
     }
-    let verified = Self.verified(candidates.filter { !known.contains($0.id) })
+    let candidateIDs = candidateOrder
+    guard !candidateIDs.isEmpty else { return [] }
+
+    // Skip cached events unless a verified delivery can fill a missing source.
+    let known = try await writer.read { db in
+      let rows = try Row.fetchAll(
+        db,
+        sql: """
+          SELECT id, source_relay_url IS NOT NULL AS has_source FROM events
+          WHERE id IN (\(Array(repeating: "?", count: candidateIDs.count).joined(separator: ",")))
+          """,
+        arguments: StatementArguments(candidateIDs)
+      )
+      return Dictionary(uniqueKeysWithValues: rows.map { ($0["id"] as String, $0["has_source"] as Bool) })
+    }
+    let pending = candidateIDs.compactMap { candidates[$0] }.filter {
+      known[$0.event.id] == nil || (known[$0.event.id] == false && $0.relayURL != nil)
+    }
+    let verified = Self.verified(pending.map(\.event))
     guard !verified.isEmpty else { return [] }
+    let sourceURLs = candidates.compactMapValues(\.relayURL)
     return try await writer.write { db in
-      try verified.compactMap { try Self.insert($0, in: db) ? $0.id : nil }
+      var added: [String] = []
+      for event in verified {
+        let source = sourceURLs[event.id].flatMap(NIP18.shareableRelayURL)?.absoluteString
+        if known[event.id] == nil, try Self.insert(event, sourceRelayURL: source, in: db) {
+          added.append(event.id)
+        } else if let source {
+          try db.execute(
+            sql: "UPDATE events SET source_relay_url = ? WHERE id = ? AND source_relay_url IS NULL",
+            arguments: [source, event.id]
+          )
+        }
+      }
+      return added
     }
   }
 
@@ -240,7 +308,7 @@ final class NostrEventStore: @unchecked Sendable {
     return time > createdAt || (time == createdAt && event.id < id)
   }
 
-  private static func insert(_ event: Event, in db: Database) throws -> Bool {
+  private static func insert(_ event: Event, sourceRelayURL: String? = nil, in db: Database) throws -> Bool {
     let kind = event.kind.integerValue
     let pubkey = event.publicKey.lowercased()
 
@@ -273,8 +341,14 @@ final class NostrEventStore: @unchecked Sendable {
 
     let json = String(data: try JSONEncoder().encode(event), encoding: .utf8) ?? ""
     try db.execute(
-      sql: "INSERT INTO events(id, pubkey, kind, created_at, d_tag, json) VALUES (?, ?, ?, ?, ?, ?)",
-      arguments: [event.id, pubkey, kind, event.createdAt.timestamp, dTag, json]
+      sql: """
+        INSERT INTO events(id, pubkey, kind, created_at, d_tag, json, source_relay_url, expires_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+      arguments: [
+        event.id, pubkey, kind, event.createdAt.timestamp, dTag, json, sourceRelayURL,
+        NIP40.timestamp(of: event),
+      ]
     )
     let rowID = db.lastInsertedRowID
     let insertTag = try db.cachedStatement(sql: """
@@ -363,7 +437,91 @@ final class NostrEventStore: @unchecked Sendable {
   /// Removes every stored event and deletion record, for Wipe Local Data.
   func removeAll() async throws {
     try await writer.write { db in
-      try db.execute(sql: "DELETE FROM tags; DELETE FROM events; DELETE FROM deletions; DELETE FROM own_reaction_backfill")
+      try db.execute(sql: """
+        DELETE FROM tags; DELETE FROM events; DELETE FROM deletions; DELETE FROM own_reaction_backfill;
+        DELETE FROM pending_post_deletions; DELETE FROM post_deletion_requests; DELETE FROM post_publication_relays;
+        """)
+    }
+  }
+
+  /// Records an actual relay acknowledgement. A late acknowledgement for a
+  /// deleted post adds that destination to the existing signed request.
+  func recordPostPublication(eventID: String, relayURL: URL) async throws -> Bool {
+    let address = PublishedRelayListPolicy.normalizedString(relayURL)
+    return try await writer.write { db in
+      try db.execute(
+        sql: "INSERT OR IGNORE INTO post_publication_relays VALUES (?, ?)",
+        arguments: [eventID, address]
+      )
+      guard db.changesCount > 0 else { return false }
+      try db.execute(sql: """
+        INSERT OR IGNORE INTO pending_post_deletions
+        SELECT event_id, ? FROM post_deletion_requests WHERE event_id = ?
+        """, arguments: [address, eventID])
+      return db.changesCount > 0
+    }
+  }
+
+  func queuePostDeletion(_ request: Event, target: NostrEventReference, legacyRelayURLs: [URL]) async throws -> Int {
+    guard NIP09.matches(request, target: target), NostrEventVerifier.shared.isValid(request)
+    else { throw NIP09.DeletionError.unavailable }
+    let json = String(decoding: try JSONEncoder().encode(request), as: UTF8.self)
+    return try await writer.write { db in
+      guard let row = try Row.fetchOne(
+        db, sql: "SELECT kind, pubkey, source_relay_url FROM events WHERE id = ?",
+        arguments: [target.id]
+      ), row["pubkey"] as String == request.publicKey, row["kind"] as Int == target.kind
+      else { throw NIP09.DeletionError.unavailable }
+      var destinations = try String.fetchAll(
+        db, sql: "SELECT relay_url FROM post_publication_relays WHERE event_id = ?",
+        arguments: [target.id]
+      )
+      if destinations.isEmpty {
+        destinations = legacyRelayURLs.map(PublishedRelayListPolicy.normalizedString)
+        if let source: String = row["source_relay_url"], let url = URL(string: source) {
+          destinations.append(PublishedRelayListPolicy.normalizedString(url))
+        }
+      }
+      let unique = Set(destinations)
+      guard !unique.isEmpty else { throw NIP09.DeletionError.noRelays }
+      try db.execute(sql: "INSERT INTO post_deletion_requests VALUES (?, ?, ?)",
+                     arguments: [target.id, request.publicKey, json])
+      for address in unique {
+        try db.execute(sql: "INSERT INTO pending_post_deletions VALUES (?, ?)", arguments: [target.id, address])
+      }
+      _ = try Self.insert(request, in: db)
+      return unique.count
+    }
+  }
+
+  struct PostDeletionDelivery {
+    let targetID: String
+    let relayURL: URL
+    let request: Event
+  }
+
+  func pendingPostDeletions(author: String, targetID: String? = nil) async throws -> [PostDeletionDelivery] {
+    try await writer.read { db in
+      let rows = try Row.fetchAll(db, sql: """
+        SELECT pending.event_id, pending.relay_url, requests.json FROM pending_post_deletions pending
+        JOIN post_deletion_requests requests USING (event_id)
+        WHERE requests.pubkey = ? AND (? IS NULL OR pending.event_id = ?)
+        ORDER BY pending.event_id, pending.relay_url
+        """, arguments: [author, targetID, targetID])
+      let decoder = JSONDecoder()
+      return try rows.compactMap { row in
+        guard let relayURL = URL(string: row["relay_url"]) else { return nil }
+        let json: String = row["json"]
+        return PostDeletionDelivery(targetID: row["event_id"], relayURL: relayURL,
+                                    request: try decoder.decode(Event.self, from: Data(json.utf8)))
+      }
+    }
+  }
+
+  func confirmPostDeletion(_ delivery: PostDeletionDelivery) async throws {
+    try await writer.write { db in
+      try db.execute(sql: "DELETE FROM pending_post_deletions WHERE event_id = ? AND relay_url = ?",
+                     arguments: [delivery.targetID, delivery.relayURL.absoluteString])
     }
   }
 
@@ -377,45 +535,76 @@ final class NostrEventStore: @unchecked Sendable {
     var authors: [String]? = nil
     var repostedAuthors: [String]? = nil
     var hashtags: [String]? = nil
+    var includesReplies = false
     var until: Int
     var limit: Int
   }
 
-  /// Notes (kind 1) and reposts (kind 6) for a feed page, newest first, read
-  /// synchronously because feed pages are read during layout like the
-  /// SwiftData cache they replace.
+  /// Supported posts and reposts for a feed page, newest first.
+  /// Call from a background task for interactive feed pagination.
   func feedEventsNow(_ query: FeedEventQuery) -> [Event] {
-    var alternatives: [String] = []
-    var arguments = StatementArguments([query.until])
+    guard query.limit > 0 else { return [] }
+    let feedKinds = query.includesReplies ? TextNoteFeedPolicy.rawEventKinds : TextNoteFeedPolicy.homeRawEventKinds
 
     func list(_ count: Int) -> String {
       Array(repeating: "?", count: count).joined(separator: ",")
     }
 
+    let kindFilter = "kind IN (\(list(feedKinds.count))) AND created_at <= ?"
+    let bounds = StatementArguments(feedKinds + [query.until])
+    let scoped = query.authors != nil || query.repostedAuthors != nil || query.hashtags != nil
+    if !scoped {
+      return (try? synchronousReader.read { db in
+        try Self.events(db, sql: """
+          SELECT json FROM events WHERE \(kindFilter) AND (expires_at IS NULL OR expires_at > unixepoch())
+          ORDER BY created_at DESC, id ASC LIMIT ?
+          """, arguments: bounds + [query.limit])
+      }) ?? []
+    }
+
+    var matches: [String] = []
+    var arguments = StatementArguments()
     if let authors = query.authors?.map({ $0.lowercased() }), !authors.isEmpty {
-      alternatives.append("pubkey IN (\(list(authors.count)))")
-      arguments += StatementArguments(authors)
+      matches.append("""
+        SELECT rowid, created_at FROM events WHERE pubkey IN (\(list(authors.count))) AND \(kindFilter)
+        """)
+      arguments += StatementArguments(authors) + bounds
     }
     if let reposted = query.repostedAuthors?.map({ $0.lowercased() }), !reposted.isEmpty {
-      alternatives.append("""
-        (kind = 6 AND rowid IN (SELECT event FROM tags WHERE name = 'p' AND value IN (\(list(reposted.count)))))
+      matches.append("""
+        SELECT DISTINCT event, created_at FROM tags
+        WHERE name = 'p' AND value IN (\(list(reposted.count)))
+          AND kind IN (\(list(NIP18.repostKinds.count))) AND created_at <= ?
         """)
-      arguments += StatementArguments(reposted)
+      arguments += StatementArguments(reposted) + StatementArguments(NIP18.repostKinds + [query.until])
     }
     if let hashtags = query.hashtags?.map({ $0.lowercased() }), !hashtags.isEmpty {
-      alternatives.append("rowid IN (SELECT event FROM tags WHERE name = 't' AND value IN (\(list(hashtags.count))))")
-      arguments += StatementArguments(hashtags)
+      matches.append("""
+        SELECT DISTINCT event, created_at FROM tags
+        WHERE name = 't' AND value IN (\(list(hashtags.count))) AND \(kindFilter)
+        """)
+      arguments += StatementArguments(hashtags) + bounds
     }
-    let scoped = query.authors != nil || query.repostedAuthors != nil || query.hashtags != nil
-    // A scope that names no one and nothing selects nothing.
-    guard !scoped || !alternatives.isEmpty else { return [] }
-    let scopeSQL = alternatives.isEmpty ? "" : "AND (" + alternatives.joined(separator: " OR ") + ")"
-    arguments += [query.limit]
+    guard !matches.isEmpty else { return [] }
+    arguments += [query.limit, query.limit]
+
+    // Resolve scope membership through the author and tag indexes before
+    // reading event rows. Include all matches at the boundary second so
+    // ordering by id selects the same rows when timestamps tie.
     return (try? synchronousReader.read { db in
       try Self.events(db, sql: """
-        SELECT json FROM events
-        WHERE kind IN (1, 6) AND created_at <= ? \(scopeSQL)
-        ORDER BY created_at DESC, id ASC LIMIT ?
+        WITH matches(event, created_at) AS MATERIALIZED (
+          \(matches.joined(separator: " UNION "))
+        ), available AS MATERIALIZED (
+          SELECT matches.event, matches.created_at FROM matches JOIN events ON events.rowid = matches.event
+          WHERE events.expires_at IS NULL OR events.expires_at > unixepoch()
+        ), recent AS (
+          SELECT created_at FROM available ORDER BY created_at DESC LIMIT ?
+        )
+        SELECT events.json
+        FROM available JOIN events ON events.rowid = available.event
+        WHERE available.created_at >= (SELECT MIN(created_at) FROM recent)
+        ORDER BY available.created_at DESC, events.id ASC LIMIT ?
         """, arguments: arguments)
     }) ?? []
   }
@@ -500,7 +689,10 @@ final class NostrEventStore: @unchecked Sendable {
 
   func eventNow(id: String) -> Event? {
     try? synchronousReader.read { db in
-      try Self.events(db, sql: "SELECT json FROM events WHERE id = ?", arguments: [id]).first
+      try Self.events(
+        db, sql: "SELECT json FROM events WHERE id = ? AND (expires_at IS NULL OR expires_at > unixepoch())",
+        arguments: [id]
+      ).first
     }
   }
 
@@ -526,8 +718,74 @@ final class NostrEventStore: @unchecked Sendable {
 
   func event(id: String) async throws -> Event? {
     try await writer.read { db in
-      try Self.events(db, sql: "SELECT json FROM events WHERE id = ?", arguments: [id]).first
+      try Self.events(
+        db, sql: "SELECT json FROM events WHERE id = ? AND (expires_at IS NULL OR expires_at > unixepoch())",
+        arguments: [id]
+      ).first
     }
+  }
+
+  /// Evidence review can inspect the retained signed bytes of an expired
+  /// event. Normal event readers continue to exclude it.
+  func moderationEvidence(for reference: NostrEventReference) async throws -> Event? {
+    guard let author = reference.publicKey else { return nil }
+    let event: Event? = try await writer.read { db in
+      try Self.events(db, sql: "SELECT json FROM events WHERE id = ? AND pubkey = ?",
+                      arguments: [reference.id, author.lowercased()]).first
+    }
+    guard let event, EmbeddedEventLookup.matches(event, reference),
+      NostrEventVerifier.shared.isValid(event) else { return nil }
+    return event
+  }
+
+  func deletedAuthorsNow(for ids: Set<String>) -> [String: Set<String>] {
+    guard !ids.isEmpty else { return [:] }
+    return (try? writer.read { db in
+      let rows = try Row.fetchAll(db, sql: """
+        SELECT event_id, pubkey FROM deletions WHERE event_id IN (\(ids.map { _ in "?" }.joined(separator: ",")))
+        """, arguments: StatementArguments(ids))
+      var authors: [String: Set<String>] = [:]
+      for row in rows {
+        authors[row["event_id"], default: []].insert(row["pubkey"])
+      }
+      return authors
+    }) ?? [:]
+  }
+
+  func isExpired(_ reference: NostrEventReference) async -> Bool {
+    (try? await writer.read { db in
+      try Bool.fetchOne(db, sql: """
+        SELECT EXISTS(SELECT 1 FROM events WHERE id = ? AND expires_at <= unixepoch()
+          AND (? IS NULL OR pubkey = ?) AND (? IS NULL OR kind = ?))
+        """, arguments: [
+          reference.id, reference.publicKey, reference.publicKey?.lowercased(), reference.kind, reference.kind,
+        ]) ?? false
+    }) ?? false
+  }
+
+  func sourceRelayURL(eventID: String) async -> URL? {
+    let address = try? await writer.read { db in
+      try String.fetchOne(
+        db, sql: "SELECT source_relay_url FROM events WHERE id = ?", arguments: [eventID]
+      )
+    }
+    return address.flatMap(URL.init(string:))
+  }
+
+  /// Reconstitutes a signed original from a repost. The normal store write
+  /// enforces known deletions before the recovered event can be displayed.
+  func recoverOriginal(matching reference: NostrEventReference, from copies: [Event]? = nil) async throws -> Event? {
+    let reposts: [Event]
+    if let copies {
+      reposts = copies
+    } else {
+      reposts = try await events(matching: StoreFilter(kinds: NIP18.repostKinds, tags: ["e": [reference.id]]))
+    }
+    guard let original = reposts.lazy.compactMap({
+      NIP18.recoveredOriginal(from: $0, matching: reference)
+    }).first else { return nil }
+    try await insert([original])
+    return try await event(id: original.id)
   }
 
   /// Events that match `filter`, newest first (equal times by id).
@@ -563,7 +821,7 @@ final class NostrEventStore: @unchecked Sendable {
   }
 
   private static func whereClause(_ filter: StoreFilter) -> (String, StatementArguments) {
-    var conditions: [String] = []
+    var conditions = ["(expires_at IS NULL OR expires_at > unixepoch())"]
     var arguments = StatementArguments()
 
     func list(_ values: [String]) -> String {

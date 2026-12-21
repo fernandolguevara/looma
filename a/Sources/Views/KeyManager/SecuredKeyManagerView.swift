@@ -153,11 +153,13 @@ struct KeyAccessGate<Content: View>: View {
   }
 }
 
-/// Protects an account-scoped editor with the policy of one signing action.
+/// Protects an account-scoped screen with the policy of one action.
 /// Unlike a one-off signing prompt, this creates a transient KeyManager grant
 /// so child screens and the eventual save can share the same authentication.
 struct SigningActionAccessGate<Content: View>: View {
   let action: SigningAction
+  let scope: UUID?
+  let isActive: Bool
   let title: String
   let message: String
   let navigationTitle: String
@@ -170,12 +172,16 @@ struct SigningActionAccessGate<Content: View>: View {
 
   init(
     action: SigningAction,
+    scope: UUID? = nil,
+    isActive: Bool = true,
     title: String,
     message: String,
     navigationTitle: String,
     @ViewBuilder content: () -> Content
   ) {
     self.action = action
+    self.scope = scope
+    self.isActive = isActive
     self.title = title
     self.message = message
     self.navigationTitle = navigationTitle
@@ -184,15 +190,16 @@ struct SigningActionAccessGate<Content: View>: View {
 
   var body: some View {
     Group {
-      if keyManager.hasAuthorizedAccess(for: action) {
+      if keyManager.hasAuthorizedAccess(for: action, scope: scope) {
         content
       } else {
         lockedView
       }
     }
     .task(id: authenticationContext) {
-      guard scenePhase == .active,
-        !keyManager.hasAuthorizedAccess(for: action)
+      guard isActive,
+        scenePhase == .active,
+        !keyManager.hasAuthorizedAccess(for: action, scope: scope)
       else {
         return
       }
@@ -206,7 +213,7 @@ struct SigningActionAccessGate<Content: View>: View {
   }
 
   private var authenticationContext: String {
-    "\(keyManager.selectedPublicKeyHex ?? "none"):\(keyManager.requiresAuthentication(for: action)):\(scenePhase == .active)"
+    "\(isActive):\(keyManager.selectedPublicKeyHex ?? "none"):\(keyManager.requiresAuthentication(for: action)):\(scenePhase == .active):\(scope?.uuidString ?? "global")"
   }
 
   private var lockedView: some View {
@@ -240,14 +247,14 @@ struct SigningActionAccessGate<Content: View>: View {
   @MainActor
   private func authenticate() async {
     guard !isAuthenticating,
-      !keyManager.hasAuthorizedAccess(for: action)
+      !keyManager.hasAuthorizedAccess(for: action, scope: scope)
     else {
       return
     }
 
     isAuthenticating = true
     authenticationMessage = nil
-    let didAuthenticate = await keyManager.authorizeAccess(for: action)
+    let didAuthenticate = await keyManager.authorizeAccess(for: action, scope: scope)
     isAuthenticating = false
     authenticationMessage = didAuthenticate ? nil : "Authentication was canceled."
   }

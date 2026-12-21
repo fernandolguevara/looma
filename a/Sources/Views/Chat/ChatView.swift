@@ -1,6 +1,7 @@
 // a
 
 import AVFoundation
+import Combine
 import SwiftData
 import SwiftUI
 import UniformTypeIdentifiers
@@ -25,13 +26,8 @@ struct ChatView: View {
   @State private var isScrollDateIndicatorVisible = false
   @State private var hasUserScrolledConversation = false
   @State private var isNearOlderBoundary = false
-  @State private var voicePressID: UUID?
-  @State private var voiceStartTask: Task<Void, Never>?
-  @State private var isPreparingVoiceRecording = false
-  @State private var voiceDragOffset: CGFloat = 0
-  @State private var isVoiceCancelArmed = false
   @StateObject private var conversationController = DirectConversationController()
-  @StateObject private var voiceRecorder = VoiceMessageRecorder()
+  @StateObject private var voiceController = HoldToRecordVoiceController()
 
   init(publicKey: String) {
     self.publicKey = publicKey
@@ -72,6 +68,7 @@ struct ChatView: View {
     }
     .navigationTitle(displayName)
     .navigationBarTitleDisplayMode(.inline)
+    .toolbar(.hidden, for: .tabBar)
     .toolbar {
       ToolbarItem(placement: .principal) {
         Button {
@@ -126,7 +123,7 @@ struct ChatView: View {
       loadOlderMessagesIfNeeded()
     }
     .onDisappear {
-      cancelVoiceRecording()
+      voiceController.cancel()
       ComposerAttachmentCollection.cleanup(&attachments)
     }
   }
@@ -311,7 +308,7 @@ struct ChatView: View {
           .font(.title3.weight(.semibold))
 
         Button("Try Again", action: conversationController.loadOlder)
-          .buttonStyle(.bordered)
+          .buttonStyle(.inlineAction)
       }
     case .available, .reachedStart:
       VStack(spacing: 14) {
@@ -389,8 +386,12 @@ struct ChatView: View {
     .tint(isVoiceInteractionActive ? .clear : nil)
     .overlay {
       if isVoiceInteractionActive {
-        voiceRecordingStatus
-          .contentShape(Rectangle())
+        VoiceMessageRecordingStatusBar(
+          startedAt: voiceController.startedAt,
+          dragOffset: voiceController.dragOffset,
+          isCancelArmed: voiceController.isCancelArmed
+        )
+        .contentShape(Rectangle())
       }
     }
     .padding(.horizontal, 14)
@@ -424,74 +425,45 @@ struct ChatView: View {
     }
   }
 
-  private var voiceRecordingStatus: some View {
-    HStack(spacing: 10) {
-      Image(systemName: "mic.fill")
-        .foregroundStyle(isVoiceCancelArmed ? Color.secondary : Color.red)
-
-      if let startedAt = voiceRecorder.startedAt {
-        TimelineView(.periodic(from: startedAt, by: 1)) { context in
-          Text(
-            VoiceMessageRecordingPolicy.durationString(
-              context.date.timeIntervalSince(startedAt)
-            )
-          )
-          .monospacedDigit()
-        }
-      } else {
-        ProgressView()
-          .controlSize(.small)
-          .accessibilityLabel("Preparing microphone")
-      }
-
-      Spacer(minLength: 4)
-
-      Label(
-        isVoiceCancelArmed ? "Release to cancel" : "Slide left to cancel",
-        systemImage: "chevron.left"
-      )
-      .font(.subheadline)
-      .foregroundStyle(.secondary)
-      .lineLimit(1)
-      .offset(x: max(-12, voiceDragOffset * 0.15))
-    }
-    .frame(maxWidth: .infinity)
-  }
-
   private var voiceRecordControl: some View {
     Image(systemName: "mic.fill")
       .font(.system(size: 20, weight: .semibold))
-      .foregroundStyle(voiceRecorder.isRecording ? Color.red : Color.primary)
+      .foregroundStyle(voiceController.isRecording ? Color.red : Color.primary)
       .frame(width: 44, height: 44)
       .contentShape(Circle())
       .glassEffect(.regular.interactive(), in: Circle())
       .gesture(voiceRecordingGesture)
       .accessibilityElement()
       .accessibilityAddTraits(.isButton)
-      .accessibilityLabel(voiceRecorder.isRecording ? "Send Voice Message" : "Record Voice Message")
+      .accessibilityLabel(voiceController.isRecording ? "Send Voice Message" : "Record Voice Message")
       .accessibilityHint(
-        voiceRecorder.isRecording
+        voiceController.isRecording
           ? "Double-tap to finish and send."
           : "Touch and hold to record. Release to send, or slide left to cancel."
       )
       .accessibilityAction {
-        if voiceRecorder.isRecording {
-          finishVoiceRecordingAndSend()
+        if voiceController.isRecording {
+          voiceController.finish(
+            onError: { deliveryNotice = $0 },
+            onFinish: handleRecordedVoiceAttachment
+          )
         } else {
-          beginVoiceRecordingPress()
+          voiceController.beginPress(
+            canBegin: { canBeginVoiceRecording },
+            onBegin: { deliveryNotice = nil },
+            onError: { deliveryNotice = $0 }
+          )
         }
       }
   }
 
   private var voiceRecordingGesture: some Gesture {
-    DragGesture(minimumDistance: 0)
-      .onChanged { value in
-        beginVoiceRecordingPress()
-        updateVoiceRecordingDrag(value.translation.width)
-      }
-      .onEnded { value in
-        endVoiceRecordingPress(horizontalTranslation: value.translation.width)
-      }
+    voiceController.dragGesture(
+      canBegin: { canBeginVoiceRecording },
+      onBegin: { deliveryNotice = nil },
+      onError: { deliveryNotice = $0 },
+      onFinish: handleRecordedVoiceAttachment
+    )
   }
 
   private var hasComposerContent: Bool {
@@ -499,7 +471,13 @@ struct ChatView: View {
   }
 
   private var isVoiceInteractionActive: Bool {
-    isPreparingVoiceRecording || voiceRecorder.isRecording
+    voiceController.isInteractionActive
+  }
+
+  private var canBeginVoiceRecording: Bool {
+    (currentUserPublicKey.map { contentSafety.canPublish(as: $0) } ?? true)
+      && !hasComposerContent
+      && !isImportingAttachments
   }
 
   private var canSend: Bool {
@@ -518,7 +496,7 @@ struct ChatView: View {
       Button("Unblock") {
         unblockPeer()
       }
-      .buttonStyle(.borderedProminent)
+      .buttonStyle(.inlineAction)
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
   }
@@ -530,106 +508,7 @@ struct ChatView: View {
   // MARK: - Voice recording
 
   @MainActor
-  private func beginVoiceRecordingPress() {
-    guard voicePressID == nil,
-      (currentUserPublicKey.map { contentSafety.canPublish(as: $0) } ?? true),
-      !hasComposerContent,
-      !isImportingAttachments
-    else {
-      return
-    }
-
-    let pressID = UUID()
-    voicePressID = pressID
-    isPreparingVoiceRecording = true
-    deliveryNotice = nil
-
-    voiceStartTask?.cancel()
-    voiceStartTask = Task { @MainActor in
-      defer {
-        if voicePressID == pressID {
-          isPreparingVoiceRecording = false
-        }
-      }
-
-      do {
-        try await voiceRecorder.start()
-        try Task.checkCancellation()
-
-        guard voicePressID == pressID else {
-          voiceRecorder.cancel()
-          return
-        }
-
-        UIImpactFeedbackGenerator(style: .rigid).impactOccurred()
-      } catch is CancellationError {
-        voiceRecorder.cancel()
-      } catch {
-        guard voicePressID == pressID else { return }
-        voicePressID = nil
-        deliveryNotice = userFacingVoiceRecordingMessage(for: error)
-        voiceRecorder.cancel()
-      }
-    }
-  }
-
-  @MainActor
-  private func updateVoiceRecordingDrag(_ horizontalTranslation: CGFloat) {
-    voiceDragOffset = min(0, max(-120, horizontalTranslation))
-    let shouldArmCancellation = VoiceMessageRecordingPolicy.shouldCancel(
-      horizontalTranslation: horizontalTranslation
-    )
-
-    guard shouldArmCancellation != isVoiceCancelArmed else { return }
-    isVoiceCancelArmed = shouldArmCancellation
-    UISelectionFeedbackGenerator().selectionChanged()
-  }
-
-  @MainActor
-  private func endVoiceRecordingPress(horizontalTranslation: CGFloat) {
-    let hadActivePress = voicePressID != nil
-    let shouldCancel = VoiceMessageRecordingPolicy.shouldCancel(
-      horizontalTranslation: horizontalTranslation
-    )
-    voicePressID = nil
-    voiceStartTask?.cancel()
-    voiceStartTask = nil
-    isPreparingVoiceRecording = false
-    resetVoiceDragState()
-
-    guard voiceRecorder.isRecording else {
-      voiceRecorder.cancel()
-      if hadActivePress {
-        deliveryNotice = "Touch and hold the microphone to record a voice message."
-      }
-      return
-    }
-
-    if shouldCancel {
-      voiceRecorder.cancel()
-      UINotificationFeedbackGenerator().notificationOccurred(.warning)
-    } else {
-      finishVoiceRecordingAndSend()
-    }
-  }
-
-  @MainActor
-  private func finishVoiceRecordingAndSend() {
-    voicePressID = nil
-    voiceStartTask?.cancel()
-    voiceStartTask = nil
-    isPreparingVoiceRecording = false
-    resetVoiceDragState()
-
-    let attachment: ComposerAttachment
-    do {
-      attachment = try voiceRecorder.finish()
-    } catch {
-      deliveryNotice = userFacingVoiceRecordingMessage(for: error)
-      voiceRecorder.cancel()
-      return
-    }
-
+  private func handleRecordedVoiceAttachment(_ attachment: ComposerAttachment) {
     guard keyManager.selectedPrivateKeyHex != nil else {
       ComposerAttachmentFileStore.remove(attachment.sourceURL)
       keyManager.requestSigningKey { showKeyGenerator = true }
@@ -653,30 +532,6 @@ struct ChatView: View {
         deliveryNotice = DirectMessageOutbox.userFacingMessage(for: error)
       }
     }
-  }
-
-  @MainActor
-  private func cancelVoiceRecording() {
-    voicePressID = nil
-    voiceStartTask?.cancel()
-    voiceStartTask = nil
-    isPreparingVoiceRecording = false
-    resetVoiceDragState()
-    voiceRecorder.cancel()
-  }
-
-  private func resetVoiceDragState() {
-    voiceDragOffset = 0
-    isVoiceCancelArmed = false
-  }
-
-  private func userFacingVoiceRecordingMessage(for error: Error) -> String {
-    if let localizedError = error as? LocalizedError,
-      let description = localizedError.errorDescription
-    {
-      return description
-    }
-    return "The voice message could not be recorded."
   }
 
   // MARK: - Sending
@@ -928,7 +783,220 @@ enum VoiceMessageRecordingPolicy {
   }
 }
 
-private enum VoiceMessageRecordingError: LocalizedError {
+/// Shared recording status row showing the live timer and slide-to-cancel hint.
+struct VoiceMessageRecordingStatusBar: View {
+  let startedAt: Date?
+  let dragOffset: CGFloat
+  let isCancelArmed: Bool
+
+  var body: some View {
+    HStack(spacing: 10) {
+      Image(systemName: "mic.fill")
+        .foregroundStyle(isCancelArmed ? Color.secondary : Color.red)
+
+      if let startedAt {
+        TimelineView(.periodic(from: startedAt, by: 1)) { context in
+          Text(
+            VoiceMessageRecordingPolicy.durationString(
+              context.date.timeIntervalSince(startedAt)
+            )
+          )
+          .monospacedDigit()
+        }
+      } else {
+        ProgressView()
+          .controlSize(.small)
+          .accessibilityLabel("Preparing microphone")
+      }
+
+      Spacer(minLength: 4)
+
+      Label(
+        isCancelArmed ? "Release to cancel" : "Slide left to cancel",
+        systemImage: "chevron.left"
+      )
+      .font(.subheadline)
+      .foregroundStyle(.secondary)
+      .lineLimit(1)
+      .offset(x: max(-12, dragOffset * 0.15))
+    }
+    .frame(maxWidth: .infinity)
+  }
+}
+
+/// Shared press-and-hold + slide-to-cancel voice recording controller.
+@MainActor
+final class HoldToRecordVoiceController: ObservableObject {
+  @Published private(set) var isPreparing = false
+  @Published private(set) var dragOffset: CGFloat = 0
+  @Published private(set) var isCancelArmed = false
+
+  let recorder = VoiceMessageRecorder()
+
+  private var pressID: UUID?
+  private var startTask: Task<Void, Never>?
+  private var recorderObserver: AnyCancellable?
+
+  init() {
+    recorderObserver = recorder.objectWillChange.sink { [weak self] _ in
+      self?.objectWillChange.send()
+    }
+  }
+
+  var isRecording: Bool { recorder.isRecording }
+  var startedAt: Date? { recorder.startedAt }
+  var isInteractionActive: Bool { isPreparing || recorder.isRecording }
+
+  func dragGesture(
+    canBegin: @escaping () -> Bool,
+    onBegin: @escaping () -> Void = {},
+    onError: @escaping (String) -> Void,
+    onFinish: @escaping (ComposerAttachment) -> Void
+  ) -> some Gesture {
+    DragGesture(minimumDistance: 0)
+      .onChanged { [weak self] value in
+        guard let self else { return }
+        beginPress(canBegin: canBegin, onBegin: onBegin, onError: onError)
+        updateDrag(value.translation.width)
+      }
+      .onEnded { [weak self] value in
+        self?.endPress(
+          horizontalTranslation: value.translation.width,
+          onError: onError,
+          onFinish: onFinish
+        )
+      }
+  }
+
+  func beginPress(
+    canBegin: () -> Bool,
+    onBegin: () -> Void = {},
+    onError: @escaping (String) -> Void
+  ) {
+    guard pressID == nil, canBegin() else { return }
+
+    let currentPressID = UUID()
+    pressID = currentPressID
+    isPreparing = true
+    onBegin()
+
+    startTask?.cancel()
+    startTask = Task { @MainActor [weak self] in
+      guard let self else { return }
+      defer {
+        if pressID == currentPressID {
+          isPreparing = false
+        }
+      }
+
+      do {
+        try await recorder.start()
+        try Task.checkCancellation()
+
+        guard pressID == currentPressID else {
+          recorder.cancel()
+          return
+        }
+
+        UIImpactFeedbackGenerator(style: .rigid).impactOccurred()
+      } catch is CancellationError {
+        recorder.cancel()
+      } catch {
+        guard pressID == currentPressID else { return }
+        pressID = nil
+        onError(Self.userFacingMessage(for: error))
+        recorder.cancel()
+      }
+    }
+  }
+
+  func updateDrag(_ horizontalTranslation: CGFloat) {
+    guard pressID != nil else { return }
+    dragOffset = min(0, max(-120, horizontalTranslation))
+    let shouldArmCancellation = VoiceMessageRecordingPolicy.shouldCancel(
+      horizontalTranslation: horizontalTranslation
+    )
+
+    guard shouldArmCancellation != isCancelArmed else { return }
+    isCancelArmed = shouldArmCancellation
+    UISelectionFeedbackGenerator().selectionChanged()
+  }
+
+  func endPress(
+    horizontalTranslation: CGFloat,
+    onError: @escaping (String) -> Void,
+    onFinish: @escaping (ComposerAttachment) -> Void
+  ) {
+    let hadActivePress = pressID != nil
+    let shouldCancel = VoiceMessageRecordingPolicy.shouldCancel(
+      horizontalTranslation: horizontalTranslation
+    )
+    pressID = nil
+    startTask?.cancel()
+    startTask = nil
+    isPreparing = false
+    resetDragState()
+
+    guard recorder.isRecording else {
+      recorder.cancel()
+      if hadActivePress {
+        onError("Touch and hold the microphone to record a voice message.")
+      }
+      return
+    }
+
+    if shouldCancel {
+      recorder.cancel()
+      UINotificationFeedbackGenerator().notificationOccurred(.warning)
+    } else {
+      finish(onError: onError, onFinish: onFinish)
+    }
+  }
+
+  func finish(
+    onError: @escaping (String) -> Void,
+    onFinish: @escaping (ComposerAttachment) -> Void
+  ) {
+    pressID = nil
+    startTask?.cancel()
+    startTask = nil
+    isPreparing = false
+    resetDragState()
+
+    do {
+      let attachment = try recorder.finish()
+      onFinish(attachment)
+    } catch {
+      onError(Self.userFacingMessage(for: error))
+      recorder.cancel()
+    }
+  }
+
+  func cancel() {
+    pressID = nil
+    startTask?.cancel()
+    startTask = nil
+    isPreparing = false
+    resetDragState()
+    recorder.cancel()
+  }
+
+  private func resetDragState() {
+    dragOffset = 0
+    isCancelArmed = false
+  }
+
+  private static func userFacingMessage(for error: Error) -> String {
+    if let localizedError = error as? LocalizedError,
+      let description = localizedError.errorDescription
+    {
+      return description
+    }
+    return "The voice message could not be recorded."
+  }
+}
+
+enum VoiceMessageRecordingError: LocalizedError {
   case microphonePermissionDenied
   case microphoneUnavailable
   case couldNotStart
@@ -949,7 +1017,7 @@ private enum VoiceMessageRecordingError: LocalizedError {
 }
 
 @MainActor
-private final class VoiceMessageRecorder: ObservableObject {
+final class VoiceMessageRecorder: ObservableObject {
   @Published private(set) var startedAt: Date?
 
   private var recorder: AVAudioRecorder?

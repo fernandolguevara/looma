@@ -50,7 +50,7 @@ The screen title is `Post` for a root note and `Reply` for a reply. The hierarch
 A reply shows the notes it answers as compact context, so a reader sees what is being answered without leaving the screen:
 
 - At most three ancestors, oldest first, each as an avatar, a name and up to three lines of text. They are context rows, not event cards: opening one pushes that note's own thread, where it has the full card and its actions.
-- A thin connector line in the avatar column joins each ancestor to the next row and to the focused event. Nothing is indented; every row keeps the same left edge and width as the replies.
+- A thin connector line in the avatar column joins each ancestor to the next row and to the focused event. The avatar and text determine the row height; the connector fills the available space. Nothing is indented; every row keeps the same left edge and width as the replies.
 - When the conversation goes on above the oldest ancestor shown (the cap was reached, or the parent could not be resolved), a `Show Earlier Notes` row sits on top and pushes the thread of the note above. Logical depth stays one pushed screen per event.
 - Ancestors are resolved from the cache first. Relays are asked only for the single parent the cache lacks, one hop at a time, and the walk stops at three, at a root, or at a parent that points back into the chain.
 - While a parent is being looked up a skeleton holds its place, so the focused event does not jump when the ancestors arrive.
@@ -59,7 +59,7 @@ A reply shows the notes it answers as compact context, so a reader sees what is 
 
 #### Reply summaries
 
-A reply that already has replies in the cache shows one row under its action bar: up to three avatars of the latest distinct repliers and `N replies`, aligned with the content column. Opening it pushes that reply's thread.
+A reply that already has replies in the cache shows one row under its action bar: up to three avatars of the latest distinct repliers and `N replies`, aligned with the content column. A thin connector runs from the comment's avatar column to the summary's avatars. Opening the summary pushes that reply's thread.
 
 - The summary reads persisted descendants only, in one batched read for all visible replies. It never subscribes, fetches or prefetches, so it does not preload replies of replies.
 - For a root post the descendants arrive with the page itself, because replies at any depth carry the root tag; deeper threads show a summary only for what the cache already holds. The row can therefore undercount, like the comment counter, and a reply with nothing cached shows no row.
@@ -72,8 +72,9 @@ A note in the feed or on a profile that answers another note is shown Threads-st
 - The context is read from the note's own `e` tags by the same NIP-10 rules as the thread screen (`NIP10ThreadStrategy.references(in:)`): marked tags first, positional tags for older clients, mentions never. A stored note keeps its `e` tags (`RTextNote.eventTagsJSON`), so a row read from the cache has the parent's author and relay hint like a live one, and the parent can be looked up on the author's relays. A note stored before the tags were kept has only the ids of its parent and root; those ids stand in (the parent is then found only on this device's relays) until the note arrives from a relay again, which stores its tags. A note that answers nothing shows nothing.
 - The parent is looked up like a quoted note (`EventReferencePreview`, role `.replyParent`): the cache first, then the relay hint and author from the tag, at most one lookup per visible reply, cancelled when the row leaves the screen, and External Relay Reads applies. While it loads, a post-shaped skeleton with its avatar column holds its place, so the line has an avatar to leave from.
 - A found parent is a full post (`EventView`): author, text (collapsed after eight lines like any post), media and its own actions, which act on the parent. Its counts and like state come from the cache like a thread row. Its own reply context is not shown: only the direct parent appears, never the chain above it; the rest of the conversation is reached by opening the thread.
-- A parent that is not found, hidden or from a blocked author, one waiting for External Relay Reads approval, and a parent that is a poll or voice message stay a card in the content column beside a static grayscale placeholder face in the avatar column, with the line starting below that avatar. A hidden parent never shows its text.
-- When the note already quotes its parent in its text, or the parent is not addressed by event id, the reply is not indented and one line, `Replying to <name>`, stands in, so the parent never appears twice. That line's name comes from the tag's author, batched with the other visible profiles, with a shortened `npub` until it arrives; a tag without a valid author reads `Replying to a note`. A repost is never shown as a reply.
+- A parent that is not found, hidden or from a blocked author, or waiting for External Relay Reads approval uses an inline status in the content column beside a static grayscale placeholder face in the avatar column. The line starts below that avatar. A hidden parent never shows its text. A supported typed parent, such as a poll, voice message or picture, uses the same full post layout as a note.
+- If the reply explicitly quotes its parent, the avatar connector still links the two posts and the quote stays as a card inside the reply. When the parent is not addressed by event ID, the reply stays at full width and shows `Replying to <name>` instead. That line's name comes from the tag's author, batched with the other visible profiles, with a shortened `npub` until it arrives; a tag without a valid author reads `Replying to a note`.
+- A repost stays a repost in the feed. Once its original is known to be a reply, the same parent and reply layout appears below the repost attribution. The connector starts at the parent avatar column and ends at the reply, and the repost menu stays in the attribution.
 - Feed and profile posts always use the avatar column (`EventViewLayout.standard`); the thread line needs it, so there is no full-width option.
 - Thread screens do not show this context: the conversation above and the focused note already are the context.
 
@@ -88,7 +89,7 @@ A note in the feed or on a profile that answers another note is shown Threads-st
 
 - Like: existing NIP-25 behavior and optimistic animation.
 - Comments: push the selected event's thread. On the focused event of its own screen the button focuses the reply composer instead, so the same thread is never pushed on top of itself.
-- Repost: existing repost behavior, valid for `kind:1` replies as well as root posts.
+- Repost: kind 6 for kind 1 posts or replies, and kind 16 for the supported typed posts.
 - Share: existing NIP-21 link and DM share flow.
 - Report and sensitive-content behavior remain available from the event menu.
 
@@ -124,6 +125,9 @@ The existing `NIP10.reply` writer needs correction because it currently emits bo
 ### NIP-22 for non-`kind:1` targets
 
 NIP-22 `kind:1111` comments are used for every supported commentable target that is not a `kind:1` note. This includes regular event IDs, addressable event coordinates, and supported external identifiers.
+
+NIP-A0 voice replies use kind 1244 and the same root and parent references.
+NIP-22 pages and cached reply counts include both text and voice replies.
 
 - Root scope uses uppercase `E`, `A`, or `I`, plus mandatory `K` and root author `P` when available.
 - The immediate parent uses lowercase `e`, `a`, or `i`, plus mandatory `k` and parent author `p` when available.

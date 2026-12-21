@@ -310,6 +310,39 @@ final class EventEngagementReaderTests: XCTestCase {
 
     XCTAssertEqual(model.engagement.replyIDs(to: note.id), [reply.id])
   }
+
+  @MainActor
+  func testRemovingConfirmedLikesUpdatesEngagementAndFindsAllDuplicates() async throws {
+    let store = try NostrEventStore(writer: DatabaseQueue())
+    let ingester = RelayEventIngester(store: store)
+    let note = try event(bob, kind: 1, content: "note", at: 100)
+    let likeOne = try event(alice, kind: 7, tags: [eTag(note.id)], content: "+", at: 110)
+    let likeTwo = try event(alice, kind: 7, tags: [eTag(note.id)], content: "\u{2764}\u{FE0F}", at: 111)
+    let relayURL = try XCTUnwrap(URL(string: "wss://relay.example"))
+    try await store.insert([note, likeOne, likeTwo])
+
+    let model = StoredEngagementModel(store: store, ingester: ingester)
+    model.track(note.id)
+    await model.pendingRead?.value
+    XCTAssertEqual(model.engagement.likerPublicKeys(of: note.id), [likeOne.publicKey.lowercased()])
+
+    let references = await EventEngagementReader.likeReferences(
+      for: note.id,
+      by: likeOne.publicKey,
+      store: store
+    )
+    XCTAssertEqual(Set(references.map(\.id)), [likeOne.id, likeTwo.id])
+
+    for reference in references {
+      let draft = try NIP09.deletion(of: reference)
+      let deletion = try event(alice, kind: 5, tags: draft.tags, at: 120)
+      _ = try await store.queuePostDeletion(deletion, target: reference, legacyRelayURLs: [relayURL])
+      await ingester.announceStoredEvents([deletion])
+    }
+    await model.pendingRead?.value
+
+    XCTAssertEqual(model.engagement.likerPublicKeys(of: note.id), [])
+  }
 }
 
 /// The removed SwiftData entity, with the pre-PR's persisted fields.

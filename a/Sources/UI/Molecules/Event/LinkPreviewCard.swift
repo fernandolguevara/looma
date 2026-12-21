@@ -559,9 +559,9 @@ struct LinkPreviewCard: View {
     }
     .frame(maxWidth: .infinity, minHeight: 104, maxHeight: 104, alignment: .leading)
     .background(Color(uiColor: .secondarySystemBackground))
-    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
     .overlay {
-      RoundedRectangle(cornerRadius: 8, style: .continuous)
+      RoundedRectangle(cornerRadius: 14, style: .continuous)
         .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
     }
     .task(id: descriptor.id) {

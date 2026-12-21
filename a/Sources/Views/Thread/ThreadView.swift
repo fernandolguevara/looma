@@ -10,6 +10,7 @@ struct ThreadView: View {
   @EnvironmentObject private var coordinator: Coordinator
   @EnvironmentObject private var contentSafety: ContentSafetyStore
   @EnvironmentObject private var mediaPresenter: EventMediaPresenter
+  @Environment(\.layoutDirection) private var layoutDirection
   @Environment(\.modelContext) private var modelContext
 
   @StateObject private var controller: ThreadController
@@ -54,11 +55,27 @@ struct ThreadView: View {
       rowContent: { row in
         VStack(alignment: .leading, spacing: 16) {
           VStack(alignment: .leading, spacing: 8) {
-            EventView(threadItem: row.item)
+            EventView(threadItem: row.item, layout: .threadReply)
               .frame(maxWidth: .infinity, alignment: .leading)
 
             if let summary = row.summary {
               ThreadReplySummaryRow(summary: summary, target: row.item.target)
+            }
+          }
+          .backgroundPreferenceValue(ThreadReplySummaryAvatarBounds.self) { bounds in
+            if let bounds {
+              GeometryReader { geometry in
+                ThreadReplySummaryConnector(
+                  avatarStack: geometry[bounds],
+                  layoutDirection: layoutDirection
+                )
+                .stroke(
+                  Color(uiColor: .separator),
+                  style: StrokeStyle(lineWidth: ReplyThreadMetrics.lineWidth, lineCap: .round)
+                )
+              }
+              .allowsHitTesting(false)
+              .accessibilityHidden(true)
             }
           }
           .padding(.horizontal, 16)
@@ -79,6 +96,7 @@ struct ThreadView: View {
     .ignoresSafeArea(.container, edges: .top)
     .navigationTitle(navigationTitle)
     .navigationBarTitleDisplayMode(.inline)
+    .toolbar(.hidden, for: .tabBar)
     .safeAreaInset(edge: .bottom, spacing: 0) {
       if canShowComposer {
         replyComposer
@@ -97,6 +115,9 @@ struct ThreadView: View {
     }
     .task(id: externalRelayPrivacyTaskID) {
       await prepareThreadAccess()
+    }
+    .task(id: externalRelayFallbackTaskID) {
+      await checkExternalRelayFallbackIfNeeded()
     }
     .onDisappear {
       controller.cancel()
@@ -139,9 +160,16 @@ struct ThreadView: View {
   /// read the cache, so the screen asks for them in one batch.
   private var displayedProfilePublicKeys: [String] {
     var publicKeys: [String] = []
+    if let selected = keyManager.selectedPublicKeyHex {
+      publicKeys.append(selected)
+    }
+    if let focusedItem = controller.focusedItem {
+      publicKeys.append(focusedItem.publicKey)
+      publicKeys.append(contentsOf: ThreadItemPreviewText.mentionPublicKeys(in: focusedItem))
+    }
     for ancestor in controller.ancestors {
       publicKeys.append(ancestor.publicKey)
-      publicKeys.append(contentsOf: ThreadAncestorRow.mentionPublicKeys(in: ancestor))
+      publicKeys.append(contentsOf: ThreadItemPreviewText.mentionPublicKeys(in: ancestor))
     }
     for reply in visibleReplies {
       publicKeys.append(contentsOf: controller.replySummaries[reply.id]?.participantPublicKeys ?? [])
@@ -230,7 +258,7 @@ struct ThreadView: View {
         Button("Unblock") {
           unblock(publicKey)
         }
-        .buttonStyle(.bordered)
+        .buttonStyle(.inlineAction)
       }
       .frame(maxWidth: .infinity)
       .padding(.horizontal, 16)
@@ -243,7 +271,7 @@ struct ThreadView: View {
         Button("Restore Post") {
           contentSafety.unhideEvent(eventID)
         }
-        .buttonStyle(.bordered)
+        .buttonStyle(.inlineAction)
       }
       .frame(maxWidth: .infinity)
       .padding(.horizontal, 16)
@@ -258,7 +286,7 @@ struct ThreadView: View {
       .frame(maxWidth: .infinity, alignment: .leading)
       .padding(.horizontal, 16)
     case .loading:
-      ThreadEventSkeleton(count: 1)
+      ThreadEventSkeleton(count: 1, layout: .threadFocus)
     case .external(let query):
       externalTargetHeader(query: query)
         .padding(.horizontal, 16)
@@ -286,7 +314,7 @@ struct ThreadView: View {
           Button("Try Again") {
             controller.retry()
           }
-          .buttonStyle(.bordered)
+          .buttonStyle(.inlineAction)
           .frame(maxWidth: .infinity)
         }
       }
@@ -305,10 +333,13 @@ struct ThreadView: View {
     "\(controller.target.focused.canonicalKey):\(keyManager.selectedPublicKeyHex ?? "none"):\(keyManager.requiresAuthenticationForExternalRelayReads)"
   }
 
+  private var externalRelayFallbackTaskID: String {
+    "\(externalRelayPrivacyTaskID):\(controller.isLoadingFocusedItem):\(controller.focusedItem == nil)"
+  }
+
   @MainActor
   private func prepareThreadAccess() async {
     controller.cancel()
-    externalRelayAccess = .checking
 
     let requiresAuthentication = keyManager.requiresAuthenticationForExternalRelayReads
     let repository = NostrThreadRepository(
@@ -316,39 +347,45 @@ struct ThreadView: View {
       allowsExternalRelayReads: !requiresAuthentication
     )
     self.repository = repository
+    // Start with the sources allowed by this account's relay privacy setting.
+    externalRelayAccess = .allowed
+    controller.start(repository: repository)
+  }
 
-    if !requiresAuthentication || repository.cachedFocusedItem(for: controller.target) != nil {
+  @MainActor
+  private func checkExternalRelayFallbackIfNeeded() async {
+    guard !controller.isLoadingFocusedItem,
+      controller.focusedItem == nil,
+      let eventID = controller.target.focused.eventID,
+      nostrData.isNetworkEnabled,
+      keyManager.requiresAuthenticationForExternalRelayReads,
+      repository?.allowsExternalRelayReads == false
+    else { return }
+
+    externalRelayAccess = .checking
+    let focus = controller.target.focused
+    let reference = NostrEventReference(
+      id: eventID, relayHints: focus.relayHints, kind: focus.nostrKind, publicKey: focus.publicKey
+    )
+    if await NostrEventStore.shared.isExpired(reference) {
       externalRelayAccess = .allowed
-      controller.start(repository: repository)
       return
     }
-
     let activeRelayURLs = nostrData.storedRelays.activeRelayAddresses.compactMap(URL.init(string:))
-    let plan = await AuthorOutboxLookup.relayReadPlan(
-      authorPublicKey: controller.target.focused.publicKey,
-      hintRelayURLs: controller.target.focused.relayHints.compactMap(
-        PublishedRelayListPolicy.normalizedRelayURL
-      ),
-      trustedRelayURLs: activeRelayURLs,
-      discoveryRelayURLs: activeRelayURLs,
-      modelContainer: nostrData.modelContainer
-    )
     guard !Task.isCancelled else { return }
 
-    if plan.externalRelayURLs.isEmpty {
-      externalRelayAccess = .allowed
-      controller.start(repository: repository)
-    } else {
-      externalRelayAccess = .authorizationRequired(plan.externalRelayURLs)
-    }
+    let externalRelays = EmbeddedEventLookup.externalEventRelayApproval(
+      for: reference, activeRelayURLs: activeRelayURLs, modelContainer: nostrData.modelContainer
+    )
+    externalRelayAccess = externalRelays.map(ThreadExternalRelayAccess.authorizationRequired) ?? .allowed
   }
 
   private func authorizeExternalRelayRead() {
-    guard !isAuthorizingExternalRelay else { return }
+    guard !isAuthorizingExternalRelay, let repository else { return }
     isAuthorizingExternalRelay = true
     Task { @MainActor in
       defer { isAuthorizingExternalRelay = false }
-      guard await keyManager.authorizeExternalRelayRead(), let repository else { return }
+      guard await keyManager.authorizeExternalRelayRead(), self.repository === repository else { return }
       repository.allowExternalRelayReadsForCurrentScreen()
       externalRelayAccess = .allowed
       controller.start(repository: repository)
@@ -359,7 +396,7 @@ struct ThreadView: View {
   private func repliesFooterView(_ footer: ThreadRepliesFooter) -> some View {
     switch footer {
     case .loadingInitial:
-      ThreadEventSkeleton(count: 3)
+      ThreadEventSkeleton(count: 3, layout: .threadReply)
     case .noRelays:
       ContentUnavailableView(
         "No Active Relays",
@@ -389,13 +426,13 @@ struct ThreadView: View {
         Button("Load Older Replies") {
           controller.loadOlderReplies()
         }
-        .buttonStyle(.bordered)
+        .buttonStyle(.inlineAction)
       }
       .frame(maxWidth: .infinity)
       .padding(.horizontal, 16)
       .padding(.vertical, 28)
     case .loadingOlder:
-      ThreadEventSkeleton(count: 1)
+      ThreadEventSkeleton(count: 1, layout: .threadReply)
     case .failed(let errorMessage):
       VStack(spacing: 10) {
         Text(errorMessage)
@@ -406,13 +443,13 @@ struct ThreadView: View {
         Button("Try Again") {
           controller.retry()
         }
-        .buttonStyle(.bordered)
+        .buttonStyle(.inlineAction)
       }
       .frame(maxWidth: .infinity)
       .padding(.horizontal, 16)
       .padding(.vertical, 16)
     case .more:
-      ThreadEventSkeleton(count: 1)
+      ThreadEventSkeleton(count: 1, layout: .threadReply)
         .opacity(0.55)
         .accessibilityHidden(true)
     case .end:
@@ -439,96 +476,32 @@ struct ThreadView: View {
   }
 
   private var replyComposer: some View {
-    VStack(alignment: .leading, spacing: 8) {
-      if let publishError {
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
-          Text(publishError)
-            .font(.caption)
-            .foregroundStyle(.red)
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-          if failedEvent != nil {
-            Button("Retry") {
-              retryFailedPublish()
-            }
-            .font(.caption.weight(.semibold))
-          }
+    ThreadReplyComposerBar(
+      focusedItem: controller.focusedItem,
+      activeAccountPublicKey: keyManager.selectedPublicKeyHex ?? keyManager.pendingPublicKey,
+      draftText: $draftText,
+      attachments: $attachments,
+      isImportingAttachments: $isImportingAttachments,
+      publishError: $publishError,
+      postingStatus: postingStatus,
+      canShowRetry: failedEvent != nil,
+      canPost: canPost,
+      isPosting: isPosting,
+      isComposerFocused: $isComposerFocused,
+      onRetry: retryFailedPublish,
+      onSend: {
+        postTask?.cancel()
+        postTask = Task {
+          await postReply()
         }
       }
-
-      if !attachments.isEmpty {
-        ComposerAttachmentStrip(
-          attachments: $attachments,
-          isInteractionDisabled: isPosting,
-          onRemove: { id in
-            ComposerAttachmentCollection.remove(id: id, from: &attachments)
-          }
-        )
-      }
-
-      if let postingStatus {
-        Text(postingStatus)
-          .font(.caption)
-          .foregroundStyle(.secondary)
-          .padding(.horizontal, 4)
-      }
-
-      HStack(alignment: .bottom, spacing: 10) {
-        ComposerAttachmentPickerButton(
-          attachments: $attachments,
-          isImporting: $isImportingAttachments,
-          labelStyle: .plus,
-          isDisabled: isPosting,
-          onError: { publishError = $0 }
-        )
-
-        HStack(alignment: .bottom, spacing: 10) {
-          TextField(composerPlaceholder, text: $draftText, axis: .vertical)
-            .focused($isComposerFocused)
-            .textFieldStyle(.plain)
-            .textInputAutocapitalization(.sentences)
-            .lineLimit(1...5)
-            .padding(.leading, 14)
-            .padding(.top, 10)
-            .padding(.bottom, 12)
-
-          Button {
-            postTask?.cancel()
-            postTask = Task {
-              await postReply()
-            }
-          } label: {
-            Image(systemName: "arrow.up.circle.fill")
-              .font(.system(size: 30, weight: .semibold))
-              .frame(width: 34, height: 34)
-              .symbolEffect(.pulse, isActive: isPosting)
-          }
-          .buttonStyle(.plain)
-          .foregroundStyle(canPost ? Color.accentColor : Color.secondary)
-          .disabled(!canPost)
-          .accessibilityLabel("Send Reply")
-          .padding(.trailing, 5)
-          .padding(.vertical, 5)
-        }
-        .glassEffect(.regular.interactive(), in: Capsule())
-      }
-    }
-    .padding(.horizontal, 16)
-    .padding(.top, 10)
-    .padding(.bottom, 12)
+    )
   }
 
   private var navigationTitle: String {
     controller.target.focused.canonicalKey == controller.target.root.canonicalKey
       ? "Post"
       : "Reply"
-  }
-
-  private var composerPlaceholder: String {
-    guard let name = controller.focusedItem?.publicKey else { return "Write a reply" }
-    let display = bech32_pubkey(name)?.accordionString(index: 6)
-      ?? name.accordionString(index: 6)
-    return "Reply to \(display)"
   }
 
   private var trimmedDraftText: String {
@@ -919,46 +892,578 @@ private enum ThreadRepliesFooter: Equatable {
 
 private struct ThreadEventSkeleton: View {
   let count: Int
+  var layout: EventViewLayout = .standard
 
   var body: some View {
     ForEach(0..<count, id: \.self) { _ in
-      HStack(alignment: .top, spacing: 12) {
-        Circle()
-          .fill(SkeletonTone.strong)
-          .frame(width: 44, height: 44)
-
-        VStack(alignment: .leading, spacing: 10) {
-          Capsule()
-            .fill(SkeletonTone.strong)
-            .frame(width: 132, height: 14)
-
-          Capsule()
-            .fill(SkeletonTone.medium)
-            .frame(maxWidth: .infinity, minHeight: 13, maxHeight: 13)
-
-          Capsule()
-            .fill(SkeletonTone.soft)
-            .frame(maxWidth: 230, minHeight: 13, maxHeight: 13)
-        }
-      }
-      .skeletonShimmer()
-      .padding(.horizontal, 16)
-      .accessibilityElement(children: .ignore)
-      .accessibilityLabel("Loading")
+      EventCardSkeleton(layout: layout)
+        .padding(.horizontal, 16)
 
       Divider()
     }
   }
 }
 
-/// The thin line in the avatar column that ties a note to the one below it.
-private struct ThreadConnectorLine: View {
+/// Sizes the row from its avatar and content, then draws the connector in
+/// the remaining space in the avatar column.
+struct ThreadConversationRow<Avatar: View, Content: View>: View {
+  var avatarHeight: CGFloat = EventCardLayoutMetrics.avatarFrameHeight
+  var bottomPadding: CGFloat = 20
+  @ViewBuilder let avatar: () -> Avatar
+  @ViewBuilder let content: () -> Content
+
   var body: some View {
-    Capsule()
-      .fill(Color(uiColor: .separator))
-      .frame(width: 2)
-      .frame(maxHeight: .infinity)
-      .accessibilityHidden(true)
+    HStack(alignment: .top, spacing: EventCardLayoutMetrics.avatarContentSpacing) {
+      Color.clear
+        .frame(width: EventCardLayoutMetrics.avatarColumnWidth, height: avatarHeight)
+        .overlay { avatar() }
+
+      content()
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+    .padding(.bottom, bottomPadding)
+    .background(alignment: .leading) {
+      Capsule()
+        .fill(Color(uiColor: .separator))
+        .frame(width: 2)
+        .frame(maxHeight: .infinity)
+        .padding(.top, avatarHeight)
+        .frame(width: EventCardLayoutMetrics.avatarColumnWidth)
+        .accessibilityHidden(true)
+    }
+    .padding(.horizontal, 16)
+  }
+}
+
+/// Shared author and body preview resolution for ancestor rows and the reply composer header.
+private enum ThreadItemPreviewText {
+  static func mentionPublicKeys(in item: ThreadItem) -> [String] {
+    Array(NostrInlineText.profileMentionPublicKeys(in: item.content).prefix(8))
+  }
+
+  static func authorName(
+    for item: ThreadItem,
+    profile: RUserProfile?,
+    isHidden: Bool,
+    fallbackToPublicKey: Bool = false
+  ) -> String {
+    guard !isHidden else { return "Hidden note" }
+    if let name = profile?.name, name.isValidName() {
+      return name
+    }
+    if fallbackToPublicKey {
+      return bech32_pubkey(item.publicKey)?.accordionString(index: 8)
+        ?? item.publicKey.accordionString(index: 8)
+    }
+    return "Anonymous"
+  }
+
+  static func bodyText(
+    for item: ThreadItem,
+    mentionNames: [String: String],
+    isHidden: Bool,
+    singleLine: Bool = false
+  ) -> String {
+    guard !isHidden else { return "You hid this on this device." }
+    guard !item.isSensitiveContent else { return "Sensitive content" }
+
+    let presentation = EventRenderCache.shared.rendered(
+      id: item.id,
+      content: item.content,
+      tags: item.tags
+    )
+    if let formatted = presentation.contentWithoutImageLinks ?? presentation.contentFormatted {
+      let resolved = NostrInlineText.resolvingProfileMentions(
+        in: formatted,
+        displayNamesByPublicKey: mentionNames
+      )
+      var text = String(resolved.characters).trimmingCharacters(in: .whitespacesAndNewlines)
+      if singleLine {
+        text = text.components(separatedBy: .newlines)
+          .map { $0.trimmingCharacters(in: .whitespaces) }
+          .filter { !$0.isEmpty }
+          .joined(separator: " ")
+      }
+      if !text.isEmpty { return text }
+    }
+    return fallbackMediaText(for: item)
+  }
+
+  private static func fallbackMediaText(for item: ThreadItem) -> String {
+    switch item.typedContent {
+    case .picture(let post):
+      let title = post.title.trimmingCharacters(in: .whitespacesAndNewlines)
+      return title.isEmpty ? "Picture" : title
+    case .voiceMessage:
+      return "Voice message"
+    case .poll(let poll):
+      let question = poll.question.trimmingCharacters(in: .whitespacesAndNewlines)
+      return question.isEmpty ? "Poll" : question
+    case nil:
+      return "Media"
+    }
+  }
+}
+
+private struct ThreadReplyComposerBar: View {
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @EnvironmentObject private var contentSafety: ContentSafetyStore
+  @EnvironmentObject private var keyManager: KeyManager
+  @EnvironmentObject private var coordinator: Coordinator
+  @Query private var profiles: [RUserProfile]
+
+  let focusedItem: ThreadItem?
+  let activeAccountPublicKey: String
+  @Binding var draftText: String
+  @Binding var attachments: [ComposerAttachment]
+  @Binding var isImportingAttachments: Bool
+  @Binding var publishError: String?
+  let postingStatus: String?
+  let canShowRetry: Bool
+  let canPost: Bool
+  let isPosting: Bool
+  @FocusState.Binding var isComposerFocused: Bool
+  let onRetry: () -> Void
+  let onSend: () -> Void
+
+  @State private var isPhotoPickerPresented = false
+  @State private var isFileImporterPresented = false
+  @StateObject private var voiceController = HoldToRecordVoiceController()
+
+  init(
+    focusedItem: ThreadItem?,
+    activeAccountPublicKey: String,
+    draftText: Binding<String>,
+    attachments: Binding<[ComposerAttachment]>,
+    isImportingAttachments: Binding<Bool>,
+    publishError: Binding<String?>,
+    postingStatus: String?,
+    canShowRetry: Bool,
+    canPost: Bool,
+    isPosting: Bool,
+    isComposerFocused: FocusState<Bool>.Binding,
+    onRetry: @escaping () -> Void,
+    onSend: @escaping () -> Void
+  ) {
+    self.focusedItem = focusedItem
+    self.activeAccountPublicKey = activeAccountPublicKey
+    _draftText = draftText
+    _attachments = attachments
+    _isImportingAttachments = isImportingAttachments
+    _publishError = publishError
+    self.postingStatus = postingStatus
+    self.canShowRetry = canShowRetry
+    self.canPost = canPost
+    self.isPosting = isPosting
+    _isComposerFocused = isComposerFocused
+    self.onRetry = onRetry
+    self.onSend = onSend
+
+    var keys = Set([activeAccountPublicKey.lowercased()])
+    if let focusedItem {
+      keys.insert(focusedItem.publicKey.lowercased())
+      keys.formUnion(ThreadItemPreviewText.mentionPublicKeys(in: focusedItem).map { $0.lowercased() })
+    }
+    _profiles = Query(
+      FetchDescriptor<RUserProfile>(
+        predicate: #Predicate { keys.contains($0.publicKey) }
+      )
+    )
+  }
+
+  private var hasComposerContent: Bool {
+    !draftText.isEmpty || !attachments.isEmpty
+  }
+
+  private var viewerProfile: RUserProfile? {
+    let key = activeAccountPublicKey.lowercased()
+    return profiles.first { $0.publicKey == key }
+  }
+
+  private var mentionNames: [String: String] {
+    Dictionary(
+      profiles.map { ($0.publicKey, $0.name) },
+      uniquingKeysWith: { first, _ in first }
+    )
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      if let publishError {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+          Text(publishError)
+            .font(.caption)
+            .foregroundStyle(.red)
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+          if canShowRetry {
+            Button("Retry", action: onRetry)
+              .buttonStyle(InlineActionButtonStyle(font: .caption))
+          }
+        }
+      }
+
+      if let focusedItem {
+        replyingToHeader(for: focusedItem)
+      }
+
+      if let postingStatus {
+        Text(postingStatus)
+          .font(.caption)
+          .foregroundStyle(.secondary)
+          .padding(.horizontal, 4)
+      }
+
+      HStack(alignment: .bottom, spacing: 10) {
+        inputContainer
+          .frame(maxWidth: .infinity, alignment: .leading)
+
+        if hasComposerContent {
+          sendButton
+            .transition(.scale(scale: 0.85).combined(with: .opacity))
+        }
+      }
+      .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: hasComposerContent)
+      .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: attachments.count)
+    }
+    .padding(.horizontal, 16)
+    .padding(.top, 10)
+    .padding(.bottom, 12)
+    .background(.bar)
+    .overlay(alignment: .top) { Divider() }
+    .composerAttachmentPickers(
+      attachments: $attachments,
+      isImporting: $isImportingAttachments,
+      isPhotoPickerPresented: $isPhotoPickerPresented,
+      isFileImporterPresented: $isFileImporterPresented,
+      isDisabled: isPosting || voiceController.isInteractionActive,
+      onError: { publishError = $0 }
+    )
+    .onDisappear {
+      voiceController.cancel()
+    }
+  }
+
+  private func replyingToHeader(for item: ThreadItem) -> some View {
+    let isHidden = contentSafety.shouldHide(eventID: item.id, authorPublicKey: item.publicKey)
+    let authorProfile = profiles.first { $0.publicKey == item.publicKey.lowercased() }
+    let author = ThreadItemPreviewText.authorName(
+      for: item,
+      profile: authorProfile,
+      isHidden: isHidden,
+      fallbackToPublicKey: true
+    )
+    let snippet = ThreadItemPreviewText.bodyText(
+      for: item,
+      mentionNames: mentionNames,
+      isHidden: isHidden,
+      singleLine: true
+    )
+
+    return VStack(alignment: .leading, spacing: 2) {
+      Text("Replying to \(author)")
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .lineLimit(1)
+
+      Text(snippet)
+        .font(.subheadline)
+        .foregroundStyle(.primary)
+        .lineLimit(1)
+        .truncationMode(.tail)
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .accessibilityElement(children: .combine)
+  }
+
+  private var inputContainer: some View {
+    let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
+    return VStack(alignment: .leading, spacing: 8) {
+      if !attachments.isEmpty {
+        attachmentPreviewStrip
+          .padding(.top, 10)
+          .padding(.horizontal, 10)
+          .accessibilityLabel("Selected attachments")
+      }
+
+      HStack(spacing: 10) {
+        if !hasComposerContent && !voiceController.isInteractionActive {
+          AvatarView(
+            publicKey: activeAccountPublicKey,
+            url: viewerProfile?.avatarUrl,
+            size: 28,
+            animatesFallbackEyes: false
+          )
+          .padding(.leading, 8)
+        }
+
+        TextField(
+          "",
+          text: $draftText,
+          prompt: voiceController.isInteractionActive ? Text(verbatim: "") : Text("Add your reply..."),
+          axis: .vertical
+        )
+        .focused($isComposerFocused)
+        .textFieldStyle(.plain)
+        .textInputAutocapitalization(.sentences)
+        .lineLimit(1...6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.leading, hasComposerContent ? 14 : 0)
+        .padding(.trailing, hasComposerContent ? 14 : 0)
+        .padding(.vertical, 10)
+        .tint(voiceController.isInteractionActive ? .clear : nil)
+        .opacity(voiceController.isInteractionActive ? 0 : 1)
+        .allowsHitTesting(!voiceController.isInteractionActive)
+        .overlay(alignment: .leading) {
+          if voiceController.isInteractionActive {
+            VoiceMessageRecordingStatusBar(
+              startedAt: voiceController.startedAt,
+              dragOffset: voiceController.dragOffset,
+              isCancelArmed: voiceController.isCancelArmed
+            )
+            .padding(.leading, 14)
+            .allowsHitTesting(false)
+          }
+        }
+
+        if !hasComposerContent {
+          if isImportingAttachments {
+            ProgressView()
+              .controlSize(.small)
+              .frame(width: 36, height: 36)
+              .padding(.trailing, 8)
+              .accessibilityLabel("Importing attachment")
+          } else {
+            HStack(spacing: 0) {
+              if !voiceController.isInteractionActive {
+                Button {
+                  isPhotoPickerPresented = true
+                } label: {
+                  Image(systemName: "photo.on.rectangle")
+                    .font(.system(size: 18, weight: .medium))
+                    .frame(width: 34, height: 34)
+                    .contentShape(Rectangle())
+                }
+                .accessibilityLabel("Photo or Video")
+                .disabled(isPosting || !ComposerAttachmentCollection.canAddPhotoOrVideo(to: attachments))
+
+                Button {
+                  isFileImporterPresented = true
+                } label: {
+                  Image(systemName: "doc")
+                    .font(.system(size: 18, weight: .medium))
+                    .frame(width: 34, height: 34)
+                    .contentShape(Rectangle())
+                }
+                .accessibilityLabel("Attach File")
+                .disabled(isPosting || !attachments.isEmpty)
+              }
+
+              voiceRecordControl
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+            .padding(.trailing, 6)
+          }
+        }
+      }
+      .frame(minHeight: 44)
+    }
+    .glassEffect(.regular.interactive(), in: shape)
+  }
+
+  @ViewBuilder
+  private var attachmentPreviewStrip: some View {
+    if attachments.count == 1, let attachment = attachments.first, attachment.kind == .audio {
+      ReplyAttachmentPreviewTile(
+        attachment: attachment,
+        audioControlColor: coordinator.accentColorSwitcher,
+        isInteractionDisabled: isPosting,
+        onRemove: {
+          removeAttachment(attachment)
+        }
+      )
+    } else {
+      ScrollView(.horizontal) {
+        HStack(spacing: 8) {
+          ForEach(attachments) { attachment in
+            ReplyAttachmentPreviewTile(
+              attachment: attachment,
+              audioControlColor: coordinator.accentColorSwitcher,
+              isInteractionDisabled: isPosting,
+              onRemove: {
+                removeAttachment(attachment)
+              }
+            )
+          }
+        }
+      }
+      .scrollIndicators(.hidden)
+    }
+  }
+
+  private var canBeginVoiceRecording: Bool {
+    (keyManager.selectedPublicKeyHex.map { contentSafety.canPublish(as: $0) } ?? true)
+      && !hasComposerContent
+      && !isPosting
+      && !isImportingAttachments
+  }
+
+  private var voiceRecordControl: some View {
+    Image(systemName: voiceController.isInteractionActive ? "mic.fill" : "mic")
+      .font(.system(size: 18, weight: voiceController.isInteractionActive ? .semibold : .medium))
+      .foregroundStyle(
+        voiceController.isRecording
+          ? Color.red
+          : (voiceController.isPreparing ? Color.primary : Color.secondary)
+      )
+      .frame(width: 34, height: 34)
+      .contentShape(Rectangle())
+      .gesture(voiceRecordingGesture)
+      .accessibilityElement()
+      .accessibilityAddTraits(.isButton)
+      .accessibilityLabel(voiceController.isRecording ? "Attach Voice Recording" : "Record Voice Message")
+      .accessibilityHint(
+        voiceController.isRecording
+          ? "Double-tap to finish and attach."
+          : "Touch and hold to record. Release to attach, or slide left to cancel."
+      )
+      .accessibilityAction {
+        if voiceController.isRecording {
+          voiceController.finish(
+            onError: { publishError = $0 },
+            onFinish: attachRecordedVoice
+          )
+        } else {
+          voiceController.beginPress(
+            canBegin: { canBeginVoiceRecording },
+            onBegin: { publishError = nil },
+            onError: { publishError = $0 }
+          )
+        }
+      }
+  }
+
+  private var voiceRecordingGesture: some Gesture {
+    voiceController.dragGesture(
+      canBegin: { canBeginVoiceRecording },
+      onBegin: { publishError = nil },
+      onError: { publishError = $0 },
+      onFinish: attachRecordedVoice
+    )
+  }
+
+  private func attachRecordedVoice(_ attachment: ComposerAttachment) {
+    do {
+      try ComposerAttachmentCollection.add(attachment, to: &attachments)
+      UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    } catch {
+      publishError = error.localizedDescription
+    }
+  }
+
+  private func removeAttachment(_ attachment: ComposerAttachment) {
+    if attachment.kind == .audio {
+      VoiceMessagePlaybackCoordinator.shared.pauseActivePlayback()
+    }
+    ComposerAttachmentCollection.remove(id: attachment.id, from: &attachments)
+  }
+
+  private var sendButton: some View {
+    let isSendActive = canPost || isPosting
+    return Button(action: onSend) {
+      ZStack {
+        if isPosting {
+          ProgressView()
+            .controlSize(.small)
+            .tint(isSendActive ? Color(uiColor: .systemBackground) : Color(uiColor: .secondaryLabel))
+        } else {
+          Image(systemName: "arrow.up")
+            .font(.system(size: 18, weight: .bold))
+        }
+      }
+      .foregroundStyle(isSendActive ? Color(uiColor: .systemBackground) : Color(uiColor: .secondaryLabel))
+      .frame(width: 44, height: 44)
+      .background(
+        isSendActive ? Color(uiColor: .label) : Color(uiColor: .secondarySystemFill),
+        in: Circle()
+      )
+      .contentShape(Circle())
+    }
+    .buttonStyle(.plain)
+    .disabled(!canPost)
+    .accessibilityLabel("Send Reply")
+  }
+}
+
+private struct ReplyAttachmentPreviewTile: View {
+  let attachment: ComposerAttachment
+  let audioControlColor: Color
+  let isInteractionDisabled: Bool
+  let onRemove: () -> Void
+
+  var body: some View {
+    ZStack(alignment: .topTrailing) {
+      previewContent
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay {
+          RoundedRectangle(cornerRadius: 14, style: .continuous)
+            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+        }
+
+      Button(action: onRemove) {
+        Image(systemName: "xmark")
+          .font(.system(size: 11, weight: .bold))
+          .foregroundStyle(.white)
+          .frame(width: 24, height: 24)
+          .background(Color.black.opacity(0.65), in: Circle())
+          .frame(width: 34, height: 34)
+          .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .disabled(isInteractionDisabled)
+      .accessibilityLabel("Remove \(attachment.fileName)")
+    }
+  }
+
+  @ViewBuilder
+  private var previewContent: some View {
+    if let thumbnailData = attachment.thumbnailData,
+      let image = UIImage(data: thumbnailData)
+    {
+      Image(uiImage: image)
+        .resizable()
+        .scaledToFill()
+        .frame(width: 88, height: 112)
+        .clipped()
+    } else if attachment.kind == .audio {
+      VoiceMessagePlayer(
+        url: attachment.sourceURL,
+        controlColor: audioControlColor
+      )
+      .id(attachment.id)
+      .padding(.leading, 12)
+      .padding(.trailing, 34)
+      .padding(.vertical, 5)
+      .frame(maxWidth: .infinity)
+      .frame(height: 64)
+      .background(Color.secondary.opacity(0.12))
+    } else {
+      VStack(spacing: 6) {
+        Image(systemName: attachment.systemImage)
+          .font(.system(size: 24, weight: .regular))
+          .foregroundStyle(.secondary)
+
+        Text(attachment.fileName)
+          .font(.caption2)
+          .foregroundStyle(.secondary)
+          .lineLimit(2)
+          .multilineTextAlignment(.center)
+          .padding(.horizontal, 6)
+      }
+      .frame(width: 88, height: 112)
+      .background(Color.secondary.opacity(0.12))
+    }
   }
 }
 
@@ -972,14 +1477,11 @@ private struct ThreadAncestorRow: View {
 
   private let item: ThreadItem
 
-  /// The people the preview names, capped like event cards.
-  static func mentionPublicKeys(in item: ThreadItem) -> [String] {
-    Array(NostrInlineText.profileMentionPublicKeys(in: item.content).prefix(8))
-  }
-
   init(item: ThreadItem) {
     self.item = item
-    let publicKeys = Set([item.publicKey.lowercased()] + Self.mentionPublicKeys(in: item))
+    let publicKeys = Set(
+      [item.publicKey.lowercased()] + ThreadItemPreviewText.mentionPublicKeys(in: item)
+    )
     _profiles = Query(
       FetchDescriptor<RUserProfile>(
         predicate: #Predicate { publicKeys.contains($0.publicKey) }
@@ -1003,22 +1505,13 @@ private struct ThreadAncestorRow: View {
     Button {
       navigation.push(.thread(target: item.target))
     } label: {
-      HStack(alignment: .top, spacing: EventCardLayoutMetrics.avatarContentSpacing) {
-        VStack(spacing: 0) {
-          AvatarView(
-            publicKey: item.publicKey,
-            url: authorProfile?.avatarUrl,
-            size: EventCardLayoutMetrics.avatarSize
-          )
-          .frame(
-            width: EventCardLayoutMetrics.avatarColumnWidth,
-            height: EventCardLayoutMetrics.avatarColumnWidth
-          )
-
-          ThreadConnectorLine()
-        }
-        .frame(width: EventCardLayoutMetrics.avatarColumnWidth)
-
+      ThreadConversationRow {
+        AvatarView(
+          publicKey: item.publicKey,
+          url: authorProfile?.avatarUrl,
+          size: EventCardLayoutMetrics.avatarSize
+        )
+      } content: {
         VStack(alignment: .leading, spacing: 2) {
           Text(displayName)
             .font(.subheadline.weight(.semibold))
@@ -1031,10 +1524,7 @@ private struct ThreadAncestorRow: View {
             .lineLimit(3)
             .multilineTextAlignment(.leading)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.bottom, 12)
       }
-      .padding(.horizontal, 16)
       .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
@@ -1047,31 +1537,11 @@ private struct ThreadAncestorRow: View {
   }
 
   private var displayName: String {
-    guard !isHidden else { return "Hidden note" }
-    if let name = authorProfile?.name, name.isValidName() {
-      return name
-    }
-    return "Anonymous"
+    ThreadItemPreviewText.authorName(for: item, profile: authorProfile, isHidden: isHidden)
   }
 
   private var preview: String {
-    guard !isHidden else { return "You hid this on this device." }
-    guard !item.isSensitiveContent else { return "Sensitive content" }
-
-    let presentation = EventRenderCache.shared.rendered(
-      id: item.id,
-      content: item.content,
-      tags: item.tags
-    )
-    if let formatted = presentation.contentWithoutImageLinks ?? presentation.contentFormatted {
-      let resolved = NostrInlineText.resolvingProfileMentions(
-        in: formatted,
-        displayNamesByPublicKey: mentionNames
-      )
-      let text = String(resolved.characters).trimmingCharacters(in: .whitespacesAndNewlines)
-      if !text.isEmpty { return text }
-    }
-    return "Media"
+    ThreadItemPreviewText.bodyText(for: item, mentionNames: mentionNames, isHidden: isHidden)
   }
 }
 
@@ -1079,23 +1549,11 @@ private struct ThreadAncestorRow: View {
 /// does not jump when they arrive.
 private struct ThreadAncestorSkeleton: View {
   var body: some View {
-    HStack(alignment: .top, spacing: EventCardLayoutMetrics.avatarContentSpacing) {
-      VStack(spacing: 0) {
-        Circle()
-          .fill(SkeletonTone.strong)
-          .frame(
-            width: EventCardLayoutMetrics.avatarSize,
-            height: EventCardLayoutMetrics.avatarSize
-          )
-          .frame(
-            width: EventCardLayoutMetrics.avatarColumnWidth,
-            height: EventCardLayoutMetrics.avatarColumnWidth
-          )
-
-        ThreadConnectorLine()
-      }
-      .frame(width: EventCardLayoutMetrics.avatarColumnWidth)
-
+    ThreadConversationRow {
+      Circle()
+        .fill(SkeletonTone.strong)
+        .frame(width: EventCardLayoutMetrics.avatarSize, height: EventCardLayoutMetrics.avatarSize)
+    } content: {
       VStack(alignment: .leading, spacing: 10) {
         Capsule()
           .fill(SkeletonTone.strong)
@@ -1106,10 +1564,8 @@ private struct ThreadAncestorSkeleton: View {
           .frame(maxWidth: .infinity, minHeight: 13, maxHeight: 13)
       }
       .padding(.top, 6)
-      .padding(.bottom, 12)
     }
     .skeletonShimmer()
-    .padding(.horizontal, 16)
     .accessibilityElement(children: .ignore)
     .accessibilityLabel("Loading")
   }
@@ -1125,21 +1581,55 @@ private struct ThreadEarlierRow: View {
     Button {
       navigation.push(.thread(target: target))
     } label: {
-      HStack(alignment: .top, spacing: EventCardLayoutMetrics.avatarContentSpacing) {
-        ThreadConnectorLine()
-          .frame(width: EventCardLayoutMetrics.avatarColumnWidth)
-
+      ThreadConversationRow(avatarHeight: 0, bottomPadding: 0) {
+        EmptyView()
+      } content: {
         Text("Show Earlier Notes")
-          .font(.subheadline.weight(.semibold))
-          .foregroundStyle(.tint)
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .padding(.vertical, 10)
+          .frame(minHeight: 44)
       }
-      .padding(.horizontal, 16)
       .contentShape(Rectangle())
     }
-    .buttonStyle(.plain)
+    .buttonStyle(.inlineAction)
     .accessibilityHint("Opens the earlier part of this conversation")
+  }
+}
+
+private struct ThreadReplySummaryAvatarBounds: PreferenceKey {
+  static let defaultValue: Anchor<CGRect>? = nil
+
+  static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
+    value = nextValue() ?? value
+  }
+}
+
+/// Joins the reply's avatar to its summary in the space beside the text.
+struct ThreadReplySummaryConnector: Shape {
+  let avatarStack: CGRect
+  let layoutDirection: LayoutDirection
+  var layoutDirectionBehavior: LayoutDirectionBehavior { .fixed }
+
+  func path(in rect: CGRect) -> Path {
+    let avatar = EventCardLayoutMetrics.avatarMetrics(for: .threadReply)
+    let gap: CGFloat = 5
+    let isLeftToRight = layoutDirection == .leftToRight
+    let start = CGPoint(
+      x: isLeftToRight ? rect.minX + avatar.columnWidth / 2 : rect.maxX - avatar.columnWidth / 2,
+      y: rect.minY + EventCardLayoutMetrics.cardVerticalPadding + (avatar.frameHeight + avatar.size) / 2 + gap
+    )
+    let end = CGPoint(
+      x: isLeftToRight ? avatarStack.minX - gap : avatarStack.maxX + gap,
+      y: avatarStack.midY
+    )
+    guard end.y > start.y else { return Path() }
+    let radius = min(12, end.y - start.y, abs(end.x - start.x))
+    let turn = isLeftToRight ? radius : -radius
+
+    var path = Path()
+    path.move(to: start)
+    path.addLine(to: CGPoint(x: start.x, y: end.y - radius))
+    path.addQuadCurve(to: CGPoint(x: start.x + turn, y: end.y), control: CGPoint(x: start.x, y: end.y))
+    path.addLine(to: end)
+    return path
   }
 }
 
@@ -1147,7 +1637,7 @@ private struct ThreadEarlierRow: View {
 /// from what is cached. It opens that reply's own thread, so the hierarchy is
 /// reached by navigation instead of by nesting the cards.
 private struct ThreadReplySummaryRow: View {
-  private static let avatarSize: CGFloat = 20
+  private static let avatarSize: CGFloat = 22
 
   @EnvironmentObject private var navigation: AppNavigation
   @Query private var profiles: [RUserProfile]
@@ -1167,6 +1657,7 @@ private struct ThreadReplySummaryRow: View {
   }
 
   var body: some View {
+    let avatar = EventCardLayoutMetrics.avatarMetrics(for: .threadReply)
     Button {
       navigation.push(.thread(target: target))
     } label: {
@@ -1182,6 +1673,7 @@ private struct ThreadReplySummaryRow: View {
             .overlay(Circle().stroke(Color(uiColor: .systemBackground), lineWidth: 2))
           }
         }
+        .anchorPreference(key: ThreadReplySummaryAvatarBounds.self, value: .bounds) { $0 }
 
         Text(countLabel)
           .font(.footnote.weight(.semibold))
@@ -1194,7 +1686,7 @@ private struct ThreadReplySummaryRow: View {
       .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
-    .padding(.leading, EventCardLayoutMetrics.contentLeadingInset)
+    .padding(.leading, avatar.columnWidth + avatar.contentSpacing)
     .accessibilityElement(children: .ignore)
     .accessibilityLabel(countLabel)
     .accessibilityHint("Opens the replies")

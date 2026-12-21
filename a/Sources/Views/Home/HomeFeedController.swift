@@ -7,6 +7,8 @@ import NostrKit
 enum FeedOlderPageState: Equatable {
   case available
   case loading
+  case continueManually
+  case retry
   case reachedEnd
   case hidden
 }
@@ -18,6 +20,22 @@ enum HomeLatestRefreshOutcome: Equatable {
   /// counter are kept.
   case failed
   case unavailable
+}
+
+struct HomeFeedRefreshJob: Job {
+  enum Step: String {
+    case readingCache = "feed.reading-cache"
+    case readingSources = "feed.reading-sources"
+    case savingPosts = "feed.saving-posts"
+    case updatingFeed = "feed.updating"
+  }
+
+  let key: JobKey
+  let refresh: @MainActor (JobContext) async -> HomeLatestRefreshOutcome
+
+  func run(_ context: JobContext) async -> HomeLatestRefreshOutcome {
+    await refresh(context)
+  }
 }
 
 /// Crew membership can change while the reader stays in the same account
@@ -35,13 +53,29 @@ enum HomeFeedListIdentity: Hashable {
   }
 }
 
+private struct HomeFeedRefreshPresentation {
+  let generation: Int
+  let originalNewestTimestamp: Int64?
+  let onReady: @MainActor (Bool) -> Void
+  var displayedIDs = Set<String>()
+  var didFinishForeground = false
+  var activity: JobState?
+}
+
+private struct HomeNextPostPresentation {
+  let minimumTimestamp: Int64
+  let isVisible: (FeedItem) -> Bool
+  var didPresent = false
+  var progress: FeedPageProgress?
+}
+
 private struct HomeFeedScopedPresentation {
   let visibleItems: [FeedItem]
-  let pendingNewerIDs: Set<String>
-  let pendingNewerCount: Int
+  let pendingNewerItems: [FeedItem]
   let olderCursor: FeedCursor?
   let olderBuffer: [FeedItem]
   let olderBufferSource: String
+  let olderPageWhenIdle: FeedOlderPageState
   let hasReachedOlderEnd: Bool
   let scrollOffsetPoints: Int
 }
@@ -176,32 +210,63 @@ struct HomeFeedSectionPreviews<Item> {
 
 @MainActor
 final class HomeFeedController: ObservableObject {
+  typealias OlderPageLoader = @MainActor (
+    NostrData, FeedScope, FeedCursor?, Int, Bool, @escaping @MainActor @Sendable (FeedPageProgress) -> Void
+  ) async -> FeedPage<FeedItem>
+  typealias StreamingOlderPageLoader = @MainActor (
+    NostrData,
+    FeedScope,
+    FeedCursor?,
+    Int,
+    Bool,
+    @escaping @MainActor @Sendable (FeedPageProgress) -> Void,
+    @escaping @MainActor @Sendable ([FeedItem]) -> Void,
+    @escaping @MainActor @Sendable () -> Void
+  ) async -> FeedPage<FeedItem>
+  typealias LatestPageLoader = @MainActor (
+    NostrData, FeedScope, Int, Bool,
+    @escaping @MainActor @Sendable (FeedPageProgress) -> Void,
+    @escaping @MainActor @Sendable () -> Void
+  ) async -> FeedPage<FeedItem>
+
   /// Set once by `configure`; nothing reads the store or the relays before.
   private var isConfigured = false
   private(set) weak var nostrData: NostrData?
 
   @Published private(set) var visibleItems: [FeedItem] = []
-  @Published private(set) var pendingNewerCount = 0
+  @Published private(set) var pendingNewerItems: [FeedItem] = []
+  @Published private(set) var nextPostInsertionID: String?
   @Published private(set) var isLoadingOlder = false
+  @Published private(set) var isBootstrappingLatest = false
   @Published private(set) var isLoadingNewer = false
+  @Published private var latestRefreshPresentation: HomeFeedRefreshPresentation?
+  @Published private var nextPostPresentation: HomeNextPostPresentation?
   @Published private(set) var loadingProgress: FeedPageProgress?
   @Published private(set) var hasReachedOlderEnd = false
   @Published private(set) var didFailInitialLoad = false
+  @Published private var olderPageWhenIdle: FeedOlderPageState = .available
   @Published private(set) var liveCollectionState: HomeLiveCollectionState =
     .inactive(needsRebase: false)
 
-  private var visibleIds = Set<String>()
-  private var pendingNewerIds = Set<String>()
-  private var admissionPendingCount = 0
+  private var visibleIds = Set<String>() {
+    didSet { removeVisiblePostsFromQueue() }
+  }
   private var olderCursor: FeedCursor?
   private var olderBuffer: [FeedItem] = []
   private var olderBufferSource = "none"
+  private var olderLoadPresentation: HomeOlderLoadPresentation?
+  private var activeOlderNetworkRequest: (requestID: Int, task: Task<Void, Never>)?
+  private var displayedItemFilter: (FeedItem) -> Bool = { _ in true }
   private var storeObserverID: UUID?
   private var resolvedRepostObserverID: UUID?
   private var homeLiveObserverID: UUID?
   /// Where feed rows are read and where new ones are announced.
   private let store: NostrEventStore
   private let ingester: RelayEventIngester
+  private let customOlderPageLoader: OlderPageLoader?
+  private let streamingOlderPageLoader: StreamingOlderPageLoader
+  private let loadLatestPage: LatestPageLoader
+  private let latestRefreshJobs = JobRunner()
   /// The committed scope whose rows `visibleItems` holds.
   private(set) var scope: FeedScope = .global
   /// Whether this feed may read relays outside the selected account's
@@ -218,6 +283,7 @@ final class HomeFeedController: ObservableObject {
   private var scopedPresentations = HomeFeedPresentationCache<HomeFeedScopedPresentation>(capacity: 4)
   private var bootstrapQueue = HomeFeedBootstrapQueue()
   private var latestBootstrapTask: Task<Void, Never>?
+  private var latestBootstrapGeneration: Int?
   private var sectionPreviews = HomeFeedSectionPreviews<FeedItem>()
   private var sectionPreviewTask: Task<Void, Never>?
   /// Authors who joined Crew while the reading window was kept, and the oldest
@@ -238,9 +304,52 @@ final class HomeFeedController: ObservableObject {
   static let maximumCrewGapPages = 8
   private let debugLoggingEnabled = true
 
-  init(store: NostrEventStore = .shared, ingester: RelayEventIngester = .shared) {
+  private struct HomeOlderLoadPresentation {
+    let requestID: Int
+    let generation: Int
+    let requestedScope: FeedScope
+    let anchorTail: FeedItem?
+    var streamedStartIndex: Int
+    var hasPresentedFirst = false
+    var hasSettledPresentation = false
+    var remainderBuffer: [FeedItem] = []
+  }
+
+  init(
+    store: NostrEventStore = .shared,
+    ingester: RelayEventIngester = .shared,
+    loadOlderPage: OlderPageLoader? = nil,
+    streamingOlderPageLoader: @escaping StreamingOlderPageLoader = {
+      data, scope, cursor, limit, allowsExternal, progress, onItems, onSettled in
+      await data.fetchOlderFeedPage(
+        scope: scope, cursor: cursor, limit: limit, allowsExternalRelayReads: allowsExternal,
+        onProgress: progress, onItems: onItems, onPresentationSettled: onSettled
+      )
+    },
+    loadLatestPage: @escaping LatestPageLoader = { data, scope, limit, allowsExternal, progress, ready in
+      await data.fetchLatestFeedPage(
+        scope: scope, limit: limit, allowsExternalRelayReads: allowsExternal,
+        onProgress: progress, onConfiguredSourcesSettled: ready
+      )
+    }
+  ) {
     self.store = store
     self.ingester = ingester
+    self.customOlderPageLoader = loadOlderPage
+    self.streamingOlderPageLoader = streamingOlderPageLoader
+    self.loadLatestPage = loadLatestPage
+  }
+
+  var isLoadingInitialFeed: Bool {
+    isLoadingOlder || isBootstrappingLatest
+  }
+
+  var isOlderNetworkRequestInFlight: Bool {
+    activeOlderNetworkRequest != nil
+  }
+
+  func setDisplayedItemFilter(_ filter: @escaping (FeedItem) -> Bool) {
+    displayedItemFilter = filter
   }
 
   var oldestVisible: Date? {
@@ -249,6 +358,22 @@ final class HomeFeedController: ObservableObject {
 
   var newestVisible: Date? {
     visibleItems.first?.createdAt
+  }
+
+  var isLoadingNextPost: Bool {
+    nextPostPresentation?.didPresent == false
+  }
+
+  var nextPostProgress: FeedPageProgress? {
+    nextPostPresentation?.progress
+  }
+
+  var latestRefreshActivity: JobState? {
+    latestRefreshPresentation?.activity
+  }
+
+  var canPresentPendingNewerItems: Bool {
+    !isLoadingNewer || nextPostPresentation?.didPresent == true
   }
 
   var canLoadOlder: Bool {
@@ -290,7 +415,7 @@ final class HomeFeedController: ObservableObject {
 
   var olderPageState: FeedOlderPageState {
     if canLoadOlder {
-      return isLoadingOlder ? .loading : .available
+      return isLoadingOlder ? .loading : olderPageWhenIdle
     }
     return hasReachedOlderEnd ? .reachedEnd : .hidden
   }
@@ -349,9 +474,14 @@ final class HomeFeedController: ObservableObject {
     if !updatingCrew { saveCurrentPresentation() }
     listIdentity = identity
     feedGeneration += 1
+    nextPostInsertionID = nil
     self.scope = scope
+    cancelActiveOlderNetworkRequest()
     isLoadingOlder = false
+    isBootstrappingLatest = false
     isLoadingNewer = false
+    latestRefreshPresentation = nil
+    nextPostPresentation = nil
     loadingProgress = nil
     didFailInitialLoad = false
     nostrData?.resetHomeLiveCollection(collecting: true)
@@ -360,13 +490,12 @@ final class HomeFeedController: ObservableObject {
       // Preserve the full reading window, even beyond the first cached page.
       // Old buffers and pending counts belong to the previous relay query.
       let filter = scope.textNoteFeedScope
-      let retained = visibleItems.filter { filter.matches($0) }
-      visibleItems = Self.uniqued(retained + savedFirstPage(for: scope))
-        .sorted(by: Self.sortNewestFirst)
+      visibleItems = visibleItems.filter { filter.matches($0) }
       visibleIds = Set(visibleItems.map(\.id))
       clearOlderBuffer()
       clearPendingNewer()
       hasReachedOlderEnd = false
+      olderPageWhenIdle = .available
       updateOlderCursor()
       // Posts by new members inside the kept window are older than their first
       // saved page. Fill that range before it can be skipped by the cursor.
@@ -393,11 +522,14 @@ final class HomeFeedController: ObservableObject {
   }
 
   @discardableResult
-  func restoreCachedPage() -> Int {
-    guard visibleItems.isEmpty, !isLoadingOlder else { return visibleItems.count }
+  func restoreCachedPage() async -> Int {
+    guard visibleItems.isEmpty, isViewportActive else { return visibleItems.count }
 
-    let initialItems = fetchCachedItems(through: nil, limit: initialPageSize)
-    nostrData?.rememberFeedNotes(initialItems)
+    let generation = feedGeneration
+    let initialItems = await readCachedItems(for: scope, limit: initialPageSize)
+    guard generation == feedGeneration, isViewportActive, !Task.isCancelled else {
+      return visibleItems.count
+    }
     appendInitialVisibleItems(initialItems)
     if !initialItems.isEmpty {
       hasReachedOlderEnd = false
@@ -409,12 +541,9 @@ final class HomeFeedController: ObservableObject {
   func bootstrap() {
     guard visibleItems.isEmpty, !isLoadingOlder else { return }
 
-    let restoredCount = restoreCachedPage()
     hasReachedOlderEnd = false
-
-    if restoredCount == 0 {
-      loadOlder(trigger: "bootstrap")
-    }
+    olderPageWhenIdle = .available
+    loadOlder(trigger: "bootstrap")
   }
 
   /// Coalesces rapid section changes into at most one active latest-page
@@ -469,20 +598,25 @@ final class HomeFeedController: ObservableObject {
   }
 
   private func prepareSectionPreview(_ target: FeedScope) async {
-    sectionPreviews.markPrepared(target)
+    let generation = feedGeneration
     if let presentation = scopedPresentations.existingValue(for: target),
       !presentation.visibleItems.isEmpty
     {
+      sectionPreviews.markPrepared(target)
       return
     }
 
-    let savedItems = savedFirstPage(for: target)
+    let savedItems = await readCachedItems(for: target, limit: initialPageSize, priority: .utility)
+    guard generation == feedGeneration, isViewportActive, !Task.isCancelled,
+      sectionPreviews.targets.contains(target)
+    else { return }
     storeSectionPreview(cachedItems: savedItems, relayItems: [], for: target)
     guard HomeFeedSectionPreviews<FeedItem>.needsRelayPage(
       savedRows: sectionPreviews.page(for: target)?.count ?? 0
     ),
       let nostrData
     else {
+      sectionPreviews.markPrepared(target)
       return
     }
 
@@ -493,6 +627,10 @@ final class HomeFeedController: ObservableObject {
       limit: relayFetchPageSize,
       allowsExternalRelayReads: allowsExternalRelayReads
     )
+    guard generation == feedGeneration, isViewportActive, !Task.isCancelled,
+      sectionPreviews.targets.contains(target)
+    else { return }
+    sectionPreviews.markPrepared(target)
     storeSectionPreview(cachedItems: savedItems, relayItems: page.items, for: target)
     logDebug(
       "section preview scope=\(target.debugDescription) saved=\(savedItems.count) relay=\(page.items.count) rows=\(sectionPreviews.page(for: target)?.count ?? 0)"
@@ -528,39 +666,33 @@ final class HomeFeedController: ObservableObject {
     }
   }
 
-  private func savedFirstPage(for target: FeedScope) -> [FeedItem] {
-    guard isConfigured else { return [] }
-    return Self.cachedItems(
-      scope: target,
-      through: Date().addingTimeInterval(TextNoteFeedPolicy.maximumFutureSkew),
-      limit: initialPageSize,
-      fetchLimit: Self.fetchLimit(forPageSize: initialPageSize, scope: target),
-      store: store
-    )
-  }
-
   @discardableResult
   func bootstrapLatestPage() async -> Int {
     guard isViewportActive else { return 0 }
-    guard !isLoadingOlder else { return 0 }
+    guard !isBootstrappingLatest else { return 0 }
     guard visibleItems.count <= initialPageSize else { return visibleItems.count }
     guard let nostrData else {
       bootstrap()
       return visibleItems.count
     }
 
-    if visibleItems.isEmpty {
-      let cachedItems = fetchCachedItems(through: nil, limit: initialPageSize)
-      nostrData.rememberFeedNotes(cachedItems)
-      appendInitialVisibleItems(cachedItems)
-    }
-
-    isLoadingOlder = true
+    isBootstrappingLatest = true
     loadingProgress = nil
     hasReachedOlderEnd = false
+    olderPageWhenIdle = .available
     didFailInitialLoad = false
     let generation = feedGeneration
     let requestedScope = scope
+    latestBootstrapGeneration = generation
+    defer {
+      if latestBootstrapGeneration == generation {
+        latestBootstrapGeneration = nil
+        isBootstrappingLatest = false
+      }
+    }
+    await restoreCachedPage()
+    guard generation == feedGeneration, isViewportActive, !Task.isCancelled else { return 0 }
+
     let page = await nostrData.fetchLatestFeedPage(
       scope: requestedScope,
       limit: relayFetchPageSize,
@@ -575,7 +707,6 @@ final class HomeFeedController: ObservableObject {
 
     guard generation == feedGeneration, requestedScope == scope else { return 0 }
     guard isViewportActive else {
-      isLoadingOlder = false
       loadingProgress = nil
       return 0
     }
@@ -592,7 +723,7 @@ final class HomeFeedController: ObservableObject {
     olderBuffer = presentation.bufferedItems
     olderBufferSource = olderBuffer.isEmpty ? "none" : "relay"
     updateOlderCursor()
-    isLoadingOlder = false
+    isBootstrappingLatest = false
     loadingProgress = nil
 
     if visibleItems.isEmpty {
@@ -614,11 +745,15 @@ final class HomeFeedController: ObservableObject {
 
   func reset(bootstrapImmediately: Bool = true) {
     cancelCrewGapFill()
+    cancelActiveOlderNetworkRequest()
     scopedPresentations.removeAll()
     bootstrapQueue.clearPending()
     feedGeneration += 1
+    latestRefreshPresentation = nil
+    nextPostPresentation = nil
     clearCurrentPresentation()
     isLoadingOlder = false
+    isBootstrappingLatest = false
     isLoadingNewer = false
     loadingProgress = nil
     didFailInitialLoad = false
@@ -637,11 +772,11 @@ final class HomeFeedController: ObservableObject {
   private func saveCurrentPresentation() {
     scopedPresentations.store(HomeFeedScopedPresentation(
       visibleItems: visibleItems,
-      pendingNewerIDs: pendingNewerIds,
-      pendingNewerCount: pendingNewerCount,
+      pendingNewerItems: pendingNewerItems,
       olderCursor: olderCursor,
       olderBuffer: olderBuffer,
       olderBufferSource: olderBufferSource,
+      olderPageWhenIdle: olderPageWhenIdle,
       hasReachedOlderEnd: hasReachedOlderEnd,
       scrollOffsetPoints: latestScrollOffsetPoints
     ), for: scope)
@@ -649,13 +784,12 @@ final class HomeFeedController: ObservableObject {
 
   private func restore(_ presentation: HomeFeedScopedPresentation) {
     visibleItems = presentation.visibleItems
+    pendingNewerItems = presentation.pendingNewerItems
     visibleIds = Set(presentation.visibleItems.map(\.id))
-    pendingNewerIds = presentation.pendingNewerIDs
-    pendingNewerCount = presentation.pendingNewerCount
-    admissionPendingCount = 0
     olderCursor = presentation.olderCursor
     olderBuffer = presentation.olderBuffer
     olderBufferSource = presentation.olderBufferSource
+    olderPageWhenIdle = presentation.olderPageWhenIdle
     hasReachedOlderEnd = presentation.hasReachedOlderEnd
     latestScrollOffsetPoints = presentation.scrollOffsetPoints
   }
@@ -663,10 +797,12 @@ final class HomeFeedController: ObservableObject {
   private func clearCurrentPresentation() {
     visibleItems.removeAll(keepingCapacity: false)
     visibleIds.removeAll(keepingCapacity: false)
+    nextPostInsertionID = nil
     clearPendingNewer()
     olderCursor = nil
     clearOlderBuffer()
     hasReachedOlderEnd = false
+    olderPageWhenIdle = .available
     didFailInitialLoad = false
     latestScrollOffsetPoints = 0
   }
@@ -685,13 +821,18 @@ final class HomeFeedController: ObservableObject {
     if !isActive {
       feedGeneration += 1
       if isLoadingNewer {
-        nostrData?.failHomeLatestRefresh()
+        if latestRefreshPresentation != nil { nostrData?.failHomeLatestRefresh() }
+        latestRefreshPresentation = nil
+        nextPostPresentation = nil
+        isLoadingNewer = false
       }
+      cancelActiveOlderNetworkRequest()
       isLoadingOlder = false
+      isBootstrappingLatest = false
       loadingProgress = nil
     }
     logDebug(
-      "viewport active=\(isActive) rendered=\(visibleItems.count) buffer=\(olderBuffer.count) pending=\(pendingNewerCount)"
+      "viewport active=\(isActive) rendered=\(visibleItems.count) buffer=\(olderBuffer.count) pending=\(pendingNewerItems.count)"
     )
   }
 
@@ -709,13 +850,13 @@ final class HomeFeedController: ObservableObject {
   /// Feed events the event store has just added. A post newer than the top
   /// of the feed joins the new-posts counter when it arrived on the live
   /// subscription or was published here; any other new event (an older page,
-  /// a lookup) is already where the next page reads it. An empty feed reloads
-  /// its cached page once a row it would show is stored.
+  /// a lookup) is already where the next page reads it. An empty feed can
+  /// present the eligible rows from the incoming batch immediately.
   func receiveStoredEvents(_ events: [Event]) {
     let now = Date()
     let feedEvents = events.filter {
       let kind = $0.kind.integerValue
-      return (kind == 1 || kind == 6)
+      return TextNoteFeedPolicy.rawEventKinds.contains(kind)
         && TextNoteFeedPolicy.accepts(
           createdAt: Date(timeIntervalSince1970: TimeInterval($0.createdAt.timestamp)),
           now: now
@@ -723,33 +864,79 @@ final class HomeFeedController: ObservableObject {
     }
     guard !feedEvents.isEmpty else { return }
 
-    if visibleItems.isEmpty {
-      guard isViewportActive,
-        FeedStoreReader.items(from: feedEvents, store: store).contains(where: shows)
-      else {
-        return
+    if let nextPost = nextPostPresentation, isViewportActive {
+      let candidates = feedEvents.filter {
+        !visibleIds.contains($0.id) && Int64($0.createdAt.timestamp) >= nextPost.minimumTimestamp
       }
-      _ = restoreCachedPage()
+      presentNextPostCandidates(FeedStoreReader.items(from: candidates, store: store))
       return
     }
 
-    guard case .collecting = liveCollectionState, let nostrData else { return }
-    let newestTimestamp = visibleItems.first?.createdAtTimestamp ?? 0
-    let newEvents = feedEvents.filter {
-      Int64($0.createdAt.timestamp) > newestTimestamp
-        && !visibleIds.contains($0.id)
-        && !pendingNewerIds.contains($0.id)
-        && nostrData.isLiveFeedEvent($0.id)
-    }
-    guard !newEvents.isEmpty else { return }
-    for item in FeedStoreReader.items(from: newEvents, store: store) where shows(item) {
-      pendingNewerIds.insert(item.id)
+    if let refresh = latestRefreshPresentation, refresh.generation == feedGeneration,
+      isViewportActive
+    {
+      let candidates = feedEvents.filter {
+        !visibleIds.contains($0.id)
+          && Int64($0.createdAt.timestamp) >= (refresh.originalNewestTimestamp ?? .min)
+      }
+      presentRefreshItems(FeedStoreReader.items(from: candidates, store: store))
+      return
     }
 
-    if pendingNewerIds.count > maximumPendingNewerNotes {
-      pendingNewerIds = Set(pendingNewerIds.prefix(maximumPendingNewerNotes))
+    if latestBootstrapGeneration == feedGeneration, isViewportActive,
+      visibleItems.isEmpty || latestScrollOffsetPoints == 0
+    {
+      let candidates = FeedStoreReader.items(from: feedEvents, store: store).filter(shows)
+      let presentation = Array(
+        Self.uniqued(visibleItems + candidates).sorted(by: Self.sortNewestFirst).prefix(initialPageSize)
+      )
+      if presentation != visibleItems {
+        nostrData?.rememberFeedNotes(candidates)
+        visibleItems = presentation
+        visibleIds = Set(presentation.map(\.id))
+      }
+      return
     }
-    updatePendingNewerCount()
+
+    if visibleItems.isEmpty {
+      guard isViewportActive else { return }
+      let candidates = FeedStoreReader.items(from: feedEvents, store: store).filter(shows)
+      appendInitialVisibleItems(candidates)
+      return
+    }
+
+    if let older = olderLoadPresentation,
+      older.generation == feedGeneration,
+      older.requestedScope == scope,
+      isViewportActive
+    {
+      let olderThreshold = older.anchorTail?.createdAtTimestamp ?? .max
+      let olderCandidates = feedEvents.filter {
+        !visibleIds.contains($0.id) && Int64($0.createdAt.timestamp) <= olderThreshold
+      }
+      if !olderCandidates.isEmpty {
+        presentStreamedOlderCandidates(
+          FeedStoreReader.items(from: olderCandidates, store: store),
+          requestID: older.requestID
+        )
+      }
+    }
+
+    guard let nostrData else { return }
+    let newestTimestamp = visibleItems.first?.createdAtTimestamp ?? 0
+    let pendingIDs = Set(pendingNewerItems.map(\.id))
+    let liveEvents = feedEvents.filter {
+      !pendingIDs.contains($0.id) && nostrData.isLiveFeedEvent($0.id)
+    }
+    guard !liveEvents.isEmpty else { return }
+    let newerEvents = liveEvents.filter {
+      Int64($0.createdAt.timestamp) >= newestTimestamp && !visibleIds.contains($0.id)
+    }
+    stagePendingNewerItems(FeedStoreReader.items(from: newerEvents, store: store))
+    let retainedIDs = Set(pendingNewerItems.map(\.id))
+    nostrData.consumeHomeLiveBacklog(
+      pendingIDs.union(liveEvents.map(\.id)).subtracting(retainedIDs)
+    )
   }
 
   /// A repost shown as a reference whose note was just found: the row is
@@ -770,6 +957,17 @@ final class HomeFeedController: ObservableObject {
       olderBuffer[index] = completed
       changed = true
     }
+    if let index = pendingNewerItems.firstIndex(where: { $0.id == repostEventID }),
+      let completed = pendingNewerItems[index].resolvingRepost(with: original)
+    {
+      if shows(completed) {
+        pendingNewerItems[index] = completed
+      } else {
+        pendingNewerItems.remove(at: index)
+        nostrData?.consumeHomeLiveBacklog([repostEventID])
+      }
+      changed = true
+    }
     if changed {
       saveCurrentPresentation()
     }
@@ -777,61 +975,222 @@ final class HomeFeedController: ObservableObject {
 
   /// The rows this feed's scope shows.
   private func shows(_ item: FeedItem) -> Bool {
-    scope.accepts(item) && scope.textNoteFeedScope.matches(item)
+    scope.shows(item)
+  }
+
+  func stagePendingNewerItems(_ candidates: [FeedItem], notBefore timestamp: Int64? = nil) {
+    let newest = timestamp ?? visibleItems.first?.createdAtTimestamp ?? .min
+    let eligible = candidates.filter {
+      $0.createdAtTimestamp >= newest && !visibleIds.contains($0.id) && shows($0)
+    }
+    guard !eligible.isEmpty else { return }
+    let next = Array(Self.uniqued(pendingNewerItems + eligible)
+      .sorted(by: Self.sortNewestFirst)
+      .prefix(maximumPendingNewerNotes))
+    if next != pendingNewerItems { pendingNewerItems = next }
+  }
+
+  /// Inserts the batch behind the counter and leaves relay catch-up to pull to refresh.
+  @discardableResult
+  func presentPendingNewerItems(_ displayedItems: [FeedItem], animateSinglePost: Bool = false) -> Int {
+    let displayedIDs = Set(displayedItems.map(\.id))
+    let ready = pendingNewerItems.filter { displayedIDs.contains($0.id) }
+    guard !ready.isEmpty else { return 0 }
+
+    if animateSinglePost, ready.count == 1 { nextPostInsertionID = ready.first?.id }
+    visibleItems = (ready + visibleItems).sorted(by: Self.sortNewestFirst)
+    visibleIds.formUnion(ready.map(\.id))
+    nostrData?.rememberFeedNotes(ready)
+    return ready.count
+  }
+
+  func nextQueuedPost(isVisible: (FeedItem) -> Bool) -> FeedItem? {
+    pendingNewerItems.last(where: isVisible)
+  }
+
+  func revealNextQueuedPost(isVisible: (FeedItem) -> Bool) -> Bool {
+    guard isViewportActive, canPresentPendingNewerItems,
+      let next = nextQueuedPost(isVisible: isVisible)
+    else { return false }
+    return presentPendingNewerItems([next], animateSinglePost: true) == 1
+  }
+
+  /// Refill from the device once for the current feed tip when the live queue
+  /// is empty. Remote arrivals keep using the active relay subscription or
+  /// an explicit latest request already in flight.
+  func prepareNextPostFromCache(isVisible: (FeedItem) -> Bool) async {
+    guard isViewportActive, !isLoadingNewer, let newest = visibleItems.first,
+      nextQueuedPost(isVisible: isVisible) == nil
+    else { return }
+    let generation = feedGeneration
+    let cached = await readCachedItems(
+      for: scope, limit: initialPageSize, excluding: visibleIds, priority: .utility
+    )
+    guard !Task.isCancelled, generation == feedGeneration, isViewportActive, !isLoadingNewer,
+      visibleItems.first?.id == newest.id, nextQueuedPost(isVisible: isVisible) == nil
+    else { return }
+    stagePendingNewerItems(cached, notBefore: newest.createdAtTimestamp)
+  }
+
+  /// Present one post from the queue or cache. A relay page can fill the queue
+  /// for later pulls, while the first eligible stored batch ends the shimmer.
+  func loadNextPost(isVisible: @escaping (FeedItem) -> Bool) async -> HomeLatestRefreshOutcome {
+    if revealNextQueuedPost(isVisible: isVisible) { return .updated(newerCount: 1) }
+    guard !isLoadingNewer, isViewportActive, let nostrData else { return .unavailable }
+
+    isLoadingNewer = true
+    nextPostPresentation = HomeNextPostPresentation(
+      minimumTimestamp: visibleItems.first?.createdAtTimestamp ?? .min,
+      isVisible: isVisible
+    )
+    let generation = feedGeneration
+    let requestedScope = scope
+    defer {
+      if generation == feedGeneration {
+        nextPostPresentation = nil
+        isLoadingNewer = false
+      }
+    }
+
+    let cached = await readCachedItems(for: requestedScope, limit: initialPageSize, excluding: visibleIds)
+    guard generation == feedGeneration, isViewportActive, !Task.isCancelled else { return .unavailable }
+    presentNextPostCandidates(cached)
+    if nextPostPresentation?.didPresent == true { return .updated(newerCount: 1) }
+
+    let page = await loadLatestPage(
+      nostrData, requestedScope, latestRelayFetchPageSize, allowsExternalRelayReads,
+      { [weak self] progress in
+        guard let self, generation == self.feedGeneration, self.isLoadingNextPost else { return }
+        self.nextPostPresentation?.progress = progress
+      },
+      {}
+    )
+    await ingester.flushNow()
+    guard generation == feedGeneration, isViewportActive, !Task.isCancelled else { return .unavailable }
+    presentNextPostCandidates(page.items)
+    if nextPostPresentation?.didPresent == true { return .updated(newerCount: 1) }
+    return page.hasUnansweredSources ? .failed : .upToDate
+  }
+
+  private func presentNextPostCandidates(_ candidates: [FeedItem]) {
+    guard let presentation = nextPostPresentation else { return }
+    stagePendingNewerItems(candidates, notBefore: presentation.minimumTimestamp)
+    if !presentation.didPresent, let next = nextQueuedPost(isVisible: presentation.isVisible),
+      presentPendingNewerItems([next], animateSinglePost: true) == 1
+    {
+      nextPostPresentation?.didPresent = true
+    }
   }
 
   @discardableResult
-  func refreshToLatest() async -> HomeLatestRefreshOutcome {
+  func refreshToLatest(
+    onPresentationReady: @escaping @MainActor (Bool) -> Void = { _ in }
+  ) async -> HomeLatestRefreshOutcome {
     guard !isLoadingNewer else { return .unavailable }
     guard let nostrData else { return .unavailable }
     guard isViewportActive else { return .unavailable }
 
     isLoadingNewer = true
-    loadingProgress = nil
+    let generation = feedGeneration
     defer {
-      isLoadingNewer = false
-      if !isLoadingOlder {
-        loadingProgress = nil
+      if latestRefreshPresentation?.generation == generation {
+        latestRefreshPresentation = nil
+        isLoadingNewer = false
       }
     }
-    let generation = feedGeneration
-    let requestedScope = scope
     let previouslyVisibleIDs = visibleIds
     let previousNewestTimestamp = visibleItems.first?.createdAtTimestamp
-    let hadPendingNewer = pendingNewerCount > 0
+    let hadPendingNewer = !pendingNewerItems.isEmpty
+    latestRefreshPresentation = HomeFeedRefreshPresentation(
+      generation: generation,
+      originalNewestTimestamp: previousNewestTimestamp,
+      onReady: onPresentationReady
+    )
     nostrData.beginHomeLatestRefresh()
 
-    let page = await nostrData.fetchLatestFeedPage(
-      scope: requestedScope,
-      limit: latestRelayFetchPageSize,
-      allowsExternalRelayReads: allowsExternalRelayReads,
-      onProgress: { [weak self] progress in
-        guard let self, generation == self.feedGeneration, requestedScope == self.scope else {
+    let job = HomeFeedRefreshJob(key: JobKey("home-feed-refresh:\(generation)")) { context in
+      await self.performLatestRefresh(
+        nostrData: nostrData,
+        generation: generation,
+        previouslyVisibleIDs: previouslyVisibleIDs,
+        hadPendingNewer: hadPendingNewer,
+        context: context
+      )
+    }
+    return await latestRefreshJobs.run(job) { state in
+      latestRefreshPresentation?.activity = state
+    }
+  }
+
+  private func performLatestRefresh(
+    nostrData: NostrData,
+    generation: Int,
+    previouslyVisibleIDs: Set<String>,
+    hadPendingNewer: Bool,
+    context: JobContext
+  ) async -> HomeLatestRefreshOutcome {
+    var jobOutcome: JobOutcome = .cancelled
+    defer { context.report(.finished(Task.isCancelled ? .cancelled : jobOutcome)) }
+    guard generation == feedGeneration, isViewportActive else { return .unavailable }
+    if Task.isCancelled {
+      nostrData.failHomeLatestRefresh()
+      return .unavailable
+    }
+
+    let requestedScope = scope
+    let previousNewestTimestamp = latestRefreshPresentation?.originalNewestTimestamp
+    // A pull can show newer verified rows already on the device before it asks a relay.
+    context.report(.stepStarted(HomeFeedRefreshJob.Step.readingCache.rawValue))
+    let cached = await readCachedItems(for: requestedScope, limit: initialPageSize, excluding: visibleIds)
+    guard generation == feedGeneration, isViewportActive, !Task.isCancelled else {
+      if generation == feedGeneration { nostrData.failHomeLatestRefresh() }
+      return .unavailable
+    }
+    presentRefreshItems(cached)
+
+    let readingSources = HomeFeedRefreshJob.Step.readingSources.rawValue
+    context.report(.stepStarted(readingSources))
+    let page = await loadLatestPage(
+      nostrData, requestedScope, latestRelayFetchPageSize, allowsExternalRelayReads,
+      { [weak self] progress in
+        guard let self, generation == self.feedGeneration, context.state.step == readingSources,
+          progress.completedSources >= context.state.done
+        else {
           return
         }
-        self.loadingProgress = progress
+        context.report(.progress(done: progress.completedSources, total: progress.totalSources))
+      },
+      { [weak self] in
+        guard let self, generation == self.feedGeneration, self.isViewportActive else { return }
+        self.finishRefreshPresentation(hasNewItems: false)
       }
     )
 
     // The posts the counter promised are on the device: once the store holds
     // everything the relays delivered, they join the page, so they show even
     // when the relays answer slowly or not at all.
+    context.report(.stepStarted(HomeFeedRefreshJob.Step.savingPosts.rawValue))
     await ingester.flushNow()
 
     guard generation == feedGeneration, requestedScope == scope else {
       return .unavailable
     }
-    guard isViewportActive else {
+    guard isViewportActive, !Task.isCancelled else {
       nostrData.failHomeLatestRefresh()
       return .unavailable
     }
 
-    let pageItems = Self.uniqued(page.items + cachedPendingNewerItems())
+    context.report(.stepStarted(HomeFeedRefreshJob.Step.updatingFeed.rawValue))
+    let streamedIDs = latestRefreshPresentation?.displayedIDs ?? []
+    let streamedItems = visibleItems.filter { streamedIDs.contains($0.id) }
+    let pageItems = Self.uniqued(page.items + pendingNewerItems + streamedItems)
       .sorted(by: Self.sortNewestFirst)
     guard let committedItems = nostrData.completeHomeLatestRefresh(pageItems: pageItems) else {
-      logDebug("latest refresh failed scope=\(scope.debugDescription) pending=\(pendingNewerCount)")
+      jobOutcome = .failed
+      logDebug("latest refresh failed scope=\(scope.debugDescription) pending=\(pendingNewerItems.count)")
       return .failed
     }
+    jobOutcome = page.hasUnansweredSources ? .incomplete : .complete
     let newerCount = committedItems.reduce(into: 0) { count, item in
       guard !previouslyVisibleIDs.contains(item.id) else { return }
       guard let previousNewestTimestamp else {
@@ -846,33 +1205,38 @@ final class HomeFeedController: ObservableObject {
     guard !committedItems.isEmpty else {
       // Nothing came back although posts were promised: keep the counter.
       if hadPendingNewer {
-        logDebug("latest refresh empty with pending=\(pendingNewerCount) scope=\(scope.debugDescription)")
+        jobOutcome = .failed
+        logDebug("latest refresh empty with pending=\(pendingNewerItems.count) scope=\(scope.debugDescription)")
         return .failed
       }
       clearPendingNewer()
+      if page.hasUnansweredSources { return .failed }
       logDebug("latest refresh completed scope=\(scope.debugDescription) newer=0 received=0")
       return .upToDate
     }
     clearPendingNewer()
-    let latestItems = Array(
-      Self.uniqued(committedItems + visibleItems)
-        .sorted(by: Self.sortNewestFirst)
-        .prefix(initialPageSize)
-    )
+    let retainsReadingWindow = page.hasUnansweredSources
+      || (latestRefreshPresentation?.didFinishForeground == true && latestScrollOffsetPoints > 0)
+    let mergedItems = Self.uniqued(committedItems + visibleItems).sorted(by: Self.sortNewestFirst)
+    let latestItems = retainsReadingWindow ? mergedItems : Array(mergedItems.prefix(initialPageSize))
     nostrData.rememberFeedNotes(latestItems)
 
-    feedGeneration += 1
     visibleItems = latestItems
     visibleIds = Set(latestItems.map(\.id))
-    olderCursor = latestItems.last.map {
-      FeedCursor(until: max(0, $0.createdAtTimestamp - 1))
+    if !retainsReadingWindow {
+      feedGeneration += 1
+      updateOlderCursor()
+      clearOlderBuffer()
+      hasReachedOlderEnd = false
+      olderPageWhenIdle = .available
+      isLoadingOlder = false
     }
-    clearOlderBuffer()
-    isLoadingOlder = false
-    hasReachedOlderEnd = false
 
     if let newest = latestItems.first?.createdAt {
       nostrData.updateLastSeenDate(to: newest)
+    }
+    if newerCount == 0, !hadPendingNewer, page.hasUnansweredSources {
+      return .unavailable
     }
 
     logDebug(
@@ -883,139 +1247,466 @@ final class HomeFeedController: ObservableObject {
     return newerCount > 0 || hadPendingNewer ? .updated(newerCount: newerCount) : .upToDate
   }
 
-  /// For scopes other than the home feed, which has no live admission: posts
-  /// newer than the first visible one go above it and the rest stay in place.
+  private func presentRefreshItems(_ items: [FeedItem]) {
+    guard var refresh = latestRefreshPresentation, refresh.generation == feedGeneration,
+      isViewportActive
+    else { return }
+
+    let capacity = latestRelayFetchPageSize - refresh.displayedIDs.count
+    guard capacity > 0 else { return }
+    let added = Self.uniqued(items)
+      .filter {
+        !visibleIds.contains($0.id) && shows($0)
+          && $0.createdAtTimestamp >= (refresh.originalNewestTimestamp ?? .min)
+      }
+      .sorted(by: Self.sortNewestFirst)
+      .prefix(capacity)
+    guard !added.isEmpty else { return }
+
+    let addedIDs = Set(added.map(\.id))
+    refresh.displayedIDs.formUnion(addedIDs)
+    latestRefreshPresentation = refresh
+    visibleItems = (visibleItems + added).sorted(by: Self.sortNewestFirst)
+    visibleIds.formUnion(addedIDs)
+    nostrData?.consumeHomeLiveBacklog(addedIDs)
+    nostrData?.rememberFeedNotes(Array(added))
+    finishRefreshPresentation(hasNewItems: true)
+  }
+
+  private func finishRefreshPresentation(hasNewItems: Bool) {
+    guard let refresh = latestRefreshPresentation, !refresh.didFinishForeground else { return }
+    latestRefreshPresentation?.didFinishForeground = true
+    refresh.onReady(hasNewItems)
+  }
+
+  /// Refreshes the profile and fills holes in its visible range without moving
+  /// the older-page cursor or taking over the Home feed's live admission.
   @discardableResult
-  func refreshScopedLatest() async -> Int {
-    guard !isLoadingNewer, let nostrData, isViewportActive else { return 0 }
+  func refreshProfilePosts() async -> Int {
+    guard case .profile = scope, !isLoadingNewer, let nostrData, isViewportActive else { return 0 }
 
     isLoadingNewer = true
-    defer { isLoadingNewer = false }
     let generation = feedGeneration
+    defer {
+      if generation == feedGeneration { isLoadingNewer = false }
+    }
     let requestedScope = scope
-    let page = await nostrData.fetchLatestFeedPage(
-      scope: requestedScope,
-      limit: relayFetchPageSize,
-      allowsExternalRelayReads: allowsExternalRelayReads
+    let cached = await readCachedItems(for: requestedScope, limit: relayFetchPageSize, excluding: visibleIds)
+    guard generation == feedGeneration, isViewportActive, !Task.isCancelled else { return 0 }
+    let page = await loadLatestPage(
+      nostrData, requestedScope, relayFetchPageSize, allowsExternalRelayReads, { _ in }, {}
     )
-    guard generation == feedGeneration, requestedScope == scope, isViewportActive else { return 0 }
+    guard generation == feedGeneration, isViewportActive, !Task.isCancelled else { return 0 }
 
-    let newestVisible = visibleItems.first?.createdAtTimestamp ?? .min
-    var seenIDs = visibleIds
-    let newerItems = page.items
-      .filter { $0.createdAtTimestamp > newestVisible && seenIDs.insert($0.id).inserted }
-      .sorted { $0.createdAtTimestamp > $1.createdAtTimestamp }
-    guard !newerItems.isEmpty else { return 0 }
+    // Keep history below the loaded window on its regular paging path.
+    let oldestVisible = visibleItems.last?.createdAtTimestamp ?? .min
+    let missingItems = Self.uniqued(page.items + cached).filter {
+      $0.createdAtTimestamp >= oldestVisible && !visibleIds.contains($0.id) && shows($0)
+    }
+    guard !missingItems.isEmpty else { return 0 }
 
-    visibleItems.insert(contentsOf: newerItems, at: 0)
-    visibleIds.formUnion(newerItems.map(\.id))
-    nostrData.rememberFeedNotes(newerItems)
-    return newerItems.count
+    visibleItems = (visibleItems + missingItems).sorted(by: Self.sortNewestFirst)
+    visibleIds.formUnion(missingItems.map(\.id))
+    nostrData.rememberFeedNotes(missingItems)
+    return missingItems.count
+  }
+
+  private func cancelActiveOlderNetworkRequest() {
+    if let activeOlderNetworkRequest, activeOlderNetworkRequest.requestID == olderLoadPresentation?.requestID {
+      olderLoadPresentation = nil
+    }
+    activeOlderNetworkRequest?.task.cancel()
+    activeOlderNetworkRequest = nil
   }
 
   func loadOlder(
     trigger: String = "manual",
+    automatically: Bool = false,
     automaticBoundaryAdvanceCount: Int = 0
+  ) {
+    startOlderLoad(
+      trigger: trigger,
+      automatically: automatically,
+      automaticBoundaryAdvanceCount: automaticBoundaryAdvanceCount,
+      continuingActiveLoad: false
+    )
+  }
+
+  private func startOlderLoad(
+    trigger: String,
+    automatically: Bool,
+    automaticBoundaryAdvanceCount: Int,
+    continuingActiveLoad: Bool
   ) {
     logDebug(
       "older demand trigger=\(trigger) offset~\(latestScrollOffsetPoints)pt rendered=\(visibleItems.count) buffer=\(olderBuffer.count) loading=\(isLoadingOlder) exhausted=\(hasReachedOlderEnd) cursor=\(Self.debugDate(olderCursor?.date ?? oldestVisible))"
     )
 
     guard isViewportActive else {
+      isLoadingOlder = false
       logDebug("older demand ignored reason=viewport-inactive trigger=\(trigger)")
       return
     }
-    guard !isLoadingOlder else {
+    guard continuingActiveLoad || !isLoadingOlder else {
       logDebug("older demand ignored reason=in-flight trigger=\(trigger)")
       return
     }
     guard canLoadOlder else {
+      isLoadingOlder = false
       logDebug("older demand ignored reason=exhausted trigger=\(trigger)")
       return
     }
+    guard !automatically || olderPageWhenIdle == .available else {
+      isLoadingOlder = false
+      return
+    }
 
-    if consumeBufferedOlderBatch(trigger: trigger) > 0 {
+    if !continuingActiveLoad, consumeBufferedOlderBatch(trigger: trigger) > 0 {
+      olderPageWhenIdle = .available
+      return
+    }
+
+    if let activeOlderNetworkRequest {
+      isLoadingOlder = true
+      if olderLoadPresentation?.requestID != activeOlderNetworkRequest.requestID {
+        olderLoadPresentation = HomeOlderLoadPresentation(
+          requestID: activeOlderNetworkRequest.requestID,
+          generation: feedGeneration,
+          requestedScope: scope,
+          anchorTail: visibleItems.last,
+          streamedStartIndex: visibleItems.count,
+          hasPresentedFirst: true,
+          hasSettledPresentation: true
+        )
+      }
+      logDebug("older demand attached request#\(activeOlderNetworkRequest.requestID) trigger=\(trigger)")
       return
     }
 
     olderLoadSequence += 1
     let requestID = olderLoadSequence
 
-    if !prefersRelayPagination,
-      consumeCachedOlderPage(trigger: trigger, requestID: requestID) > 0
-    {
-      return
+    if !isLoadingOlder {
+      isLoadingOlder = true
     }
-
-    guard let nostrData else {
-      hasReachedOlderEnd = true
-      return
-    }
-
-    isLoadingOlder = true
     loadingProgress = nil
     didFailInitialLoad = false
 
     let generation = feedGeneration
     let requestedScope = scope
     let requestedCursor = olderCursor ?? oldestVisible.map(FeedCursor.init(date:))
+    let readLocalPage = !prefersRelayPagination || visibleItems.isEmpty
 
-    logDebug(
-      "older request#\(requestID) trigger=\(trigger) source=relay scope=\(requestedScope.debugDescription) cursor=\(Self.debugDate(requestedCursor?.date)) presentationLimit=\(olderPresentationBatchSize) relayLimit=\(relayFetchPageSize) visible=\(visibleItems.count)"
-    )
-
-    Task {
-      let page = await nostrData.fetchOlderFeedPage(
-        scope: requestedScope,
-        cursor: requestedCursor,
-        limit: relayFetchPageSize,
-        allowsExternalRelayReads: allowsExternalRelayReads,
-        onProgress: { [weak self] progress in
-          guard let self, generation == self.feedGeneration, requestedScope == self.scope else {
-            return
-          }
-          self.loadingProgress = progress
+    let task = Task { [weak self] in
+      guard let self else { return }
+      guard generation == self.feedGeneration, self.isViewportActive, !Task.isCancelled else {
+        if self.activeOlderNetworkRequest?.requestID == requestID {
+          self.activeOlderNetworkRequest = nil
         }
+        return
+      }
+      if readLocalPage {
+        let cachedItems = await self.readCachedItems(
+          for: requestedScope, through: requestedCursor?.date,
+          limit: self.olderPrefetchPageSize, excluding: self.visibleIds
+        )
+        guard generation == self.feedGeneration, self.isViewportActive, !Task.isCancelled else {
+          if self.activeOlderNetworkRequest?.requestID == requestID {
+            self.activeOlderNetworkRequest = nil
+          }
+          return
+        }
+        if self.consumeCachedOlderItems(cachedItems, trigger: trigger, requestID: requestID) > 0 {
+          if self.activeOlderNetworkRequest?.requestID == requestID {
+            self.activeOlderNetworkRequest = nil
+          }
+          self.olderPageWhenIdle = .available
+          self.isLoadingOlder = false
+          return
+        }
+      }
+
+      guard let nostrData = self.nostrData else {
+        if self.activeOlderNetworkRequest?.requestID == requestID {
+          self.activeOlderNetworkRequest = nil
+        }
+        self.isLoadingOlder = false
+        self.hasReachedOlderEnd = true
+        return
+      }
+
+      self.olderLoadPresentation = HomeOlderLoadPresentation(
+        requestID: requestID,
+        generation: generation,
+        requestedScope: requestedScope,
+        anchorTail: self.visibleItems.last,
+        streamedStartIndex: self.visibleItems.count
       )
 
-      await MainActor.run {
-        finishOlderLoad(
-          page: page,
-          generation: generation,
-          requestID: requestID,
-          trigger: trigger,
-          automaticBoundaryAdvanceCount: automaticBoundaryAdvanceCount
+      self.logDebug(
+        "older request#\(requestID) trigger=\(trigger) source=relay scope=\(requestedScope.debugDescription) cursor=\(Self.debugDate(requestedCursor?.date)) presentationLimit=\(self.olderPresentationBatchSize) relayLimit=\(self.relayFetchPageSize) visible=\(self.visibleItems.count)"
+      )
+      let onProgress: @MainActor @Sendable (FeedPageProgress) -> Void = { [weak self] progress in
+        guard let self, generation == self.feedGeneration, requestedScope == self.scope else {
+          return
+        }
+        self.loadingProgress = progress
+      }
+      let page: FeedPage<FeedItem>
+      if let customOlderPageLoader = self.customOlderPageLoader {
+        page = await customOlderPageLoader(
+          nostrData, requestedScope, requestedCursor, self.relayFetchPageSize,
+          self.allowsExternalRelayReads, onProgress
+        )
+      } else {
+        page = await self.streamingOlderPageLoader(
+          nostrData, requestedScope, requestedCursor, self.relayFetchPageSize,
+          self.allowsExternalRelayReads, onProgress,
+          { [weak self] items in
+            self?.presentStreamedOlderCandidates(items, requestID: requestID)
+          },
+          { [weak self] in
+            self?.settleOlderPresentationIfReady(requestID: requestID)
+          }
         )
       }
+
+      await self.finishOlderLoad(
+        page: page,
+        generation: generation,
+        requestID: requestID,
+        requestedCursor: requestedCursor,
+        trigger: trigger,
+        automaticBoundaryAdvanceCount: automaticBoundaryAdvanceCount
+      )
     }
+    activeOlderNetworkRequest = (requestID: requestID, task: task)
+  }
+
+  private func presentStreamedOlderCandidates(_ candidates: [FeedItem], requestID: Int) {
+    guard var older = olderLoadPresentation,
+      older.requestID == requestID,
+      older.generation == feedGeneration,
+      older.requestedScope == scope,
+      isViewportActive,
+      !older.hasSettledPresentation
+    else {
+      return
+    }
+
+    let existingBufferIDs = Set(older.remainderBuffer.map(\.id))
+    let eligible = Self.uniqued(candidates)
+      .filter { candidate in
+        !visibleIds.contains(candidate.id)
+          && !existingBufferIDs.contains(candidate.id)
+          && shows(candidate)
+          && (older.anchorTail.map { Self.belongsAfterVisibleTail(candidate, $0) } ?? true)
+      }
+      .sorted(by: Self.sortNewestFirst)
+    guard !eligible.isEmpty else { return }
+
+    var intermediateInsertions: [FeedItem] = []
+    var tailAdditions: [FeedItem] = []
+
+    for candidate in eligible {
+      if !older.hasPresentedFirst {
+        if displayedItemFilter(candidate) {
+          appendStreamedOlderItem(candidate, atSuffixFrom: older.streamedStartIndex)
+          older.hasPresentedFirst = true
+        } else {
+          tailAdditions.append(candidate)
+        }
+      } else if older.streamedStartIndex < visibleItems.count,
+        let streamedTail = visibleItems.last,
+        Self.sortNewestFirst(candidate, streamedTail),
+        displayedItemFilter(candidate)
+      {
+        intermediateInsertions.append(candidate)
+      } else {
+        tailAdditions.append(candidate)
+      }
+    }
+
+    if !intermediateInsertions.isEmpty {
+      insertStreamedOlderItems(intermediateInsertions, suffixStartIndex: older.streamedStartIndex)
+    }
+    if !tailAdditions.isEmpty {
+      older.remainderBuffer = Array(
+        Self.uniqued(older.remainderBuffer + tailAdditions)
+          .sorted(by: Self.sortNewestFirst)
+          .prefix(olderPrefetchPageSize)
+      )
+    }
+    olderLoadPresentation = older
+  }
+
+  private func settleOlderPresentationIfReady(requestID: Int) {
+    guard var older = olderLoadPresentation,
+      older.requestID == requestID,
+      older.generation == feedGeneration,
+      older.requestedScope == scope,
+      isViewportActive,
+      isLoadingOlder,
+      !older.hasSettledPresentation
+    else {
+      return
+    }
+
+    let streamedCount = older.streamedStartIndex < visibleItems.count
+      ? visibleItems.count - older.streamedStartIndex : 0
+    let streamedDisplayedCount = older.streamedStartIndex < visibleItems.count
+      ? visibleItems[older.streamedStartIndex...].filter(displayedItemFilter).count : 0
+    let remainderDisplayedCount = older.remainderBuffer.filter(displayedItemFilter).count
+    guard !older.remainderBuffer.isEmpty,
+      streamedDisplayedCount + remainderDisplayedCount >= 2
+    else {
+      return
+    }
+
+    prepareOlderBuffer(older.remainderBuffer, source: "relay-fast", updateCursor: false)
+    older.remainderBuffer.removeAll(keepingCapacity: false)
+    let remainingBatchCapacity = max(0, olderPresentationBatchSize - streamedCount)
+    if remainingBatchCapacity > 0 {
+      _ = consumePreparedOlderItems(
+        trigger: "fast-settle",
+        batchLimit: remainingBatchCapacity,
+        updatingCursor: false
+      )
+    }
+    older.hasSettledPresentation = true
+    olderLoadPresentation = older
+    olderPageWhenIdle = .available
+    isLoadingOlder = false
+    loadingProgress = nil
+  }
+
+  private func appendStreamedOlderItem(_ item: FeedItem, atSuffixFrom startIndex: Int) {
+    guard !visibleIds.contains(item.id) else { return }
+    if startIndex >= visibleItems.count {
+      visibleItems.append(item)
+    } else {
+      insertStreamedOlderItems([item], suffixStartIndex: startIndex)
+      return
+    }
+    visibleIds.insert(item.id)
+    nostrData?.rememberFeedNotes([item])
+  }
+
+  private func insertStreamedOlderItems(_ items: [FeedItem], suffixStartIndex: Int) {
+    let clampedStart = min(suffixStartIndex, visibleItems.count)
+    let fresh = items.filter { !visibleIds.contains($0.id) }
+    guard !fresh.isEmpty else { return }
+
+    let updatedSuffix = Self.uniqued(Array(visibleItems[clampedStart...]) + fresh)
+      .sorted(by: Self.sortNewestFirst)
+    visibleItems.replaceSubrange(clampedStart..., with: updatedSuffix)
+    visibleIds.formUnion(fresh.map(\.id))
+    nostrData?.rememberFeedNotes(fresh)
   }
 
   private func finishOlderLoad(
     page: FeedPage<FeedItem>,
     generation: Int,
     requestID: Int,
+    requestedCursor: FeedCursor?,
     trigger: String,
     automaticBoundaryAdvanceCount: Int
-  ) {
-    guard generation == feedGeneration else {
-      if requestID == olderLoadSequence {
+  ) async {
+    guard generation == feedGeneration else { return }
+    if activeOlderNetworkRequest?.requestID == requestID {
+      activeOlderNetworkRequest = nil
+    }
+
+    let presentationState = olderLoadPresentation?.requestID == requestID ? olderLoadPresentation : nil
+    olderLoadPresentation = nil
+
+    let oldestBefore = oldestVisible
+    let uniqueItems = Self.uniqued(page.items + (presentationState?.remainderBuffer ?? []))
+    let bufferedIDs = Set(olderBuffer.map(\.id))
+    let appendCandidates = uniqueItems.filter {
+      !visibleIds.contains($0.id) && !bufferedIDs.contains($0.id) && shows($0)
+    }
+    let alreadyVisibleCount = uniqueItems.count - appendCandidates.count
+    let advancedCursor = page.cursor.flatMap { next -> FeedCursor? in
+      if let requestedCursor, next.until >= requestedCursor.until { return nil }
+      return next
+    }
+
+    if let presentationState, presentationState.hasSettledPresentation {
+      if let advancedCursor {
+        olderCursor = advancedCursor
+      }
+      var intermediateItems: [FeedItem] = []
+      var tailItems: [FeedItem] = []
+      let suffixStart = min(presentationState.streamedStartIndex, visibleItems.count)
+      for candidate in appendCandidates {
+        guard presentationState.anchorTail.map({ Self.belongsAfterVisibleTail(candidate, $0) }) ?? true
+        else { continue }
+        if suffixStart < visibleItems.count,
+          let currentTail = visibleItems.last,
+          Self.sortNewestFirst(candidate, currentTail),
+          displayedItemFilter(candidate)
+        {
+          intermediateItems.append(candidate)
+        } else {
+          tailItems.append(candidate)
+        }
+      }
+      if isViewportActive, !intermediateItems.isEmpty {
+        insertStreamedOlderItems(intermediateItems, suffixStartIndex: suffixStart)
+      }
+      if !tailItems.isEmpty {
+        prepareOlderBuffer(olderBuffer + tailItems, source: "relay-late", updateCursor: false)
+      }
+      if isLoadingOlder {
+        let reattachedAppended = isViewportActive
+          ? consumePreparedOlderItems(trigger: "\(trigger)-late") : 0
         isLoadingOlder = false
         loadingProgress = nil
+        if reattachedAppended > 0 {
+          olderPageWhenIdle = .available
+        } else if page.exhausted {
+          hasReachedOlderEnd = true
+        } else {
+          olderPageWhenIdle = advancedCursor == nil ? .retry : .available
+        }
       }
       return
     }
 
-    let oldestBefore = oldestVisible
-    let uniqueItems = Self.uniqued(page.items)
-    let bufferedIDs = Set(olderBuffer.map(\.id))
-    let appendCandidates = uniqueItems.filter {
-      !visibleIds.contains($0.id) && !bufferedIDs.contains($0.id)
+    if let advancedCursor {
+      olderCursor = advancedCursor
     }
-    let alreadyVisibleCount = uniqueItems.count - appendCandidates.count
-    if let cursor = page.cursor {
-      olderCursor = cursor
+
+    var intermediateItems: [FeedItem] = []
+    var tailCandidates: [FeedItem] = []
+    if let presentationState {
+      let suffixStart = min(presentationState.streamedStartIndex, visibleItems.count)
+      for candidate in appendCandidates {
+        guard presentationState.anchorTail.map({ Self.belongsAfterVisibleTail(candidate, $0) }) ?? true
+        else { continue }
+        if suffixStart < visibleItems.count,
+          let currentTail = visibleItems.last,
+          Self.sortNewestFirst(candidate, currentTail),
+          displayedItemFilter(candidate)
+        {
+          intermediateItems.append(candidate)
+        } else {
+          tailCandidates.append(candidate)
+        }
+      }
+    } else {
+      tailCandidates = appendCandidates
     }
-    prepareOlderBuffer(appendCandidates, source: "relay", updateCursor: false)
+
+    if isViewportActive, !intermediateItems.isEmpty, let presentationState {
+      insertStreamedOlderItems(
+        intermediateItems,
+        suffixStartIndex: min(presentationState.streamedStartIndex, visibleItems.count)
+      )
+    }
+
+    prepareOlderBuffer(tailCandidates, source: "relay", updateCursor: false)
     guard isViewportActive else {
       isLoadingOlder = false
       loadingProgress = nil
@@ -1024,8 +1715,28 @@ final class HomeFeedController: ObservableObject {
       )
       return
     }
+
     let wasEmpty = visibleItems.isEmpty
-    let appendedCount = consumePreparedOlderItems(trigger: trigger)
+    let streamedStart = presentationState?.streamedStartIndex ?? visibleItems.count
+    let streamedCount = streamedStart < visibleItems.count ? visibleItems.count - streamedStart : 0
+    let remainingBatchCapacity = max(0, olderPresentationBatchSize - streamedCount)
+    let consumedCount: Int
+    if wasEmpty {
+      consumedCount = consumePreparedOlderItems(trigger: trigger)
+    } else if remainingBatchCapacity > 0 {
+      consumedCount = consumePreparedOlderItems(
+        trigger: trigger,
+        batchLimit: remainingBatchCapacity,
+        updatingCursor: true
+      )
+    } else {
+      consumedCount = 0
+    }
+
+    let appendedCount = streamedCount + consumedCount
+    let displayedAddedCount = streamedStart < visibleItems.count
+      ? visibleItems[streamedStart...].filter(displayedItemFilter).count
+      : 0
 
     logOlderPage(
       requestID: requestID,
@@ -1040,20 +1751,26 @@ final class HomeFeedController: ObservableObject {
       oldestAfter: oldestVisible
     )
 
-    if appendedCount > 0 {
+    if displayedAddedCount > 0 || (wasEmpty && appendedCount > 0) {
+      olderPageWhenIdle = .available
       isLoadingOlder = false
       loadingProgress = nil
       return
     }
 
     if page.exhausted {
+      let cachedItems = await readCachedItems(
+        for: scope, through: olderCursor?.date ?? oldestVisible,
+        limit: olderPrefetchPageSize, excluding: visibleIds
+      )
+      guard generation == feedGeneration, isViewportActive else { return }
+      let cachedCount = consumeCachedOlderItems(
+        cachedItems, trigger: trigger, requestID: requestID, source: "cache-fallback"
+      )
       isLoadingOlder = false
       loadingProgress = nil
-      if consumeCachedOlderPage(
-        trigger: trigger,
-        requestID: requestID,
-        source: "cache-fallback"
-      ) > 0 {
+      if cachedCount > 0 {
+        olderPageWhenIdle = .available
         return
       }
 
@@ -1065,20 +1782,25 @@ final class HomeFeedController: ObservableObject {
     logDebug(
       "older boundary advance request#\(requestID) received=\(page.items.count) unique=\(uniqueItems.count) visible=0 scope=\(scope.debugDescription)"
     )
-    isLoadingOlder = false
     loadingProgress = nil
-    guard automaticBoundaryAdvanceCount < maximumAutomaticBoundaryAdvances else {
+    guard advancedCursor != nil,
+      automaticBoundaryAdvanceCount < maximumAutomaticBoundaryAdvances
+    else {
+      isLoadingOlder = false
+      olderPageWhenIdle = advancedCursor == nil ? .retry : .continueManually
       logDebug(
-        "older boundary advance paused request#\(requestID) reason=automatic-limit scope=\(scope.debugDescription)"
+        "older boundary advance paused request#\(requestID) state=\(olderPageWhenIdle) scope=\(scope.debugDescription)"
       )
       if visibleItems.isEmpty {
         didFailInitialLoad = true
       }
       return
     }
-    loadOlder(
+    startOlderLoad(
       trigger: "boundary-advance",
-      automaticBoundaryAdvanceCount: automaticBoundaryAdvanceCount + 1
+      automatically: false,
+      automaticBoundaryAdvanceCount: automaticBoundaryAdvanceCount + 1,
+      continuingActiveLoad: true
     )
   }
 
@@ -1124,12 +1846,20 @@ final class HomeFeedController: ObservableObject {
   }
 
   @discardableResult
-  private func consumePreparedOlderItems(trigger: String) -> Int {
+  private func consumePreparedOlderItems(
+    trigger: String,
+    batchLimit: Int? = nil,
+    updatingCursor: Bool = true
+  ) -> Int {
     if visibleItems.isEmpty {
       return consumeInitialBufferedItems(trigger: trigger)
     }
 
-    return consumeBufferedOlderBatch(trigger: trigger)
+    return consumeBufferedOlderBatch(
+      trigger: trigger,
+      limit: batchLimit ?? olderPresentationBatchSize,
+      updatingCursor: updatingCursor
+    )
   }
 
   @discardableResult
@@ -1152,13 +1882,18 @@ final class HomeFeedController: ObservableObject {
   }
 
   @discardableResult
-  private func consumeBufferedOlderBatch(trigger: String) -> Int {
+  private func consumeBufferedOlderBatch(
+    trigger: String,
+    limit: Int? = nil,
+    updatingCursor: Bool = true
+  ) -> Int {
     let source = olderBufferSource
     let renderedBefore = visibleItems.count
     let bufferedBefore = olderBuffer.count
+    let batchLimit = limit ?? olderPresentationBatchSize
     let appendedItems = IncrementalTailPresentation.appendBatch(
       from: &olderBuffer,
-      limit: olderPresentationBatchSize,
+      limit: batchLimit,
       id: \.id,
       to: &visibleItems,
       visibleIDs: &visibleIds,
@@ -1170,7 +1905,9 @@ final class HomeFeedController: ObservableObject {
     }
     guard !appendedItems.isEmpty else { return 0 }
 
-    updateOlderCursor()
+    if updatingCursor, activeOlderNetworkRequest == nil {
+      updateOlderCursor()
+    }
     logDebug(
       "older presentation mode=batch trigger=\(trigger) source=\(source) appended=\(appendedItems.count) first=\(Self.shortID(appendedItems.first?.id)) last=\(Self.shortID(appendedItems.last?.id)) discarded=\(bufferedBefore - olderBuffer.count - appendedItems.count) rendered=\(renderedBefore)->\(visibleItems.count) bufferRemaining=\(olderBuffer.count) offset~\(latestScrollOffsetPoints)pt"
     )
@@ -1183,15 +1920,12 @@ final class HomeFeedController: ObservableObject {
   }
 
   @discardableResult
-  private func consumeCachedOlderPage(
+  private func consumeCachedOlderItems(
+    _ localItems: [FeedItem],
     trigger: String,
     requestID: Int,
     source: String = "cache"
   ) -> Int {
-    let localItems = fetchCachedItems(
-      through: olderCursor?.date ?? oldestVisible,
-      limit: olderPrefetchPageSize
-    )
     guard !localItems.isEmpty else { return 0 }
 
     let oldestBefore = oldestVisible
@@ -1243,23 +1977,21 @@ final class HomeFeedController: ObservableObject {
     crewGap = (authors, floor)
     let gapScope = FeedScope.crew(pubkeys: authors)
     let generation = feedGeneration
-    if isConfigured {
-      let stored = Self.cachedItems(
-        scope: gapScope,
-        through: Date().addingTimeInterval(TextNoteFeedPolicy.maximumFutureSkew),
-        limit: relayFetchPageSize * Self.maximumCrewGapPages,
-        fetchLimit: Self.fetchLimit(forPageSize: relayFetchPageSize * Self.maximumCrewGapPages, scope: gapScope),
-        store: store
-      )
-      applyCrewGap(stored, floor: floor, coveredThrough: nil)
-    }
-    guard let nostrData, nostrData.isNetworkEnabled else {
-      crewGap = nil
-      return
-    }
+    let nostrData = nostrData
     let pageSize = relayFetchPageSize
     let allowsExternalRelayReads = allowsExternalRelayReads
     crewGapTask = Task { [weak self] in
+      let stored = await self?.readCachedItems(
+        for: gapScope, limit: pageSize * Self.maximumCrewGapPages, priority: .utility
+      )
+      guard generation == self?.feedGeneration, !Task.isCancelled else { return }
+      self?.applyCrewGap(stored ?? [], floor: floor, coveredThrough: nil)
+      guard let nostrData, nostrData.isNetworkEnabled else {
+        self?.crewGapTask = nil
+        self?.crewGap = nil
+        return
+      }
+
       var fetched: [FeedItem] = []
       var cursor: FeedCursor?
       var complete = false
@@ -1348,16 +2080,21 @@ final class HomeFeedController: ObservableObject {
   }
 
   private func clearPendingNewer() {
-    pendingNewerIds.removeAll(keepingCapacity: true)
-    admissionPendingCount = 0
-    pendingNewerCount = 0
+    pendingNewerItems.removeAll(keepingCapacity: true)
+  }
+
+  /// Cache restore, bootstrap and pagination can all show a queued event
+  /// before the reader asks for it. Retire it from both pending queues.
+  private func removeVisiblePostsFromQueue() {
+    let displayedIDs = Set(pendingNewerItems.lazy.map(\.id).filter(visibleIds.contains))
+    guard !displayedIDs.isEmpty else { return }
+    pendingNewerItems.removeAll { displayedIDs.contains($0.id) }
+    nostrData?.consumeHomeLiveBacklog(displayedIDs)
   }
 
   private func receiveHomeLiveSnapshot(_ snapshot: HomeLiveAdmissionSnapshot) {
     let previousState = liveCollectionState
     liveCollectionState = snapshot.state
-    admissionPendingCount = min(snapshot.pendingCount, maximumPendingNewerNotes)
-    updatePendingNewerCount()
 
     if case .inactive(needsRebase: true) = snapshot.state,
       previousState != snapshot.state
@@ -1368,16 +2105,18 @@ final class HomeFeedController: ObservableObject {
 
   private func applyMemoryPressureReset() {
     cancelCrewGapFill()
+    cancelActiveOlderNetworkRequest()
     feedGeneration += 1
+    latestRefreshPresentation = nil
+    nextPostPresentation = nil
     isLoadingOlder = false
+    isBootstrappingLatest = false
     isLoadingNewer = false
     loadingProgress = nil
     didFailInitialLoad = false
     hasReachedOlderEnd = false
-    pendingNewerIds.removeAll(keepingCapacity: false)
+    pendingNewerItems.removeAll(keepingCapacity: false)
     clearOlderBuffer()
-    admissionPendingCount = 0
-    pendingNewerCount = 0
 
     guard visibleItems.count > memoryWarningVisibleItemLimit else {
       visibleIds = Set(visibleItems.map(\.id))
@@ -1391,53 +2130,39 @@ final class HomeFeedController: ObservableObject {
     updateOlderCursor()
   }
 
-  private func updatePendingNewerCount() {
-    pendingNewerCount = min(
-      max(pendingNewerIds.count, admissionPendingCount),
-      maximumPendingNewerNotes
-    )
-  }
-
-  /// The waiting posts the counter shows, read back from the event store with
-  /// the same scope rules as every other stored row.
-  private func cachedPendingNewerItems() -> [FeedItem] {
-    guard isConfigured, !pendingNewerIds.isEmpty else { return [] }
-    return Self.cachedItems(scope: scope, ids: pendingNewerIds, store: store)
-  }
-
-  static func cachedItems(
-    scope: FeedScope,
-    ids: Set<String>,
-    store: NostrEventStore = .shared
-  ) -> [FeedItem] {
-    guard !ids.isEmpty else { return [] }
-    return FeedStoreReader.items(ids: ids, store: store)
-      .filter { scope.accepts($0) && scope.textNoteFeedScope.matches($0) }
-      .sorted(by: Self.sortNewestFirst)
-  }
-
-  private func fetchCachedItems(
-    through date: Date?,
+  private func readCachedItems(
+    for requestedScope: FeedScope,
+    through date: Date? = nil,
     limit: Int,
-    excludingVisible: Bool = true
-  ) -> [FeedItem] {
+    excluding ids: Set<String> = [],
+    priority: TaskPriority = .userInitiated
+  ) async -> [FeedItem] {
     guard isConfigured else { return [] }
 
     let futureCutoff = Date().addingTimeInterval(TextNoteFeedPolicy.maximumFutureSkew)
     let cutoff = date.map { min($0, futureCutoff) } ?? futureCutoff
-    return Self.cachedItems(
-      scope: scope,
-      through: cutoff,
-      limit: limit,
-      fetchLimit: fetchLimit(forPageSize: limit),
-      excluding: excludingVisible ? visibleIds : [],
-      store: store
-    )
+    let fetchLimit = Self.fetchLimit(forPageSize: limit, scope: requestedScope)
+    let read = Task.detached(priority: priority) { [store] in
+      guard !Task.isCancelled else { return [FeedItem]() }
+      return Self.cachedItems(
+        scope: requestedScope,
+        through: cutoff,
+        limit: limit,
+        fetchLimit: fetchLimit,
+        excluding: ids,
+        store: store
+      )
+    }
+    return await withTaskCancellationHandler {
+      await read.value
+    } onCancel: {
+      read.cancel()
+    }
   }
 
   /// A cached page: verified rows from the event store, judged by the same
   /// scope rules as rows from the relays.
-  static func cachedItems(
+  nonisolated static func cachedItems(
     scope: FeedScope,
     through cutoff: Date,
     limit: Int,
@@ -1452,9 +2177,7 @@ final class HomeFeedController: ObservableObject {
       store: store
     )
     return Self.uniqued(stored).sorted(by: Self.sortNewestFirst)
-      .filter { scope.accepts($0) }
-      .filter { !excludedIDs.contains($0.id) }
-      .filter { scope.textNoteFeedScope.matches($0) }
+      .filter { !excludedIDs.contains($0.id) && scope.shows($0) }
       .prefix(limit)
       .map { $0 }
   }
@@ -1497,15 +2220,11 @@ final class HomeFeedController: ObservableObject {
     return false
   }
 
-  private func fetchLimit(forPageSize limit: Int) -> Int {
-    Self.fetchLimit(forPageSize: limit, scope: scope)
-  }
-
   private static func fetchLimit(forPageSize limit: Int, scope: FeedScope) -> Int {
     scope == .global ? limit * 8 : max(limit * 24, 240)
   }
 
-  private static func sortNewestFirst(_ lhs: FeedItem, _ rhs: FeedItem) -> Bool {
+  nonisolated private static func sortNewestFirst(_ lhs: FeedItem, _ rhs: FeedItem) -> Bool {
     if lhs.createdAtTimestamp == rhs.createdAtTimestamp {
       return lhs.id < rhs.id
     }
@@ -1521,7 +2240,7 @@ final class HomeFeedController: ObservableObject {
       )
   }
 
-  private static func uniqued(_ items: [FeedItem]) -> [FeedItem] {
+  nonisolated private static func uniqued(_ items: [FeedItem]) -> [FeedItem] {
     var seen = Set<String>()
     return items.filter { seen.insert($0.id).inserted }
   }

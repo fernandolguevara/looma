@@ -184,7 +184,7 @@ struct ChatOlderHistoryHeader: View {
           Text("Couldn’t load earlier messages.")
             .foregroundStyle(.secondary)
           Button("Try Again", action: onRetry)
-            .fontWeight(.semibold)
+            .buttonStyle(InlineActionButtonStyle(font: .footnote))
         }
         .font(.footnote)
       case .reachedStart:
@@ -1313,8 +1313,7 @@ private struct ChatAttachmentView: View {
         Button("See Info", action: onShowInfo)
           .accessibilityHint("Shows where this attachment was stored")
       }
-      .font(.caption.weight(.semibold))
-      .buttonStyle(.plain)
+      .buttonStyle(InlineActionButtonStyle(font: .caption))
     }
     .frame(maxWidth: 250, alignment: .leading)
   }

@@ -9,13 +9,15 @@ import SwiftUI
 
 // MARK: - Key Manager Module
 
-/// User-facing operations that create a signature with the selected private
-/// key. This is the single registry used by authorization and Settings.
+/// Account actions protected by the authentication settings. Most sign with
+/// the selected private key; others unlock protected screens.
 enum SigningAction: String, CaseIterable, Identifiable {
   case like
   case repost
   case newPost
+  case deletePost
   case reply
+  case openMessages
   case newMessage
   case follow
   case editProfile
@@ -32,7 +34,9 @@ enum SigningAction: String, CaseIterable, Identifiable {
     case .like: return "Like"
     case .repost: return "Repost"
     case .newPost: return "New Post"
+    case .deletePost: return "Delete Post"
     case .reply: return "Reply"
+    case .openMessages: return "Open Messages"
     case .newMessage: return "New Message"
     case .follow: return "Follow or Unfollow"
     case .editProfile: return "Edit Profile"
@@ -49,7 +53,9 @@ enum SigningAction: String, CaseIterable, Identifiable {
     case .like: return "heart"
     case .repost: return "arrow.2.squarepath"
     case .newPost: return "square.and.pencil"
+    case .deletePost: return "trash"
     case .reply: return "bubble.left"
+    case .openMessages: return "lock.shield"
     case .newMessage: return "message"
     case .follow: return "person.badge.plus"
     case .editProfile: return "person.crop.circle.badge.pencil"
@@ -175,6 +181,7 @@ class KeyManager: ObservableObject {
   private struct AuthorizedActionAccess: Hashable {
     let action: SigningAction
     let publicKey: String
+    let scope: UUID?
   }
 
   private static let storedKeysIndexKey = "keys"
@@ -193,6 +200,7 @@ class KeyManager: ObservableObject {
   private let signingActionPolicyStore: SigningActionPolicyStore
   private let relayReadPrivacyPolicyStore: RelayReadPrivacyPolicyStore
   private var authorizedActionAccesses: Set<AuthorizedActionAccess> = []
+  private var pendingActionAccesses: [SigningAction: UUID] = [:]
 
   init(
     keychain: SecureKeyStore = KeychainSecureKeyStore(),
@@ -444,6 +452,7 @@ class KeyManager: ObservableObject {
   func setRequiresAuthentication(_ value: Bool, for action: SigningAction) {
     guard canSignWithSelectedIdentity, let selectedPublicKeyHex else { return }
     objectWillChange.send()
+    pendingActionAccesses.removeValue(forKey: action)
     authorizedActionAccesses = Set(
       authorizedActionAccesses.filter { $0.action != action }
     )
@@ -493,11 +502,11 @@ class KeyManager: ObservableObject {
     return true
   }
 
-  func hasAuthorizedAccess(for action: SigningAction) -> Bool {
+  func hasAuthorizedAccess(for action: SigningAction, scope: UUID? = nil) -> Bool {
     guard requiresAuthentication(for: action) else { return true }
     guard let selectedPublicKeyHex else { return false }
     return authorizedActionAccesses.contains(
-      AuthorizedActionAccess(action: action, publicKey: selectedPublicKeyHex)
+      AuthorizedActionAccess(action: action, publicKey: selectedPublicKeyHex, scope: scope)
     )
   }
 
@@ -506,7 +515,7 @@ class KeyManager: ObservableObject {
   /// app backgrounds. Signature boundaries may reuse the same grant so an
   /// editor does not prompt once on entry and again on save.
   @MainActor
-  func authorizeAccess(for action: SigningAction) async -> Bool {
+  func authorizeAccess(for action: SigningAction, scope: UUID? = nil) async -> Bool {
     guard let privateKeyHex = selectedPrivateKeyHex,
       let publicKeyHex = selectedPublicKeyHex
     else {
@@ -515,16 +524,20 @@ class KeyManager: ObservableObject {
 
     guard requiresAuthentication(for: action) else { return true }
 
-    let access = AuthorizedActionAccess(action: action, publicKey: publicKeyHex)
+    let access = AuthorizedActionAccess(action: action, publicKey: publicKeyHex, scope: scope)
     guard !authorizedActionAccesses.contains(access) else { return true }
-    guard await authenticate(
+    let requestID = UUID()
+    pendingActionAccesses[action] = requestID
+    let authenticated = await authenticate(
       for: action,
       privateKeyHex: privateKeyHex,
       publicKeyHex: publicKeyHex
-    ) else {
-      return false
-    }
+    )
+    guard pendingActionAccesses[action] == requestID else { return false }
+    pendingActionAccesses.removeValue(forKey: action)
+    guard authenticated else { return false }
 
+    authorizedActionAccesses = Set(authorizedActionAccesses.filter { $0.action != action })
     authorizedActionAccesses.insert(access)
     objectWillChange.send()
     return true
@@ -532,6 +545,7 @@ class KeyManager: ObservableObject {
 
   @MainActor
   func clearAuthorizedAccess(for action: SigningAction) {
+    pendingActionAccesses.removeValue(forKey: action)
     let previousCount = authorizedActionAccesses.count
     authorizedActionAccesses = Set(
       authorizedActionAccesses.filter { $0.action != action }
@@ -630,6 +644,7 @@ class KeyManager: ObservableObject {
 
   private func setSelectedKey(_ key: String) {
     authorizedActionAccesses.removeAll()
+    pendingActionAccesses.removeAll()
     selectedKey = key
 
     guard let decoded = decode_bech32_key(key) else {

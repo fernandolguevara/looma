@@ -4,9 +4,7 @@ import Foundation
 import NostrKit
 import SwiftData
 
-/// Resolves what an embed needs and the feed does not request: an article or
-/// another addressable event (`naddr`), a lookup-only event (poll, voice
-/// message) and a poll's responses.
+/// Resolves addressable events, typed posts by ID and poll responses.
 ///
 /// Each lookup is a one-shot query per relay, from the reference's hints, the
 /// author's published write relays and this device's relays, in that order. A
@@ -16,6 +14,7 @@ import SwiftData
 /// keep the parsed results for synchronous reads during layout.
 @MainActor
 enum EmbeddedEventLookup {
+  static let publicCacheRelay = URL(string: "wss://cache2.primal.net/v1")!
   /// A watchdog per relay: a relay that has not answered by then has failed.
   static let requestTimeout: TimeInterval = 6
   static let maximumConcurrentRelays = 6
@@ -130,7 +129,12 @@ enum EmbeddedEventLookup {
   // MARK: Lookup-only events
 
   static func cachedLookupOnlyEvent(for reference: NostrEventReference) -> LookupOnlyEvent? {
-    lookupOnlyEvents.object(forKey: reference.id as NSString)?.value
+    guard let event = lookupOnlyEvents.object(forKey: reference.id as NSString)?.value,
+      !NIP40.hasExpired(event.expiresAt),
+      reference.kind == nil || event.kind == reference.kind,
+      reference.publicKey == nil || event.publicKey == reference.publicKey?.lowercased()
+    else { return nil }
+    return event
   }
 
   /// The event with `reference.id`, if it is a lookup-only kind that parses.
@@ -155,14 +159,19 @@ enum EmbeddedEventLookup {
       return .found(event)
     }
 
-    let plan = await relayReadPlan(
-      hints: reference.relayHints,
-      authorPublicKey: reference.publicKey,
-      activeRelayURLs: activeRelayURLs,
-      modelContainer: modelContainer
+    let relays: [URL]
+    if allowsExternalRelayReads {
+      relays = await relayReadPlan(
+        hints: reference.relayHints, authorPublicKey: reference.publicKey,
+        activeRelayURLs: activeRelayURLs, modelContainer: modelContainer
+      ).allRelayURLs
+    } else {
+      relays = PublishedRelayListPolicy.uniqueURLs(activeRelayURLs)
+    }
+    let result = await query(
+      filterJSON: filterJSON, relays: relays, stopsAtFirstEvent: true,
+      accepting: { Self.matches($0, reference) }
     )
-    let relays = allowsExternalRelayReads ? plan.allRelayURLs : plan.trustedRelayURLs
-    let result = await query(filterJSON: filterJSON, relays: relays, stopsAtFirstEvent: true)
 
     let matching = result.events.first { Self.matches($0, reference) }
     if let matching {
@@ -176,8 +185,9 @@ enum EmbeddedEventLookup {
     return LookupResult(nil, sourceOutcomes: result.sourceOutcomes)
   }
 
-  private static func matches(_ event: Event, _ reference: NostrEventReference) -> Bool {
+  nonisolated static func matches(_ event: Event, _ reference: NostrEventReference) -> Bool {
     event.id == reference.id
+      && (reference.kind == nil || event.kind.integerValue == reference.kind)
       && (reference.publicKey == nil
         || event.publicKey.lowercased() == reference.publicKey?.lowercased())
   }
@@ -229,6 +239,89 @@ enum EmbeddedEventLookup {
     let sourceOutcomes: [SourceOutcome]
   }
 
+  nonisolated static func filterJSON(_ filter: [String: Any]) -> String? {
+    guard let data = try? JSONSerialization.data(withJSONObject: filter, options: [.sortedKeys]) else {
+      return nil
+    }
+    return String(decoding: data, as: UTF8.self)
+  }
+
+  /// A relay may have a repost that carries the verified original even when
+  /// it has no standalone copy. Match the same id, kind and author.
+  static func recoverSignedCopy(for reference: NostrEventReference, relays: [URL]) async -> LookupResult<Event> {
+    guard !Task.isCancelled, let filter = filterJSON(["kinds": NIP18.repostKinds, "#e": [reference.id]])
+    else { return .couldNotLoad }
+    let copies = await query(
+      filterJSON: filter, relays: relays, stopsAtFirstEvent: true,
+      accepting: { NIP18.recoveredOriginal(from: $0, matching: reference) != nil }
+    )
+    guard !Task.isCancelled else { return .couldNotLoad }
+    let original = try? await NostrEventStore.shared.recoverOriginal(matching: reference, from: copies.events)
+    return LookupResult(original, sourceOutcomes: copies.sourceOutcomes)
+  }
+
+  static func canUsePublicCache(for reference: NostrEventReference) -> Bool {
+    reference.isRepost || supportsSignedCopyRecovery(for: reference)
+  }
+
+  static func supportsSignedCopyRecovery(for reference: NostrEventReference) -> Bool {
+    reference.kind.map { TextNoteFeedPolicy.originalPostKinds.contains($0) || $0 == 1111 } ?? true
+  }
+
+  static func externalCacheRelayURLs(for reference: NostrEventReference, activeRelayURLs: [URL]) -> [URL] {
+    guard canUsePublicCache(for: reference) else { return [] }
+    return RelayReadPlan.classify(trustedRelayURLs: activeRelayURLs, candidateRelayURLs: [publicCacheRelay])
+      .externalRelayURLs
+  }
+
+  /// Describes the known external destinations without opening sockets or
+  /// harvesting the author's relay list before the lookup is authorized.
+  static func externalEventRelayApproval(
+    for reference: NostrEventReference, activeRelayURLs: [URL], modelContainer: ModelContainer
+  ) -> [URL]? {
+    let outboxRelays = reference.publicKey.map {
+      PublishedRelayListStore.currentWriteURLs(ownerPublicKey: $0, modelContainer: modelContainer)
+    }
+    let candidates = reference.relayHints.compactMap(PublishedRelayListPolicy.normalizedRelayURL) + (outboxRelays ?? [])
+    let external = PublishedRelayListPolicy.uniqueURLs(
+      externalCacheRelayURLs(for: reference, activeRelayURLs: activeRelayURLs)
+        + RelayReadPlan.classify(trustedRelayURLs: activeRelayURLs, candidateRelayURLs: candidates).externalRelayURLs
+    )
+    // An empty list can still require approval to discover the author's outbox.
+    return !external.isEmpty || outboxRelays?.isEmpty == true ? external : nil
+  }
+
+  /// This endpoint supports an ordinary NIP-01 request by id and follows the
+  /// same authorization policy as other relays outside the account's list.
+  static func lookupOnPublicCache(
+    _ reference: NostrEventReference,
+    activeRelayURLs: [URL],
+    allowsExternalRelayReads: Bool
+  ) async -> LookupResult<Event> {
+    guard !Task.isCancelled, canUsePublicCache(for: reference),
+      allowsExternalRelayReads || externalCacheRelayURLs(for: reference, activeRelayURLs: activeRelayURLs).isEmpty
+    else { return .couldNotLoad }
+    return await lookupExactEvent(reference, relays: [publicCacheRelay])
+  }
+
+  static func lookupExactEvent(_ reference: NostrEventReference, relays: [URL]) async -> LookupResult<Event> {
+    var queryFilter: [String: Any] = ["ids": [reference.id], "limit": 1]
+    if let kind = reference.kind { queryFilter["kinds"] = [kind] }
+    guard !Task.isCancelled, let filter = filterJSON(queryFilter) else { return .couldNotLoad }
+    let page = await query(
+      filterJSON: filter, relays: relays, stopsAtFirstEvent: true,
+      accepting: { matches($0, reference) }
+    )
+    if let event = page.events.first {
+      await RelayEventIngester.shared.flushNow()
+      // The exact signed response can establish expiration, even when the
+      // normal store reader intentionally omits expired content.
+      if NIP40.hasExpired(NIP40.expiration(of: event)) { return .found(event) }
+      if let stored = try? await NostrEventStore.shared.event(id: event.id) { return .found(stored) }
+    }
+    return LookupResult(nil, sourceOutcomes: page.sourceOutcomes)
+  }
+
   /// Runs `filterJSON` against every relay, at most `maximumConcurrentRelays`
   /// at a time, and returns the events merged by id. With `stopsAtFirstEvent`
   /// it returns as soon as any relay answers with one and cancels the others.
@@ -236,12 +329,14 @@ enum EmbeddedEventLookup {
   static func query(
     filterJSON: String,
     relays: [URL],
-    stopsAtFirstEvent: Bool
+    stopsAtFirstEvent: Bool,
+    timeout: TimeInterval? = nil,
+    accepting: @Sendable (Event) -> Bool = { _ in true }
   ) async -> QueryResult {
     guard !relays.isEmpty else { return QueryResult(events: [], sourceOutcomes: []) }
 
     // Read before the group: child tasks run off the main actor.
-    let timeout = requestTimeout
+    let timeout = timeout ?? requestTimeout
     let concurrency = min(maximumConcurrentRelays, relays.count)
 
     return await withTaskGroup(of: NostrOneShotResult.self) { group in
@@ -263,7 +358,7 @@ enum EmbeddedEventLookup {
       var sourceOutcomes: [SourceOutcome] = []
       while let result = await group.next() {
         sourceOutcomes.append(result.outcome)
-        for event in result.events { eventsByID[event.id] = event }
+        for event in result.events where accepting(event) { eventsByID[event.id] = event }
         if stopsAtFirstEvent, !eventsByID.isEmpty {
           group.cancelAll()
           break
@@ -287,6 +382,7 @@ enum EventReferenceResolution {
   case needsExternalRelayApproval([URL])
   /// Every relay that was asked answered without it.
   case notFound
+  case expired
   /// A relay did not answer, or none could be asked, so it may exist.
   case couldNotLoad
 }
@@ -302,17 +398,20 @@ struct EventReferenceLookupJob: Job {
   let reference: NostrEventReference
   let allowsExternalRelayReads: Bool
   let nostrData: NostrData
+  var repostEventID: String? = nil
+  var store: NostrEventStore = .shared
 
   var key: JobKey {
-    JobKey(
-      "event-reference:\(reference.id):\(allowsExternalRelayReads ? "external" : "configured")"
-    )
+    let kind = reference.kind.map(String.init) ?? "any"
+    let author = reference.publicKey?.lowercased() ?? "any"
+    let relayAccess = allowsExternalRelayReads ? "external" : "configured"
+    return JobKey("event-reference:\(reference.id):\(kind):\(author):\(relayAccess):\(repostEventID ?? "")")
   }
 
   func run(_ context: JobContext) async -> EventReferenceResolution {
-    let resolution = await resolve(context)
+    let resolution = await execute(context)
     switch resolution {
-    case .note, .lookupOnly, .notFound:
+    case .note, .lookupOnly, .notFound, .expired:
       context.report(.finished(.complete))
     case .needsExternalRelayApproval, .couldNotLoad:
       context.report(.finished(.incomplete))
@@ -320,27 +419,229 @@ struct EventReferenceLookupJob: Job {
     return resolution
   }
 
-  private func resolve(_ context: JobContext) async -> EventReferenceResolution {
-    if let kind = reference.kind, LookupOnlyEventKind.contains(kind) {
-      context.report(.stepStarted("lookup-only event"))
-      switch await lookUpLookupOnlyEvent() {
+  private func execute(_ context: JobContext) async -> EventReferenceResolution {
+    if await store.isExpired(reference) { return .expired }
+    if reference.isRepost { return await resolveRepost(context) }
+
+    // 1. Device caches & configured/connected relays (never touches external relays).
+    var incompleteLookup = false
+    let localAndTrusted = await resolveLocalAndTrusted(context)
+    switch localAndTrusted {
+    case .note, .lookupOnly, .expired:
+      return localAndTrusted
+    case .couldNotLoad:
+      incompleteLookup = true
+    case .notFound, .needsExternalRelayApproval:
+      break
+    }
+    guard !Task.isCancelled else { return .couldNotLoad }
+
+    // 2. Local signed original embedded in a stored repost.
+    if isRecoverableOriginalKind,
+      let original = try? await store.recoverOriginal(matching: reference),
+      let resolved = resolvedOriginal(original)
+    {
+      return resolved
+    }
+    guard nostrData.isNetworkEnabled, !Task.isCancelled else {
+      return incompleteLookup ? .couldNotLoad : .notFound
+    }
+
+    let cacheRelays = EmbeddedEventLookup.externalCacheRelayURLs(for: reference, activeRelayURLs: activeRelayURLs)
+    if EmbeddedEventLookup.canUsePublicCache(for: reference), allowsExternalRelayReads || cacheRelays.isEmpty {
+      await RelayEventIngester.shared.flushNow()
+      if await store.isExpired(reference) { return .expired }
+      context.report(.stepStarted("Checking Primal cache"))
+      switch await EmbeddedEventLookup.lookupOnPublicCache(
+        reference, activeRelayURLs: activeRelayURLs, allowsExternalRelayReads: allowsExternalRelayReads
+      ) {
       case .found(let event):
-        return .lookupOnly(event)
-      case .notFound:
-        return await externalRelayApproval() ?? .notFound
+        if NIP40.hasExpired(NIP40.expiration(of: event)) { return .expired }
+        if let resolved = resolvedOriginal(event) { return resolved }
       case .couldNotLoad:
-        return await externalRelayApproval() ?? .couldNotLoad
+        incompleteLookup = true
+      case .notFound:
+        break
+      }
+      guard !Task.isCancelled else { return .couldNotLoad }
+    }
+
+    // Signed-copy recovery on configured relays remains available before approval.
+    let wrapperSource = isRecoverableOriginalKind ? await wrapperSourceURL() : nil
+    let hints = reference.relayHints + (wrapperSource.map { [$0.absoluteString] } ?? [])
+
+    if !allowsExternalRelayReads {
+      if isRecoverableOriginalKind, !activeRelayURLs.isEmpty {
+        context.report(.stepStarted("recover original"))
+        switch await EmbeddedEventLookup.recoverSignedCopy(
+          for: reference, relays: PublishedRelayListPolicy.uniqueURLs(activeRelayURLs)
+        ) {
+        case .found(let original):
+          if let resolved = resolvedOriginal(original) { return resolved }
+        case .couldNotLoad:
+          incompleteLookup = true
+        case .notFound:
+          break
+        }
+      }
+      guard !Task.isCancelled else { return .couldNotLoad }
+      if await store.isExpired(reference) { return .expired }
+      if let externalRelays = EmbeddedEventLookup.externalEventRelayApproval(
+        for: NostrEventReference(id: reference.id, relayHints: hints, kind: reference.kind, publicKey: reference.publicKey),
+        activeRelayURLs: activeRelayURLs, modelContainer: nostrData.modelContainer
+      ) {
+        return .needsExternalRelayApproval(externalRelays)
+      }
+      return incompleteLookup ? .couldNotLoad : .notFound
+    }
+
+    let plan = await EmbeddedEventLookup.relayReadPlan(
+      hints: hints, authorPublicKey: reference.publicKey,
+      activeRelayURLs: activeRelayURLs, modelContainer: nostrData.modelContainer
+    )
+    if let externalResolution = await resolveExternal(context, plan: plan) {
+      switch externalResolution {
+      case .note, .lookupOnly, .expired:
+        return externalResolution
+      case .couldNotLoad:
+        incompleteLookup = true
+      case .notFound, .needsExternalRelayApproval:
+        break
+      }
+    }
+    guard !Task.isCancelled else { return .couldNotLoad }
+
+    if isRecoverableOriginalKind {
+      context.report(.stepStarted("recover original"))
+      if let wrapperSource,
+        let normalizedSource = PublishedRelayListPolicy.normalizedRelayURL(wrapperSource.absoluteString),
+        plan.externalRelayURLs.contains(normalizedSource),
+        !reference.relayHints.compactMap(PublishedRelayListPolicy.normalizedRelayURL).contains(normalizedSource),
+        let filter = EmbeddedEventLookup.filterJSON([
+          "ids": [reference.id],
+          "kinds": reference.kind.map { [$0] } ?? (TextNoteFeedPolicy.originalPostKinds + [1111]),
+          "limit": 1,
+        ])
+      {
+        let result = await EmbeddedEventLookup.query(
+          filterJSON: filter, relays: [wrapperSource], stopsAtFirstEvent: true,
+          accepting: { EmbeddedEventLookup.matches($0, reference) }
+        )
+        if result.sourceOutcomes.contains(where: { $0 != .answered }) {
+          incompleteLookup = true
+        }
+        if let original = result.events.first {
+          await RelayEventIngester.shared.flushNow()
+          if let stored = try? await store.event(id: original.id), let resolved = resolvedOriginal(stored) {
+            return resolved
+          }
+        }
+      }
+
+      switch await EmbeddedEventLookup.recoverSignedCopy(for: reference, relays: plan.allRelayURLs) {
+      case .found(let original):
+        if let resolved = resolvedOriginal(original) { return resolved }
+      case .couldNotLoad:
+        if !plan.allRelayURLs.isEmpty { incompleteLookup = true }
+      case .notFound:
+        break
       }
     }
 
-    context.report(.stepStarted("note"))
-    let note = await nostrData.lookUpTextNote(
-      reference: reference,
-      allowsExternalRelayReads: allowsExternalRelayReads
-    )
-    if case .found(let item) = note { return .note(item) }
+    return incompleteLookup ? .couldNotLoad : .notFound
+  }
+
+  private var isRecoverableOriginalKind: Bool {
+    EmbeddedEventLookup.supportsSignedCopyRecovery(for: reference)
+  }
+
+  private func resolveRepost(_ context: JobContext) async -> EventReferenceResolution {
+    func resolution(for event: Event) -> EventReferenceResolution {
+      if NIP40.hasExpired(NIP40.expiration(of: event)) { return .expired }
+      guard let repost = FeedStoreReader.items(from: [event], store: store).first else { return .notFound }
+      return .note(repost)
+    }
+
+    if let wrapper = try? await store.event(id: reference.id), EmbeddedEventLookup.matches(wrapper, reference) {
+      return resolution(for: wrapper)
+    }
+    guard nostrData.isNetworkEnabled, !Task.isCancelled else { return .couldNotLoad }
+    context.report(.stepStarted("Looking up repost"))
+
+    let active = activeRelayURLs
+    let configured = await EmbeddedEventLookup.lookupExactEvent(reference, relays: active)
+    if case .found(let wrapper) = configured { return resolution(for: wrapper) }
     guard !Task.isCancelled else { return .couldNotLoad }
-    if let approval = await externalRelayApproval() { return approval }
+
+    if !allowsExternalRelayReads {
+      if let sources = EmbeddedEventLookup.externalEventRelayApproval(
+        for: reference, activeRelayURLs: active, modelContainer: nostrData.modelContainer
+      ) {
+        return .needsExternalRelayApproval(sources)
+      }
+      if case .notFound = configured { return .notFound }
+      return .couldNotLoad
+    }
+
+    let cacheRelays = EmbeddedEventLookup.externalCacheRelayURLs(for: reference, activeRelayURLs: active)
+    let hints = reference.relayHints.compactMap(PublishedRelayListPolicy.normalizedRelayURL)
+    let knownExternal = RelayReadPlan.classify(trustedRelayURLs: active, candidateRelayURLs: hints + cacheRelays)
+      .externalRelayURLs
+    let external = await EmbeddedEventLookup.lookupExactEvent(reference, relays: knownExternal)
+    if case .found(let wrapper) = external { return resolution(for: wrapper) }
+    guard !Task.isCancelled else { return .couldNotLoad }
+
+    let plan = await EmbeddedEventLookup.relayReadPlan(
+      hints: [], authorPublicKey: reference.publicKey, activeRelayURLs: active,
+      modelContainer: nostrData.modelContainer
+    )
+    let tried = Set(knownExternal.map(PublishedRelayListPolicy.normalizedString))
+    let remaining = plan.externalRelayURLs.filter { !tried.contains(PublishedRelayListPolicy.normalizedString($0)) }
+    let outbox = await EmbeddedEventLookup.lookupExactEvent(reference, relays: remaining)
+    if case .found(let wrapper) = outbox { return resolution(for: wrapper) }
+
+    if !active.isEmpty, case .couldNotLoad = configured { return .couldNotLoad }
+    if !knownExternal.isEmpty, case .couldNotLoad = external { return .couldNotLoad }
+    if !remaining.isEmpty, case .couldNotLoad = outbox { return .couldNotLoad }
+    return active.isEmpty && knownExternal.isEmpty && remaining.isEmpty ? .couldNotLoad : .notFound
+  }
+
+  private func wrapperSourceURL() async -> URL? {
+    guard let repostEventID else { return nil }
+    return await NostrEventStore.shared.sourceRelayURL(eventID: repostEventID)
+  }
+
+  private func resolvedOriginal(_ original: Event) -> EventReferenceResolution? {
+    if original.kind == .textNote || original.kind == .custom(1111),
+      let note = NostrRelay.lookedUpItems([original], eventID: original.id).first
+    {
+      nostrData.rememberTextNote(note)
+      return .note(note)
+    }
+    guard let typed = LookupOnlyEvent(event: original) else { return nil }
+    EmbeddedEventLookup.remember(typed)
+    return .lookupOnly(typed)
+  }
+
+  private func resolveLocalAndTrusted(_ context: JobContext) async -> EventReferenceResolution {
+    if let kind = reference.kind, LookupOnlyEventKind.contains(kind) {
+      context.report(.stepStarted("lookup-only event"))
+      switch await lookUpLookupOnlyEvent(allowsExternalRelayReads: false) {
+      case .found(let event): return .lookupOnly(event)
+      case .notFound: return .notFound
+      case .couldNotLoad: return .couldNotLoad
+      }
+    }
+
+    guard reference.kind == nil || reference.kind == 1 || reference.kind == 1111 else { return .notFound }
+    context.report(.stepStarted("note"))
+    let note = await nostrData.lookUpTextNoteOnDeviceAndConnectedRelays(reference: reference)
+    if case .found(let item) = note {
+      guard reference.publicKey == nil || item.pubkey.lowercased() == reference.publicKey?.lowercased()
+      else { return .notFound }
+      return .note(item)
+    }
+    guard !Task.isCancelled else { return .couldNotLoad }
 
     guard reference.kind == nil else {
       if case .notFound = note { return .notFound }
@@ -348,7 +649,7 @@ struct EventReferenceLookupJob: Job {
     }
 
     context.report(.stepStarted("lookup-only event"))
-    switch await lookUpLookupOnlyEvent() {
+    switch await lookUpLookupOnlyEvent(allowsExternalRelayReads: false) {
     case .found(let event):
       return .lookupOnly(event)
     case .notFound:
@@ -359,27 +660,56 @@ struct EventReferenceLookupJob: Job {
     }
   }
 
-  private func lookUpLookupOnlyEvent() async -> LookupResult<LookupOnlyEvent> {
+  private func resolveExternal(_ context: JobContext, plan: RelayReadPlan) async -> EventReferenceResolution? {
+    if let kind = reference.kind, LookupOnlyEventKind.contains(kind) {
+      guard !plan.externalRelayURLs.isEmpty else { return nil }
+      context.report(.stepStarted("lookup-only event"))
+      switch await lookUpLookupOnlyEvent(allowsExternalRelayReads: true) {
+      case .found(let event): return .lookupOnly(event)
+      case .notFound: return .notFound
+      case .couldNotLoad: return .couldNotLoad
+      }
+    }
+
+    guard reference.kind == nil || reference.kind == 1 || reference.kind == 1111 else { return nil }
+    var incomplete = false
+    if reference.publicKey != nil || !reference.relayHints.isEmpty {
+      context.report(.stepStarted("note"))
+      let note = await nostrData.lookUpTextNoteOnExternalRelays(reference: reference)
+      switch note {
+      case .found(let item):
+        guard reference.publicKey == nil || item.pubkey.lowercased() == reference.publicKey?.lowercased()
+        else { return .notFound }
+        return .note(item)
+      case .couldNotLoad:
+        incomplete = true
+      case .notFound:
+        break
+      }
+    }
+    guard !Task.isCancelled else { return .couldNotLoad }
+
+    if reference.kind == nil, !plan.externalRelayURLs.isEmpty {
+      context.report(.stepStarted("lookup-only event"))
+      switch await lookUpLookupOnlyEvent(allowsExternalRelayReads: true) {
+      case .found(let event):
+        return .lookupOnly(event)
+      case .couldNotLoad:
+        incomplete = true
+      case .notFound:
+        break
+      }
+    }
+    return incomplete ? .couldNotLoad : .notFound
+  }
+
+  private func lookUpLookupOnlyEvent(allowsExternalRelayReads: Bool) async -> LookupResult<LookupOnlyEvent> {
     await EmbeddedEventLookup.lookupOnlyEvent(
       for: reference,
       activeRelayURLs: activeRelayURLs,
       modelContainer: nostrData.modelContainer,
       allowsExternalRelayReads: allowsExternalRelayReads
     )
-  }
-
-  /// With External Relay Reads protected and not yet approved, external
-  /// relays that could still hold the event are offered for approval.
-  private func externalRelayApproval() async -> EventReferenceResolution? {
-    guard !allowsExternalRelayReads, !Task.isCancelled else { return nil }
-    let plan = await EmbeddedEventLookup.relayReadPlan(
-      hints: reference.relayHints,
-      authorPublicKey: reference.publicKey,
-      activeRelayURLs: activeRelayURLs,
-      modelContainer: nostrData.modelContainer
-    )
-    guard !plan.externalRelayURLs.isEmpty else { return nil }
-    return .needsExternalRelayApproval(plan.externalRelayURLs)
   }
 
   private var activeRelayURLs: [URL] {

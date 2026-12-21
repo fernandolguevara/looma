@@ -575,28 +575,29 @@ enum PublishedRelayListPolicy {
     var trimmed = address
       .trimmingCharacters(in: .whitespacesAndNewlines)
       .replacingOccurrences(of: " ", with: "")
-      .lowercased()
 
-    if trimmed.hasPrefix("https://") {
+    let inputScheme = trimmed.lowercased()
+    if inputScheme.hasPrefix("https://") {
       trimmed = "wss://" + trimmed.dropFirst("https://".count)
-    } else if trimmed.hasPrefix("http://") || trimmed.hasPrefix("ws://") {
+    } else if inputScheme.hasPrefix("http://") || inputScheme.hasPrefix("ws://") {
       return nil
-    } else if !trimmed.hasPrefix("wss://") {
+    } else if !inputScheme.hasPrefix("wss://") {
       trimmed = "wss://" + trimmed
     }
 
-    guard let url = URL(string: trimmed),
-      url.scheme == "wss",
-      url.host != nil
+    guard var components = URLComponents(string: trimmed),
+      components.scheme?.lowercased() == "wss",
+      let host = components.host, !host.isEmpty
     else {
       return nil
     }
+    components.scheme = "wss"
+    components.host = host.lowercased()
 
-    var normalized = url.absoluteString
-    if url.path == "/" && normalized.hasSuffix("/") {
-      normalized.removeLast()
+    if components.percentEncodedPath == "/", components.query == nil, components.fragment == nil {
+      components.percentEncodedPath = ""
     }
-    return URL(string: normalized)
+    return components.url
   }
 
   static func normalizedRelayURLs(from input: String) -> [URL] {
@@ -633,8 +634,8 @@ enum PublishedRelayListPolicy {
     "\(normalizedString(tag.url))|\(tag.role.rawValue)"
   }
 
-  private static func normalizedString(_ url: URL) -> String {
-    url.absoluteString.lowercased()
+  static func normalizedString(_ url: URL) -> String {
+    normalizedRelayURL(url.absoluteString)?.absoluteString ?? url.absoluteString
   }
 
   private static func contains(_ url: URL, in urls: [URL]) -> Bool {
@@ -1230,7 +1231,7 @@ private final class NostrOneShotRequest: @unchecked Sendable {
   private func handle(_ socketEvent: RelaySocketEvent) {
     guard finishedOutcome == nil else { return }
     switch socketEvent {
-    case .receiveFailed:
+    case .receiveFailed, .closed, .failed:
       finish(.failed)
     case .frame(.text(let text)):
       guard let relayMessage = try? RelayMessage(text: text) else { return }
@@ -1242,7 +1243,7 @@ private final class NostrOneShotRequest: @unchecked Sendable {
           // reaches the event store. Follow lists stay out: the Crew graph
           // reads thousands of them and keeps what it needs itself.
           if ingestReceivedEvents && event.kind.integerValue != 3 {
-            RelayEventIngester.shared.submit(event)
+            RelayEventIngester.shared.submit(event, from: relayURL)
           }
         }
       case .other(let values):
@@ -1254,9 +1255,7 @@ private final class NostrOneShotRequest: @unchecked Sendable {
       case .notice:
         break
       }
-    case .opened, .frame(.binary), .closed, .failed:
-      // Only received frames decide the outcome: a socket that ends also
-      // fails its pending receive, which is handled above.
+    case .opened, .frame(.binary):
       break
     }
   }
@@ -1287,15 +1286,14 @@ struct RelayReadPlan: Equatable, Sendable {
 
   static func classify(trustedRelayURLs: [URL], candidateRelayURLs: [URL]) -> RelayReadPlan {
     let trusted = PublishedRelayListPolicy.uniqueURLs(trustedRelayURLs)
-    let trustedKeys = Set(trusted.map { $0.absoluteString.lowercased() })
+    let trustedKeys = Set(trusted.map(PublishedRelayListPolicy.normalizedString))
     let external = PublishedRelayListPolicy.uniqueURLs(candidateRelayURLs)
-      .filter { !trustedKeys.contains($0.absoluteString.lowercased()) }
+      .filter { !trustedKeys.contains(PublishedRelayListPolicy.normalizedString($0)) }
     return RelayReadPlan(trustedRelayURLs: trusted, externalRelayURLs: external)
   }
 }
 
 enum AuthorOutboxLookup {
-  static let maximumWriteRelays = 4
   private static let requestTimeout: TimeInterval = 8
 
   @MainActor
@@ -1309,19 +1307,16 @@ enum AuthorOutboxLookup {
       modelContainer: modelContainer
     )
     if !stored.isEmpty {
-      return Array(stored.prefix(maximumWriteRelays))
+      return stored
     }
     _ = await PublishedRelayListCoordinator.shared.harvestIfStale(
       publicKey: authorPublicKey,
       discoveryRelayURLs: discoveryRelayURLs,
       modelContainer: modelContainer
     )
-    return Array(
-      PublishedRelayListStore.currentWriteURLs(
-        ownerPublicKey: authorPublicKey,
-        modelContainer: modelContainer
-      )
-      .prefix(maximumWriteRelays)
+    return PublishedRelayListStore.currentWriteURLs(
+      ownerPublicKey: authorPublicKey,
+      modelContainer: modelContainer
     )
   }
 
@@ -1333,7 +1328,7 @@ enum AuthorOutboxLookup {
     discoveryRelayURLs: [URL],
     modelContainer: ModelContainer
   ) async -> RelayReadPlan {
-    var candidates = Array(hintRelayURLs.prefix(maximumWriteRelays))
+    var candidates = hintRelayURLs
     if let authorPublicKey {
       candidates += await writeRelayURLs(
         for: authorPublicKey,
@@ -1377,7 +1372,7 @@ enum AuthorOutboxLookup {
     excludingRelayURLs: [URL],
     modelContainer: ModelContainer
   ) async -> (event: Event?, sourceOutcomes: [SourceOutcome]) {
-    let excluded = Set(excludingRelayURLs.map { $0.absoluteString.lowercased() })
+    let excluded = Set(excludingRelayURLs.map(PublishedRelayListPolicy.normalizedString))
     let plan = await relayReadPlan(
       authorPublicKey: authorPublicKey,
       hintRelayURLs: hintRelayURLs,
@@ -1386,39 +1381,81 @@ enum AuthorOutboxLookup {
       modelContainer: modelContainer
     )
     let relays = plan.externalRelayURLs
-      .filter { !excluded.contains($0.absoluteString.lowercased()) }
-    guard !relays.isEmpty else { return (nil, []) }
-
-    return await withTaskGroup(of: (Event?, SourceOutcome).self) { group in
-      for relayURL in relays {
-        group.addTask {
-          let result = await NostrOneShotQuery.events(
-            matching: EventFilter(ids: [eventID], limit: 1),
-            from: relayURL,
-            timeout: requestTimeout
-          )
-          let event = result.events.first {
-            $0.id == eventID && (authorPublicKey == nil || $0.publicKey == authorPublicKey)
-          }
-          return (event, result.outcome)
-        }
-      }
-      var outcomes: [SourceOutcome] = []
-      for await (event, outcome) in group {
-        outcomes.append(outcome)
-        if let event {
-          group.cancelAll()
-          return (event, outcomes)
-        }
-      }
-      return (nil, outcomes)
-    }
+      .filter { !excluded.contains(PublishedRelayListPolicy.normalizedString($0)) }
+    guard let filter = EmbeddedEventLookup.filterJSON(["ids": [eventID], "limit": 1])
+    else { return (nil, []) }
+    let result = await EmbeddedEventLookup.query(
+      filterJSON: filter,
+      relays: relays,
+      stopsAtFirstEvent: true,
+      timeout: requestTimeout,
+      accepting: { $0.id == eventID && (authorPublicKey == nil || $0.publicKey == authorPublicKey) }
+    )
+    return (result.events.first, result.sourceOutcomes)
   }
 }
 
 struct AuthorOutboxRelayGroup: Equatable, Sendable {
   let relayURL: URL
   let authors: [String]
+}
+
+/// Recent failures are reusable across Crew's one-shot batches. The full URL and
+/// query type both matter: a relay may refuse contact-list reads and still serve posts.
+final class CrewRelayCooldown: @unchecked Sendable {
+  enum Query: Hashable {
+    case posts
+    case followLists
+  }
+
+  static let shared = CrewRelayCooldown()
+  private struct Key: Hashable {
+    let relayURL: URL
+    let query: Query
+  }
+  private let lock = NSLock()
+  private var retryDates: [Key: Date] = [:]
+
+  func canQuery(_ relayURL: URL, for query: Query, now: Date = .now) -> Bool {
+    lock.withLock {
+      let key = Key(relayURL: relayURL, query: query)
+      if let retry = retryDates[key], retry > now { return false }
+      retryDates.removeValue(forKey: key)
+      return true
+    }
+  }
+
+  func record(_ outcome: SourceOutcome, from relayURL: URL, for query: Query, now: Date = .now) {
+    lock.withLock {
+      let key = Key(relayURL: relayURL, query: query)
+      switch outcome {
+      case .answered:
+        retryDates.removeValue(forKey: key)
+      case .failed, .timedOut, .refused:
+        if retryDates.count >= 512, let oldest = retryDates.min(by: { $0.value < $1.value }) {
+          retryDates.removeValue(forKey: oldest.key)
+        }
+        retryDates[key] = now.addingTimeInterval(60)
+      case .deferred, .cancelled:
+        break
+      }
+    }
+  }
+
+  func reset() {
+    lock.withLock { retryDates.removeAll() }
+  }
+
+  func events(
+    matching filter: EventFilter, from relayURL: URL, for query: Query, timeout: TimeInterval
+  ) async -> NostrOneShotResult {
+    guard canQuery(relayURL, for: query) else {
+      return NostrOneShotResult(outcome: .deferred, events: [])
+    }
+    let result = await NostrOneShotQuery.events(matching: filter, from: relayURL, timeout: timeout)
+    record(result.outcome, from: relayURL, for: query)
+    return result
+  }
 }
 
 /// Bounded NIP-65 routing for author-scoped feeds. Global and My Verse keep
@@ -1499,7 +1536,8 @@ enum AuthorOutboxFeed {
     allowsExternalRelayReads: Bool,
     discoveryRelayURLs: [URL],
     excludingRelayURLs: [URL],
-    modelContainer: ModelContainer
+    modelContainer: ModelContainer,
+    onItems: (@MainActor @Sendable ([FeedItem]) -> Void)? = nil
   ) async -> FeedPage<FeedItem> {
     let authors = authors(for: scope, allowsExternalRelayReads: allowsExternalRelayReads)
     guard !authors.isEmpty else {
@@ -1538,80 +1576,108 @@ enum AuthorOutboxFeed {
         modelContainer: modelContainer
       )
     }
+    guard !Task.isCancelled else {
+      return FeedPage(items: [], cursor: nil, exhausted: false, hasUnansweredSources: true)
+    }
     guard !groups.isEmpty else {
       return FeedPage(items: [], cursor: nil, exhausted: true)
     }
 
     let timestamp = until.map(Timestamp.init(date:))
-    let events = await withTaskGroup(of: [Event].self) { group in
+    let useCooldown: Bool
+    if case .crew = scope { useCooldown = until == nil } else { useCooldown = false }
+    let result = await withTaskGroup(of: RelayPageResult.self) { group in
       var pendingGroups = groups.makeIterator()
       for _ in 0..<min(maximumRelayConnections, groups.count) {
         guard let relayGroup = pendingGroups.next() else { break }
         group.addTask {
-          await fetchEvents(
-            for: relayGroup,
-            until: timestamp,
-            limit: limit
+          await fetchItems(
+            for: relayGroup, until: timestamp, limit: limit,
+            includeReplies: scope.includesReplies, useCooldown: useCooldown
           )
         }
       }
 
-      var eventsByID: [String: Event] = [:]
-      while let relayEvents = await group.next() {
-        for event in relayEvents {
-          eventsByID[event.id] = event
+      var itemsByID: [String: FeedItem] = [:]
+      var answered = true
+      while let page = await group.next() {
+        answered = answered && page.answered
+        for item in page.items { itemsByID[item.id] = item }
+        if let onItems {
+          let matching = page.items.filter { scope.textNoteFeedScope.matches($0) }
+          if !matching.isEmpty {
+            onItems(matching)
+          }
         }
-        if let relayGroup = pendingGroups.next() {
+        if !Task.isCancelled, let relayGroup = pendingGroups.next() {
           group.addTask {
-            await fetchEvents(
-              for: relayGroup,
-              until: timestamp,
-              limit: limit
+            await fetchItems(
+              for: relayGroup, until: timestamp, limit: limit,
+              includeReplies: scope.includesReplies, useCooldown: useCooldown
             )
           }
         }
       }
-      return Array(eventsByID.values)
+      return RelayPageResult(items: Array(itemsByID.values), answered: answered && !Task.isCancelled)
     }
 
-    let items = events
-      .compactMap { FeedItem(networkEvent: $0, includeReplies: scope.includesReplies) }
+    let items = result.items
       .filter { scope.textNoteFeedScope.matches($0) }
       .sorted {
         if $0.createdAtTimestamp == $1.createdAtTimestamp { return $0.id < $1.id }
         return $0.createdAtTimestamp > $1.createdAtTimestamp
       }
     let pageItems = Array(items.prefix(limit))
-    let cursor = pageItems.last.map {
+    let cursor = result.answered ? pageItems.last.map {
       FeedCursor(until: max(0, $0.createdAtTimestamp - 1))
-    }
-    return FeedPage(items: pageItems, cursor: cursor, exhausted: items.isEmpty)
+    } : nil
+    return FeedPage(
+      items: pageItems, cursor: cursor, exhausted: result.answered && items.isEmpty,
+      hasUnansweredSources: !result.answered
+    )
   }
 
-  private static func fetchEvents(
+  private struct RelayPageResult: Sendable {
+    let items: [FeedItem]
+    let answered: Bool
+  }
+
+  private static func fetchItems(
     for relayGroup: AuthorOutboxRelayGroup,
     until timestamp: Timestamp?,
-    limit: Int
-  ) async -> [Event] {
-    var eventsByID: [String: Event] = [:]
+    limit: Int,
+    includeReplies: Bool,
+    useCooldown: Bool
+  ) async -> RelayPageResult {
+    var itemsByID: [String: FeedItem] = [:]
+    var answered = true
     for authors in authorChunks(relayGroup.authors) {
-      guard !Task.isCancelled else { break }
-      let result = await NostrOneShotQuery.events(
-        matching: EventFilter(
-          authors: authors,
-          eventKinds: [.textNote, .custom(6)],
-          until: timestamp,
-          limit: limit
-        ),
-        from: relayGroup.relayURL,
-        timeout: requestTimeout
+      if Task.isCancelled {
+        answered = false
+        break
+      }
+      let filter = EventFilter(
+        authors: authors,
+        eventKinds: includeReplies ? TextNoteFeedPolicy.eventKinds : TextNoteFeedPolicy.homeEventKinds,
+        until: timestamp,
+        limit: limit
       )
+      let result = if useCooldown {
+        await CrewRelayCooldown.shared.events(
+          matching: filter, from: relayGroup.relayURL, for: .posts, timeout: requestTimeout
+        )
+      } else {
+        await NostrOneShotQuery.events(matching: filter, from: relayGroup.relayURL, timeout: requestTimeout)
+      }
+      answered = answered && result.didComplete
       let expectedAuthors = Set(authors)
       for event in result.events where expectedAuthors.contains(event.publicKey.lowercased()) {
-        eventsByID[event.id] = event
+        if let item = FeedItem(networkEvent: event, includeReplies: includeReplies) {
+          itemsByID[item.id] = item
+        }
       }
     }
-    return Array(eventsByID.values)
+    return RelayPageResult(items: Array(itemsByID.values), answered: answered)
   }
 
   @MainActor
