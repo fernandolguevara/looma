@@ -1,6 +1,7 @@
 import AVFoundation
 import GRDB
 import NostrKit
+import SwiftData
 import SwiftUI
 import XCTest
 
@@ -1400,6 +1401,40 @@ final class EmbeddedEventTests: XCTestCase {
       XCTAssertEqual(String(visible.characters), original.content)
     }
     XCTAssertNil(cache.rendered(for: pendingModel).contentFormatted)
+  }
+
+  @MainActor
+  func testRepostSupplementsIncludeBothProfilesAndRefreshWhenTheOriginalArrives() throws {
+    let schema = Schema([RUserProfile.self, RZapReceipt.self])
+    let container = try ModelContainer(
+      for: schema, configurations: [ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)]
+    )
+    let context = ModelContext(container)
+    context.insert(RUserProfile(publicKey: alice, name: "Original author", picture: "https://example.com/author.png"))
+    context.insert(RUserProfile(publicKey: bob, name: "Reposter", picture: "https://example.com/reposter.png"))
+    context.insert(RUserProfile(publicKey: carol, name: "Mentioned person"))
+    try context.save()
+
+    let original = try XCTUnwrap(FeedItem(networkEvent: event(
+      kind: 1, publicKey: alice, content: "Hello nostr:\(try XCTUnwrap(bech32_pubkey(carol)))"
+    )))
+    let repost = try event(id: String(repeating: "b", count: 64), kind: 6, publicKey: bob,
+      tags: [["e", original.id], ["p", alice]])
+    let pending = try XCTUnwrap(FeedItem(networkEvent: repost))
+    let resolved = try XCTUnwrap(pending.resolvingRepost(with: original))
+
+    let store = FeedEventSupplementStore(managesVisibleZapReceiptTargets: false)
+    store.configure(modelContainer: container, nostrData: .shared)
+    store.update(items: [pending], selectedPublicKeyHex: nil)
+    let pendingSupplement = try XCTUnwrap(store.supplement(for: pending))
+    XCTAssertEqual(pendingSupplement.authorProfile?.name, "Original author")
+    XCTAssertEqual(pendingSupplement.authorProfile?.avatarURL?.absoluteString, "https://example.com/author.png")
+    XCTAssertEqual(pendingSupplement.reposterProfile?.name, "Reposter")
+    XCTAssertEqual(pendingSupplement.reposterProfile?.avatarURL?.absoluteString, "https://example.com/reposter.png")
+    XCTAssertTrue(pendingSupplement.mentionProfileNames.isEmpty)
+
+    store.update(items: [resolved], selectedPublicKeyHex: nil)
+    XCTAssertEqual(store.supplement(for: resolved)?.mentionProfileNames[carol], "Mentioned person")
   }
 
   @MainActor

@@ -5868,6 +5868,29 @@ struct RepostDetailView: View {
   }
 }
 
+/// A standalone repost uses the same profiles and engagement as a feed row,
+/// with its own supplement store so it does not change the feed's visible targets.
+private struct RepostReferenceCard: View {
+  let item: FeedItem
+
+  @EnvironmentObject private var nostrData: NostrData
+  @EnvironmentObject private var keyManager: KeyManager
+  @StateObject private var supplementStore = FeedEventSupplementStore(managesVisibleZapReceiptTargets: false)
+
+  var body: some View {
+    FeedEventView(feedItem: item, supplement: supplementStore.supplement(for: item))
+      .task(id: item) {
+        supplementStore.configure(modelContainer: nostrData.modelContainer, nostrData: nostrData)
+        supplementStore.update(
+          items: [item],
+          selectedPublicKeyHex: keyManager.selectedPublicKeyHex,
+          allowsExternalRelayReads: !keyManager.requiresAuthenticationForExternalRelayReads
+        )
+        nostrData.requestZapReceipts(forEventID: item.eventId)
+      }
+  }
+}
+
 struct EventReferenceStatus: View {
   let title: String
   let systemImage: String
@@ -6136,7 +6159,7 @@ private struct EventReferenceCard: View {
         if shouldHide(preview.item) {
           statusLabel(configuration.unavailableTitle, systemImage: "eye.slash")
         } else if configuration.role == .repost {
-          FeedEventView(feedItem: preview.item, supplement: nil)
+          RepostReferenceCard(item: preview.item)
         } else if preview.item.unresolvedRepostReference != nil {
           NavigationLink("Open Repost", value: AppNavigation.Route.event(reference: reference))
             .buttonStyle(.inlineAction)
@@ -6267,6 +6290,7 @@ private struct EventReferenceCard: View {
     // Refresh the author without collapsing the already measured content.
     switch phase {
     case .resolved(let preview):
+      guard configuration.role != .repost else { return }
       applyStoredQuotedProfiles(for: preview.item)
       requestQuotedNoteProfilesIfNeeded(for: preview.item)
       return
@@ -6337,6 +6361,7 @@ private struct EventReferenceCard: View {
   }
 
   private var resolvedProfileObserverTaskID: String {
+    guard configuration.role != .repost else { return "complete" }
     switch phase {
     case .resolved(let preview) where hasMissingQuotedProfileMetadata(for: preview.item):
       return "resolved:\(preview.item.eventId):\(preview.profile?.name ?? ""):\(preview.mentionProfileNames.count)"
@@ -6358,6 +6383,7 @@ private struct EventReferenceCard: View {
 
   @MainActor
   private func observePersistedProfilesWhileMissingMetadata() async {
+    guard configuration.role != .repost else { return }
     let resolvedItem: FeedItem?
     let resolvedLookupKey: String?
     switch phase {
@@ -6481,7 +6507,9 @@ private struct EventReferenceCard: View {
   private func applyResolvedOriginal(_ item: FeedItem) {
     phase = .resolved(resolvedPreviewModel(for: item))
     configuration.onResolvedOriginal?(item)
-    requestQuotedNoteProfilesIfNeeded(for: item)
+    if configuration.role != .repost {
+      requestQuotedNoteProfilesIfNeeded(for: item)
+    }
   }
 
   @MainActor
@@ -6574,6 +6602,9 @@ private struct EventReferenceCard: View {
   }
 
   private func resolvedPreviewModel(for item: FeedItem) -> EventReferencePreviewModel {
+    if configuration.role == .repost {
+      return EventReferencePreviewModel(item: item, profile: nil)
+    }
     let authorKey = item.pubkey.lowercased()
     let mentionKeys = Array(NostrInlineText.profileMentionPublicKeys(in: item.content).prefix(8))
     let stored = storedProfilesByPublicKey(for: [authorKey] + mentionKeys)

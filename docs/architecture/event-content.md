@@ -198,10 +198,12 @@ requested when referenced.
   repost actions target the wrapper id. The Original Post submenu opens or
   copies the reference and offers the original's remaining actions when it
   is loaded. Likes, comments, reposts, sharing and their counters belong to
-  the original. A feed quote keeps its card, action row and counters
-  alongside the quoting post's. The quote's overflow menu belongs to the
-  quoting post. Composer, message and search previews keep their compact
-  controls.
+  the original. A repost opened by its own link uses the feed's supplement
+  store to hydrate the original author and reposter and read engagement for
+  the original, with its own receipt target. A feed quote keeps its card,
+  action row and counters alongside the quoting post's. The quote's overflow
+  menu belongs to the quoting post. Composer, message and search previews keep
+  their compact controls.
 - Global and My Verse offer a native avatar menu for authors the selected
   account does not follow. Its actions are Follow and Visit profile. The
   author name and npub open the author's profile, and the repost attribution
