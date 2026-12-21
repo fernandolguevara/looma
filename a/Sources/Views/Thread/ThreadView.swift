@@ -219,6 +219,9 @@ struct ThreadView: View {
       if activeRelayURLs.isEmpty {
         return .noRelays
       }
+      if let errorMessage = controller.errorMessage {
+        return .failed(errorMessage)
+      }
       return controller.hasReachedReplyEnd ? .noReplies : .noRepliesFound
     }
     if controller.isLoadingOlderReplies {

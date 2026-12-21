@@ -117,6 +117,7 @@ extension NostrEventReference {
 struct ThreadTarget: Hashable, Sendable, Identifiable {
   let focused: ThreadReference
   let root: ThreadReference
+  let parent: ThreadReference?
   let commentProtocol: CommentProtocolKind
   let participantPublicKeys: Set<String>
 
@@ -127,12 +128,14 @@ struct ThreadTarget: Hashable, Sendable, Identifiable {
   init(
     focused: ThreadReference,
     root: ThreadReference? = nil,
+    parent: ThreadReference? = nil,
     commentProtocol: CommentProtocolKind? = nil,
     participantPublicKeys: Set<String> = []
   ) {
     let resolvedRoot = root ?? focused
     self.focused = focused
     self.root = resolvedRoot
+    self.parent = parent
     self.commentProtocol = commentProtocol ?? resolvedRoot.commentProtocol
     self.participantPublicKeys = participantPublicKeys
   }
@@ -141,6 +144,7 @@ struct ThreadTarget: Hashable, Sendable, Identifiable {
     self.init(
       focused: item.reference,
       root: item.root,
+      parent: item.parent,
       commentProtocol: item.commentProtocol,
       participantPublicKeys: item.participantPublicKeys
     )
@@ -183,6 +187,7 @@ enum ThreadPublishRelayResolver {
 
 struct ThreadCursor: Hashable, Sendable {
   let until: Int64
+  var relayLimit: Int? = nil
 
   var date: Date {
     Date(timeIntervalSince1970: TimeInterval(until))
@@ -193,6 +198,7 @@ struct ThreadPage<Item: Sendable>: Sendable {
   let items: [Item]
   let cursor: ThreadCursor?
   let exhausted: Bool
+  var isIncomplete = false
 }
 
 struct ThreadItem: Identifiable, Hashable, Sendable {
@@ -685,7 +691,8 @@ struct NIP10ThreadStrategy: ThreadProtocolStrategy {
     // Legacy text replies can point at non-text events. Their e tags do not
     // carry kinds, so use a matching reference from the known conversation.
     let knownReference = context.flatMap { target in
-      [target.focused, target.root].first { $0.canonicalKey == "e:\(eventID)" }
+      [target.focused, target.root, target.parent].compactMap { $0 }
+        .first { $0.canonicalKey == "e:\(eventID)" }
     }
     let relayHints = (relayHint.isEmpty ? [] : [relayHint]) + (knownReference?.relayHints ?? [])
     return .event(
@@ -943,6 +950,12 @@ struct ThreadProcessedRelayPage {
   let directItems: [ThreadItem]
   let nextCursor: ThreadCursor?
   let rawExhausted: Bool
+  let isIncomplete: Bool
+}
+
+struct ThreadRelayPage {
+  let events: [Event]
+  let outcome: SourceOutcome
 }
 
 final class NostrThreadRepository: ThreadRepositoryProtocol {
@@ -950,6 +963,7 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
   private let nostrData: NostrData
   private(set) var allowsExternalRelayReads: Bool
   private let rawPageSize = 40
+  private static let maximumRawPageSize = 320
   private let maximumScansPerPage = 3
 
   init(nostrData: NostrData, allowsExternalRelayReads: Bool) {
@@ -1064,9 +1078,9 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
           completion: relayCompletion
         )
       }
-    ) { [weak self] events, _ in
+    ) { [weak self] (pages: [[Event]]) in
       guard let self else { return }
-      let item = events
+      let item = pages.joined()
         .first(where: { $0.id == eventID })
         .flatMap { ThreadItem(event: $0, context: target) }
       if let item {
@@ -1151,7 +1165,7 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
         query = try strategy.replyQuery(
           for: target,
           cursor: state.cursor,
-          limit: rawPageSize
+          limit: state.cursor?.relayLimit ?? rawPageSize
         )
       } catch {
         completion(.failure(error))
@@ -1162,22 +1176,22 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
         subscribe: { relay, relayCompletion in
           relay.subscribeThreadPage(query: query, completion: relayCompletion)
         }
-      ) { [weak self] events, relayCounts in
+      ) { [weak self] pages in
         guard let self, !state.cancelled else { return }
 
         state.scanCount += 1
         let processed = Self.processRelayPage(
-          events: events,
-          relayCounts: relayCounts,
+          relayPages: pages,
           target: target,
           cursor: state.cursor,
           limit: limit,
-          rawPageSize: self.rawPageSize
+          rawPageSize: query.limit
         )
         self.persist(processed.parsedItems)
 
         if processed.directItems.isEmpty,
           !processed.rawExhausted,
+          !processed.isIncomplete,
           state.scanCount < self.maximumScansPerPage,
           processed.nextCursor != state.cursor
         {
@@ -1189,7 +1203,8 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
         let page = ThreadPage(
           items: processed.directItems.sorted(by: Self.oldestItemFirst),
           cursor: processed.nextCursor,
-          exhausted: processed.rawExhausted
+          exhausted: processed.rawExhausted,
+          isIncomplete: processed.isIncomplete
         )
         completion(.success(page))
       }
@@ -1207,38 +1222,65 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
   }
 
   static func processRelayPage(
-    events: [Event],
-    relayCounts: [Int],
+    relayPages: [ThreadRelayPage],
     target: ThreadTarget,
     cursor: ThreadCursor?,
     limit: Int,
     rawPageSize: Int
   ) -> ThreadProcessedRelayPage {
     let strategy = ThreadProtocolStrategies.strategy(for: target)
-    let uniqueEvents = events.uniqued(by: \.id).sorted(by: newestEventFirst)
-    let parsedItems = uniqueEvents.compactMap { ThreadItem(event: $0, context: target) }
+    let uniqueEvents = relayPages.flatMap(\.events).uniqued(by: \.id).sorted(by: newestEventFirst)
+    let parsedByID = Dictionary(uniqueKeysWithValues: uniqueEvents.compactMap { event in
+      ThreadItem(event: event, context: target).map { (event.id, $0) }
+    })
+    let parsedItems = uniqueEvents.compactMap { parsedByID[$0.id] }
+    let hasUnansweredSources = relayPages.contains { $0.outcome != .answered }
+
+    // A full relay page may end halfway through a second. Use the newest
+    // such boundary across relays so no source's unseen events are skipped.
+    let boundary = relayPages.filter { $0.events.count >= rawPageSize }.compactMap { page in
+      page.events.map { Int64($0.createdAt.timestamp) }.min()
+    }.max()
     var directItems: [ThreadItem] = []
     var consumedTimestamp: Int64?
-    var consumedCount = 0
+    var didReachPageSize = false
 
     for event in uniqueEvents {
-      consumedCount += 1
-      consumedTimestamp = Int64(event.createdAt.timestamp)
-      guard let item = ThreadItem(event: event, context: target) else { continue }
+      let timestamp = Int64(event.createdAt.timestamp)
+      if let boundary, timestamp <= boundary { break }
+      if didReachPageSize, consumedTimestamp != timestamp {
+        return ThreadProcessedRelayPage(
+          parsedItems: parsedItems, directItems: directItems,
+          nextCursor: hasUnansweredSources ? cursor : ThreadCursor(until: timestamp),
+          rawExhausted: false, isIncomplete: hasUnansweredSources
+        )
+      }
+      consumedTimestamp = timestamp
+      guard let item = parsedByID[event.id] else { continue }
       guard strategy.isDirectChild(item, of: target) else { continue }
 
       directItems.append(item)
-      if directItems.count == max(1, limit) {
-        break
-      }
+      didReachPageSize = directItems.count >= max(1, limit)
     }
 
-    let nextCursor = consumedTimestamp.map { ThreadCursor(until: max(0, $0 - 1)) } ?? cursor
+    var nextCursor: ThreadCursor?
+    var incomplete = hasUnansweredSources
+    if let boundary {
+      // The first revisit keeps the normal limit. If it fills up at the
+      // same second again, widen the bounded request before moving past it.
+      let needsWiderPage = boundary == cursor?.until
+      incomplete = incomplete || (needsWiderPage && rawPageSize >= maximumRawPageSize)
+      nextCursor = ThreadCursor(
+        until: boundary,
+        relayLimit: needsWiderPage ? min(rawPageSize * 2, maximumRawPageSize) : nil
+      )
+    }
     return ThreadProcessedRelayPage(
       parsedItems: parsedItems,
       directItems: directItems,
-      nextCursor: nextCursor,
-      rawExhausted: consumedCount == uniqueEvents.count && relayCounts.allSatisfy { $0 < rawPageSize }
+      nextCursor: incomplete ? cursor : nextCursor,
+      rawExhausted: !incomplete && boundary == nil,
+      isIncomplete: incomplete
     )
   }
 
@@ -1260,40 +1302,36 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
     }
   }
 
-  private func aggregateRelayEvents(
-    subscribe: @escaping (NostrRelay, @escaping ([Event]) -> Void) -> String,
-    completion: @escaping ([Event], [Int]) -> Void
+  private func aggregateRelayEvents<Page>(
+    subscribe: @escaping (NostrRelay, @escaping (Page) -> Void) -> String,
+    completion: @escaping ([Page]) -> Void
   ) -> ThreadRequest {
     guard nostrData.isNetworkEnabled else {
-      completion([], [])
+      completion([])
       return ThreadRequest()
     }
 
     nostrData.bootstrapConfiguredRelays()
     let relays = nostrData.nostrRelays.filter { $0.connected || $0.isConnecting }
     guard !relays.isEmpty else {
-      completion([], [])
+      completion([])
       return ThreadRequest()
     }
 
-    let state = ThreadRelayAggregationState(expectedCount: relays.count)
+    let state = ThreadRelayAggregationState<Page>(expectedCount: relays.count)
     for relay in relays {
-      let subscriptionID = subscribe(relay) { events in
+      let subscriptionID = subscribe(relay) { page in
         state.lock.lock()
         guard !state.cancelled else {
           state.lock.unlock()
           return
         }
-        state.events.append(contentsOf: events)
-        state.relayCounts.append(events.count)
-        state.completedCount += 1
-        let isComplete = state.completedCount == state.expectedCount
-        let mergedEvents = state.events
-        let relayCounts = state.relayCounts
+        state.pages.append(page)
+        let pages = state.pages
         state.lock.unlock()
 
-        if isComplete {
-          completion(mergedEvents, relayCounts)
+        if pages.count == state.expectedCount {
+          completion(pages)
         }
       }
       state.requests.append((relay, subscriptionID))
@@ -1341,12 +1379,10 @@ private final class ThreadScanState {
   }
 }
 
-private final class ThreadRelayAggregationState {
+private final class ThreadRelayAggregationState<Page> {
   let lock = NSLock()
   let expectedCount: Int
-  var completedCount = 0
-  var events: [Event] = []
-  var relayCounts: [Int] = []
+  var pages: [Page] = []
   var requests: [(NostrRelay, String)] = []
   var cancelled = false
 
@@ -1571,9 +1607,7 @@ final class ThreadController: ObservableObject {
   private func consumeInitial(_ result: Result<ThreadPage<ThreadItem>, Error>) {
     switch result {
     case .success(let page):
-      cursor = page.cursor ?? cursor
-      didReachReplyRepositoryEnd = page.exhausted
-
+      updateReplyPagination(page)
       appendInitial(page.items)
       updateReplyEndState()
       refreshReplySummaries()
@@ -1585,13 +1619,21 @@ final class ThreadController: ObservableObject {
   private func consumeOlder(_ result: Result<ThreadPage<ThreadItem>, Error>) {
     switch result {
     case .success(let page):
-      cursor = page.cursor ?? cursor
-      didReachReplyRepositoryEnd = page.exhausted
+      updateReplyPagination(page)
+      if let tail = directReplies.last {
+        appendInitial(page.items.filter { !Self.belongsAfterReplyTail($0, tail) })
+      }
       prepareOlderReplies(page.items)
       presentBufferedReplies()
     case .failure(let error):
       errorMessage = error.localizedDescription
     }
+  }
+
+  private func updateReplyPagination(_ page: ThreadPage<ThreadItem>) {
+    cursor = page.cursor ?? cursor
+    didReachReplyRepositoryEnd = page.exhausted
+    if page.isIncomplete { errorMessage = "Couldn’t finish loading replies." }
   }
 
   private func appendInitial(_ items: [ThreadItem]) {

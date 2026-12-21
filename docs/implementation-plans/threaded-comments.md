@@ -132,7 +132,8 @@ NIP-22 pages and cached reply counts include both text and voice replies.
 For interoperability, a thread rooted at a regular event ID also reads legacy
 kind `1` replies that other clients published against non-text events. Match
 the root and immediate parent by ID, retain the signed kind `1` event and tags,
-and use the known thread references for navigating back to the typed root.
+and carry the known typed parent and root into the pushed reply screen so
+reopening a reply can still find a kind `1111` or `1244` parent by its real kind.
 New comments on the non-text root still publish kind `1111`. A reply to a
 legacy kind `1` note uses NIP-10 with the existing root and immediate parent IDs.
 
@@ -257,10 +258,17 @@ Important: `#e` only means that the event references the ID somewhere. For a roo
 
 ### Pagination behavior
 
-- Visible page size: 10 direct replies.
-- Raw relay batch: up to 40 events per relay request.
+- Visible page size: 10 direct replies. The repository can return a complete
+  boundary second together, and the controller buffers older rows in pages.
+- Raw relay batch: 40 events per relay request. A full page stuck on the same
+  second can widen the request up to 320 events.
 - Deduplicate by event ID across relays before classifying relationships.
-- Advance the cursor using the oldest raw event, not the oldest accepted direct child.
+- Keep the next `until` inclusive. A full relay page can end partway through
+  a second, so defer that second and everything older until every queried
+  relay has covered it. Requery from the newest full-page boundary across
+  the sources, including when another relay's response reaches farther back.
+- An interrupted query can display replies already received while keeping the
+  same cursor for retry. A full page at the wider limit also stays pending.
 - If a raw page contains descendants but no direct children, continue scanning within a bounded request budget instead of declaring the thread exhausted.
 - Mark `exhausted` only when the raw relay page is exhausted/empty, not when the filtered direct-child page is empty.
 - Permit one in-flight older-page request per controller.

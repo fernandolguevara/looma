@@ -1422,7 +1422,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     let subscriptionID: String
     let query: ThreadRelayQuery
     var receivedEvents: [Event]
-    let completion: ([Event]) -> Void
+    let completion: (ThreadRelayPage) -> Void
   }
 
   private struct ThreadEventLookupSub {
@@ -1553,7 +1553,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
   @discardableResult
   func subscribeThreadPage(
     query: ThreadRelayQuery,
-    completion: @escaping ([Event]) -> Void
+    completion: @escaping (ThreadRelayPage) -> Void
   ) -> String {
     let subscriptionID = UUID().uuidString
     let sub = ThreadPageSub(
@@ -1606,7 +1606,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     if let index = threadPageSubs.firstIndex(where: { $0.subscriptionID == subscriptionID }) {
       let sub = threadPageSubs.remove(at: index)
       unsubscribe(subscriptionID: subscriptionID)
-      sub.completion([])
+      sub.completion(ThreadRelayPage(events: [], outcome: .cancelled))
       return
     }
 
@@ -1627,7 +1627,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
 
     for sub in pageSubs {
       unsubscribe(subscriptionID: sub.subscriptionID)
-      sub.completion([])
+      sub.completion(ThreadRelayPage(events: [], outcome: .cancelled))
     }
     for sub in lookupSubs {
       unsubscribe(subscriptionID: sub.subscription.id)
@@ -1646,7 +1646,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
 
   private func scheduleThreadPageTimeout(subscriptionID: String) {
     DispatchQueue.main.asyncAfter(deadline: .now() + Self.threadPageTimeout) { [weak self] in
-      self?.completeThreadPage(subscriptionID: subscriptionID, reason: "timeout")
+      self?.completeThreadPage(subscriptionID: subscriptionID, outcome: .timedOut)
     }
   }
 
@@ -1676,7 +1676,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     }
   }
 
-  private func completeThreadPage(subscriptionID: String, reason: String) {
+  private func completeThreadPage(subscriptionID: String, outcome: SourceOutcome) {
     guard let index = threadPageSubs.firstIndex(where: { $0.subscriptionID == subscriptionID })
     else { return }
 
@@ -1684,9 +1684,9 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     unsubscribe(subscriptionID: subscriptionID)
     let events = sub.receivedEvents.sorted(by: Self.newestEventFirst)
     logRelay(
-      "PAGE-END purpose=thread-replies reason=\(reason) sub=\(subscriptionID) raw=\(events.count)"
+      "PAGE-END purpose=thread-replies reason=\(outcome.rawValue) sub=\(subscriptionID) raw=\(events.count)"
     )
-    sub.completion(events)
+    sub.completion(ThreadRelayPage(events: events, outcome: outcome))
   }
 
   private func completeThreadEventLookup(subscriptionID: String, reason: String) {
@@ -2405,7 +2405,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     pendingEventLookups.forEach {
       $0.completion(RelayEventLookupPage(items: [], outcome: .failed))
     }
-    pendingThreadPages.forEach { $0.completion([]) }
+    pendingThreadPages.forEach { $0.completion(ThreadRelayPage(events: $0.receivedEvents, outcome: .failed)) }
     pendingThreadLookups.forEach { $0.completion([]) }
     pendingProfileSearches.forEach { $0.completion([]) }
     pendingMuteLists.forEach {
@@ -3233,7 +3233,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
             self.completeEventLookup(withId: subscriptionId, outcome: .refused)
           }
           if self.threadPageSubs.contains(where: { $0.subscriptionID == subscriptionId }) {
-            self.completeThreadPage(subscriptionID: subscriptionId, reason: "closed")
+            self.completeThreadPage(subscriptionID: subscriptionId, outcome: .refused)
           }
           if self.threadEventLookupSubs.contains(where: { $0.subscription.id == subscriptionId }) {
             self.completeThreadEventLookup(subscriptionID: subscriptionId, reason: "closed")
@@ -3312,7 +3312,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
 
           // MARK: - Handle thread pages and focused-event lookups
           if self.threadPageSubs.contains(where: { $0.subscriptionID == subscriptionId }) {
-            self.completeThreadPage(subscriptionID: subscriptionId, reason: "eose")
+            self.completeThreadPage(subscriptionID: subscriptionId, outcome: .answered)
           }
           if self.threadEventLookupSubs.contains(where: {
             $0.subscription.id == subscriptionId
