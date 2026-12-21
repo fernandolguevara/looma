@@ -664,4 +664,98 @@ struct ContentSafetyTests {
 
     #expect(mutedPublicKeys == ["public-block"])
   }
+
+  @Test func accountScopedPreferencesStayIsolatedPerPublicKey() throws {
+    let suite = "ContentSafetyTests.\(UUID().uuidString)"
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+
+    let accountA = String(repeating: "a", count: 64)
+    let accountB = String(repeating: "b", count: 64)
+
+    let coordinator = Coordinator(defaults: defaults)
+    coordinator.activate(publicKey: accountA)
+    coordinator.setAccentColor(Coordinator.AccentColorOption.purple.rawValue)
+    coordinator.blurredImages = false
+    coordinator.autoplayVideos = false
+    coordinator.setAttachmentLoadingMode(Coordinator.AttachmentLoadingMode.askFirst.rawValue)
+    coordinator.hideGeneralContentWarnings = false
+    coordinator.setNotifyMeAbout(Coordinator.NotificationScope.conversations.rawValue)
+    coordinator.playNotificationSounds = true
+
+    coordinator.activate(publicKey: accountB)
+    #expect(coordinator.selectedAccentColor == .blue)
+    #expect(coordinator.blurredImages)
+    #expect(coordinator.autoplayVideos)
+    #expect(coordinator.selectedAttachmentLoadingMode == .automatically)
+    #expect(coordinator.hideGeneralContentWarnings)
+    #expect(coordinator.selectedNotificationScope == .all)
+    #expect(!coordinator.playNotificationSounds)
+
+    coordinator.setAccentColor(Coordinator.AccentColorOption.orange.rawValue)
+    coordinator.activate(publicKey: accountA.uppercased())
+    #expect(coordinator.selectedAccentColor == .purple)
+    #expect(!coordinator.blurredImages)
+    #expect(!coordinator.autoplayVideos)
+    #expect(coordinator.selectedAttachmentLoadingMode == .askFirst)
+    #expect(!coordinator.hideGeneralContentWarnings)
+    #expect(coordinator.selectedNotificationScope == .conversations)
+    #expect(coordinator.playNotificationSounds)
+
+    let reloaded = Coordinator(defaults: defaults)
+    reloaded.activate(publicKey: accountB)
+    #expect(reloaded.selectedAccentColor == .orange)
+  }
+
+  @MainActor
+  @Test func foregroundActivityNotificationsFilterBySelectedScope() {
+    let target = String(repeating: "a", count: 64)
+    let actor = String(repeating: "b", count: 64)
+    let now = Date().addingTimeInterval(5)
+
+    let reactionItem = ActivityItem(
+      id: "reaction-1",
+      kind: .reaction,
+      actorPublicKey: actor,
+      targetPublicKey: target,
+      actorProfile: nil,
+      createdAt: now,
+      context: "",
+      detail: nil,
+      relatedEventID: "event-1",
+      relatedEventKind: 1,
+      route: .profile(publicKey: actor)
+    )
+    let mentionItem = ActivityItem(
+      id: "mention-1",
+      kind: .mention,
+      actorPublicKey: actor,
+      targetPublicKey: target,
+      actorProfile: nil,
+      createdAt: now.addingTimeInterval(1),
+      context: "Hello",
+      detail: nil,
+      relatedEventID: "event-2",
+      relatedEventKind: 1,
+      route: .profile(publicKey: actor)
+    )
+
+    let center = ForegroundActivityNotificationCenter()
+    center.activate(publicKey: target)
+    center.setPreferences(
+      allowedKinds: Coordinator.NotificationScope.conversations.allowedActivityKinds,
+      playsSound: false
+    )
+    center.receive([reactionItem])
+    #expect(center.currentItem == nil)
+
+    center.receive([mentionItem])
+    #expect(center.currentItem?.id == "mention-1")
+
+    center.setPreferences(
+      allowedKinds: Coordinator.NotificationScope.off.allowedActivityKinds,
+      playsSound: true
+    )
+    #expect(center.currentItem == nil)
+  }
 }

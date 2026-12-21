@@ -99,6 +99,145 @@ final class NostrEventStoreTests: XCTestCase {
     XCTAssertEqual(returned, [], "A deleted event does not come back")
   }
 
+  func testExpiredEventsStayOutOfTheFeedAndOrdinaryLookups() async throws {
+    let store = try store()
+    let note = try event(alice, kind: 1, tags: [EventTag(id: "expiration", otherInformation: "200")],
+                         content: "temporary", at: 100)
+    let reference = NostrEventReference(id: note.id, kind: 1, publicKey: note.publicKey)
+    try await store.insert([note])
+    XCTAssertNil(FeedItem(networkEvent: note))
+    XCTAssertNil(store.eventNow(id: note.id))
+    let cached = try await store.events(matching: StoreFilter(ids: [note.id]))
+    let expired = await store.isExpired(reference)
+    let mismatchedAuthor = await store.isExpired(NostrEventReference(
+      id: note.id, kind: 1, publicKey: String(repeating: "a", count: 64)
+    ))
+    let evidence = try await store.moderationEvidence(for: reference)
+    XCTAssertTrue(cached.isEmpty)
+    XCTAssertTrue(expired)
+    XCTAssertFalse(mismatchedAuthor)
+    XCTAssertEqual(evidence?.id, note.id)
+    let relay = try XCTUnwrap(URL(string: "wss://relay.example"))
+    XCTAssertThrowsError(try NIP18.sourcedRepost(of: reference, original: note, relayURL: relay))
+  }
+
+  func testRepostInheritsTheOriginalExpiration() throws {
+    let deadline = String(Int(Date().timeIntervalSince1970) + 3_600)
+    let note = try event(alice, kind: 1, tags: [EventTag(id: "expiration", otherInformation: deadline)],
+                         content: "temporary", at: 100)
+    let draft = try NIP18.sourcedRepost(
+      of: NostrEventReference(id: note.id, kind: 1, publicKey: note.publicKey),
+      original: note, relayURL: XCTUnwrap(URL(string: "wss://relay.example"))
+    )
+    XCTAssertEqual(draft.tags.first { $0.id == "expiration" }?.otherInformation, [deadline])
+  }
+
+  func testLargestExpirationTimestampSurvivesStorageAndReposting() async throws {
+    let store = try store()
+    let deadline = String(Int64.max)
+    let note = try event(alice, kind: 1, tags: [EventTag(id: "expiration", otherInformation: deadline)],
+                         content: "long-lived", at: 100)
+    try await store.insert([note])
+    XCTAssertEqual(store.eventNow(id: note.id)?.id, note.id)
+    let draft = try NIP18.sourcedRepost(
+      of: NostrEventReference(id: note.id, kind: 1, publicKey: note.publicKey),
+      original: note, relayURL: XCTUnwrap(URL(string: "wss://relay.example"))
+    )
+    XCTAssertEqual(draft.tags.first { $0.id == "expiration" }?.otherInformation, [deadline])
+  }
+
+  func testModerationEvidenceUsesTheStoredSignedEventAndMatchesBothIDAndAuthor() async throws {
+    let store = try store()
+    let note = try event(alice, kind: 1, content: "reported note", at: 100)
+    let other = try event(bob, kind: 1, content: "different post", at: 100)
+    try await store.insert([note, other])
+    let reference = NostrEventReference(id: note.id, publicKey: note.publicKey)
+    let evidence = try await store.moderationEvidence(for: reference)
+    let wrongAuthor = try await store.moderationEvidence(for: NostrEventReference(id: note.id, publicKey: other.publicKey))
+    let noAuthor = try await store.moderationEvidence(for: NostrEventReference(id: note.id))
+    XCTAssertEqual(evidence?.id, note.id)
+    XCTAssertEqual(evidence?.signature, note.signature)
+    XCTAssertNil(wrongAuthor)
+    XCTAssertNil(noAuthor)
+  }
+
+  func testDeletionKeepsPendingRelaysAndIncludesLatePublicationAcknowledgements() async throws {
+    let store = try store()
+    let note = try event(alice, kind: 1, content: "own post", at: 100)
+    let target = NostrEventReference(id: note.id, kind: 1, publicKey: note.publicKey)
+    let one = try XCTUnwrap(URL(string: "wss://one.example"))
+    let two = try XCTUnwrap(URL(string: "wss://two.example"))
+    let late = try XCTUnwrap(URL(string: "wss://late.example"))
+    let unrelated = try XCTUnwrap(URL(string: "wss://legacy.example"))
+    try await store.insert([note])
+    _ = try await store.recordPostPublication(eventID: note.id, relayURL: one)
+    _ = try await store.recordPostPublication(eventID: note.id, relayURL: two)
+
+    let draft = try NIP09.deletion(of: target)
+    XCTAssertEqual(draft.tags.first(where: { $0.id == "k" })?.otherInformation, ["1"])
+    XCTAssertThrowsError(try NIP09.deletion(of: NostrEventReference(id: note.id, kind: 5)))
+    let foreign = try event(bob, kind: 5, tags: draft.tags, at: 110)
+    XCTAssertFalse(NIP09.matches(foreign, target: target))
+
+    let request = try event(alice, kind: 5, tags: draft.tags, at: 111)
+    let queued = try await store.queuePostDeletion(request, target: target, legacyRelayURLs: [unrelated])
+    let first = try await store.pendingPostDeletions(author: note.publicKey)
+    XCTAssertEqual(queued, 2)
+    XCTAssertEqual(Set(first.map(\.relayURL)), [one, two])
+    XCTAssertNil(store.eventNow(id: note.id))
+
+    try await store.confirmPostDeletion(XCTUnwrap(first.first { $0.relayURL == one }))
+    let queuedLate = try await store.recordPostPublication(eventID: note.id, relayURL: late)
+    let duplicate = try await store.recordPostPublication(eventID: note.id, relayURL: one)
+    let remaining = try await store.pendingPostDeletions(author: note.publicKey)
+    XCTAssertTrue(queuedLate)
+    XCTAssertFalse(duplicate)
+    XCTAssertEqual(Set(remaining.map(\.relayURL)), [two, late])
+    XCTAssertTrue(remaining.allSatisfy { $0.request.id == request.id })
+  }
+
+  func testConfirmedLikeDeletionRemovesReactionBlocksReinsertAndAllowsNewLike() async throws {
+    let store = try store()
+    let note = try event(bob, kind: 1, content: "post to like", at: 100)
+    let firstLike = try event(
+      alice,
+      kind: 7,
+      tags: [EventTag(id: "e", otherInformation: note.id), EventTag(id: "p", otherInformation: note.publicKey)],
+      content: "+",
+      at: 110
+    )
+    let relayURL = try XCTUnwrap(URL(string: "wss://likes.example"))
+    try await store.insert([note, firstLike])
+    _ = try await store.recordPostPublication(eventID: firstLike.id, relayURL: relayURL)
+
+    let target = NostrEventReference(id: firstLike.id, kind: 7, publicKey: firstLike.publicKey)
+    XCTAssertTrue(NIP09.canDelete(target, as: firstLike.publicKey))
+
+    let draft = try NIP09.deletion(of: target)
+    XCTAssertEqual(draft.tags.first(where: { $0.id == "k" })?.otherInformation, ["7"])
+    let request = try event(alice, kind: 5, tags: draft.tags, at: 120)
+    let queued = try await store.queuePostDeletion(request, target: target, legacyRelayURLs: [])
+    XCTAssertEqual(queued, 1)
+    XCTAssertNil(store.eventNow(id: firstLike.id))
+
+    // Backfill or another relay cannot re-insert the deleted like.
+    let reinserted = try await store.insert([firstLike])
+    XCTAssertEqual(reinserted, [])
+    XCTAssertNil(store.eventNow(id: firstLike.id))
+
+    // Liking the same post again creates a new event id that is admitted normally.
+    let secondLike = try event(
+      alice,
+      kind: 7,
+      tags: [EventTag(id: "e", otherInformation: note.id), EventTag(id: "p", otherInformation: note.publicKey)],
+      content: "+",
+      at: 130
+    )
+    let restored = try await store.insert([secondLike])
+    XCTAssertEqual(restored, [secondLike.id])
+    XCTAssertNotNil(store.eventNow(id: secondLike.id))
+  }
+
   func testEphemeralEventsAreNotStored() async throws {
     let store = try store()
     let ephemeral = try event(alice, kind: 20_001, at: 100)
@@ -244,6 +383,77 @@ final class NostrEventStoreTests: XCTestCase {
     XCTAssertEqual(Set(stored.map(\.id)), [note.id, reaction.id])
   }
 
+  func testRelayDeliveryBackfillsAnExistingNoteAndItsRepostUsesTheObservedSource() async throws {
+    let store = try store()
+    let ingester = RelayEventIngester(store: store)
+    let note = try event(alice, kind: 1, content: "from a relay", at: 100)
+    let source = try XCTUnwrap(URL(string: "wss://source.example/Nostr"))
+    let otherRelay = try XCTUnwrap(URL(string: "wss://other.example"))
+    let reference = NostrEventReference(id: note.id, kind: 1, publicKey: note.publicKey)
+
+    ingester.submit(note)
+    await ingester.flushNow()
+    let before = await store.sourceRelayURL(eventID: note.id)
+    XCTAssertNil(before)
+
+    ingester.submit(note, from: source)
+    ingester.submit(note, from: otherRelay)
+    await ingester.flushNow()
+    let observed = await store.sourceRelayURL(eventID: note.id)
+    XCTAssertEqual(observed, source)
+    let original = try await store.event(id: note.id)
+    let draft = try NIP18.sourcedRepost(
+      of: reference, original: original, relayURL: try XCTUnwrap(observed)
+    )
+    XCTAssertEqual(draft.tags.first { $0.id == "e" }?.otherInformation, [
+      note.id, source.absoluteString, note.publicKey,
+    ])
+    XCTAssertEqual(PublishedRelayListPolicy.normalizedRelayURL(source.absoluteString), source)
+    let signedRepost = try event(bob, kind: 6, tags: draft.tags, content: draft.content, at: 110)
+    XCTAssertEqual(NIP18.recoveredOriginal(from: signedRepost, matching: reference)?.id, note.id)
+    XCTAssertNil(NIP18.recoveredOriginal(
+      from: signedRepost, matching: NostrEventReference(id: note.id, kind: 20, publicKey: note.publicKey)
+    ))
+  }
+
+  func testRepostKeepsProtectedContentOutOfItsPayloadAndRejectsPrivateRelayURLs() throws {
+    let note = try event(alice, kind: 1, tags: [EventTag(id: "-")],
+      content: "protected", at: 100)
+    let reference = NostrEventReference(id: note.id, kind: 1, publicKey: note.publicKey)
+    let source = try XCTUnwrap(URL(string: "wss://source.example"))
+    let draft = try NIP18.sourcedRepost(of: reference, original: note, relayURL: source)
+    XCTAssertTrue(draft.content.isEmpty)
+    XCTAssertEqual(draft.tags.first { $0.id == "e" }?.otherInformation[1], source.absoluteString)
+    let privateURL = try XCTUnwrap(URL(string: "wss://source.example?token=private"))
+    XCTAssertThrowsError(try NIP18.sourcedRepost(of: reference, original: note, relayURL: privateURL))
+  }
+
+  func testRecoversAnOriginalFromAnotherRepostUnlessTheAuthorDeletedIt() async throws {
+    let store = try store()
+    let note = try event(alice, kind: 1, content: "original", at: 100)
+    let reference = NostrEventReference(id: note.id, kind: 1, publicKey: note.publicKey)
+    let draft = NIP18.repost(
+      eventID: note.id,
+      publicKey: note.publicKey,
+      originalEventJSON: String(decoding: try JSONEncoder().encode(note), as: UTF8.self)
+    )
+    let repost = try event(bob, kind: 6, tags: draft.tags, content: draft.content, at: 110)
+    try await store.insert([repost])
+
+    let missing = try await store.event(id: note.id)
+    XCTAssertNil(missing)
+    let recovered = try await store.recoverOriginal(matching: reference)
+    XCTAssertEqual(recovered?.id, note.id)
+    XCTAssertEqual(recovered?.content, note.content)
+    let source = await store.sourceRelayURL(eventID: note.id)
+    XCTAssertNil(source)
+
+    let deletion = try event(alice, kind: 5, tags: [EventTag(id: "e", otherInformation: note.id)], at: 120)
+    try await store.insert([deletion])
+    let deleted = try await store.recoverOriginal(matching: reference, from: [repost])
+    XCTAssertNil(deleted)
+  }
+
   @MainActor
   func testIngesterStoresARepostsSignedNoteAndReportsOnlyWhatItAdded() async throws {
     final class Reports { var ids: [String] = [] }
@@ -257,12 +467,17 @@ final class NostrEventStoreTests: XCTestCase {
     let ingester = RelayEventIngester(store: store)
     let reports = Reports()
     ingester.observeStoredEvents { reports.ids += $0.map(\.id) }
-    ingester.submit(repost)
+    let wrapperSource = try XCTUnwrap(URL(string: "wss://wrapper.example"))
+    ingester.submit(repost, from: wrapperSource)
     await ingester.flushNow()
 
     let stored = try await store.events(matching: StoreFilter())
     XCTAssertEqual(Set(stored.map(\.id)), [note.id, repost.id], "The embedded note is stored too")
     XCTAssertEqual(Set(reports.ids), [note.id, repost.id])
+    let embeddedSource = await store.sourceRelayURL(eventID: note.id)
+    let repostSource = await store.sourceRelayURL(eventID: repost.id)
+    XCTAssertNil(embeddedSource)
+    XCTAssertEqual(repostSource, wrapperSource)
 
     // Another connection delivers the same note: the store already has it.
     let later = RelayEventIngester(store: store)

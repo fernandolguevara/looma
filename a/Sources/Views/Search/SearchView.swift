@@ -4,6 +4,9 @@ import SwiftData
 import SwiftUI
 
 struct SearchView: View {
+  var onMenuTap: (() -> Void)? = nil
+  var onNewPostTap: (() -> Void)? = nil
+
   @Environment(\.modelContext) private var modelContext
   @EnvironmentObject private var nostrData: NostrData
   @EnvironmentObject var keyManager: KeyManager
@@ -38,10 +41,10 @@ struct SearchView: View {
     }
     .navigationTitle("Search")
     .navigationBarTitleDisplayMode(.inline)
+    .primaryRootChromeToolbar(onMenuTap: onMenuTap, onNewPostTap: onNewPostTap)
     .searchable(
       text: $searchText,
       isPresented: $isSearchPresented,
-      placement: .navigationBarDrawer(displayMode: .always),
       prompt: "Name, npub, note, nevent"
     )
     .textInputAutocapitalization(.never)
@@ -156,10 +159,11 @@ struct SearchView: View {
         EventReferencePreview(
           reference: reference,
           sourceEventID: "",
-          missingTitle: "Note not found on your relays.",
-          unavailableTitle: "Note unavailable.",
-          loadingTitle: "Loading note",
-          accessibilityNoun: "note"
+          missingTitle: reference.isRepost ? "Repost not found." : "Note not found on your relays.",
+          unloadableTitle: reference.isRepost ? "Couldn’t load the repost." : "Couldn’t load the note.",
+          unavailableTitle: reference.isRepost ? "Repost unavailable." : "Note unavailable.",
+          loadingTitle: reference.isRepost ? "Loading repost" : "Loading note",
+          accessibilityNoun: reference.isRepost ? "repost" : "note"
         )
         // The card is its own surface: no list row around it.
         .listRowInsets(EdgeInsets())

@@ -113,42 +113,30 @@ final class FeedSectionSwipe {
   var progress: CGFloat = 0
 }
 
-/// The feed's section names in one line, where the screen's title goes and in
-/// the title's font: the selected one centered at full strength, its
-/// neighbors dimmer. A fixed gradient mask on the text fades the line out at
-/// both ends while the words slide under it, following a swipe between
-/// sections as it happens (`FeedSectionSwipe`).
-struct FeedSectionSelector<Section: Hashable>: View {
-  /// Fits between the bar's leading and trailing items, centered.
+/// Centers the selected title and slides its neighbors under a fixed mask.
+struct SlidingSectionSelector<Section: Hashable>: View {
   static var width: CGFloat { 150 }
   static var spacing: CGFloat { 20 }
 
   let sections: [Section]
   let title: (Section) -> String
+  let accessibilityTitle: LocalizedStringKey
   let selection: Section
-  let swipe: FeedSectionSwipe
+  let swipeProgress: () -> CGFloat
+  var minimumLabelHeight: CGFloat? = nil
+  var isSectionEnabled: (Section) -> Bool = { _ in true }
   let onSelect: (Section) -> Void
 
   private var position: CGFloat {
-    CGFloat(sections.firstIndex(of: selection) ?? 0) + swipe.progress
+    CGFloat(sections.firstIndex(of: selection) ?? 0) + swipeProgress()
   }
 
   var body: some View {
     let position = position
     FeedSectionStripLayout(position: position, spacing: Self.spacing) {
       ForEach(Array(sections.enumerated()), id: \.element) { index, section in
-        Button {
-          onSelect(section)
-        } label: {
-          Text(title(section))
-            .font(.headline)
-            .lineLimit(1)
-            .fixedSize()
-        }
-        .buttonStyle(.plain)
-        .foregroundStyle(.primary)
-        .opacity(FeedSectionPaging.labelOpacity(distance: CGFloat(index) - position))
-        .accessibilityAddTraits(section == selection ? .isSelected : [])
+        sectionButton(section)
+          .opacity(FeedSectionPaging.labelOpacity(distance: CGFloat(index) - position))
       }
     }
     .frame(width: Self.width)
@@ -166,8 +154,32 @@ struct FeedSectionSelector<Section: Hashable>: View {
         endPoint: .trailing
       )
     }
-    .accessibilityElement(children: .contain)
-    .accessibilityLabel("Feed")
+    .accessibilityRepresentation {
+      HStack {
+        ForEach(sections, id: \.self) { section in
+          sectionButton(section)
+        }
+      }
+      .accessibilityElement(children: .contain)
+      .accessibilityLabel(accessibilityTitle)
+    }
+  }
+
+  private func sectionButton(_ section: Section) -> some View {
+    Button {
+      onSelect(section)
+    } label: {
+      Text(title(section))
+        .font(.headline)
+        .lineLimit(1)
+        .fixedSize()
+        .frame(minHeight: minimumLabelHeight)
+        .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .disabled(!isSectionEnabled(section))
+    .foregroundStyle(.primary)
+    .accessibilityAddTraits(section == selection ? .isSelected : [])
   }
 }
 

@@ -3,18 +3,11 @@
 import SwiftData
 import SwiftUI
 
-struct floatingToolbarView: View {
-
-  // FLOATING TOOLBAR VARIABLES
-  @ObservedObject var toolbarState: ToolbarState
-  @EnvironmentObject var coordinator: Coordinator
+/// Leading account avatar button that opens the stored-key switcher, relays,
+/// and settings sheet on compact layouts.
+struct AccountMenuToolbarButton: View {
   @EnvironmentObject var keyManager: KeyManager
-  var canInteract = true
-  var onInteractionRequiresKey: (() -> Void)?
-  var onMenuTap: (() -> Void)?
-  var onProfileTap: (() -> Void)?
-  var onMessagesTap: (() -> Void)?
-  var isCollapsed = false
+  let action: () -> Void
 
   private var toolbarPublicKey: String {
     keyManager.publicKey(for: keyManager.selectedKey) ?? keyManager.pendingPublicKey
@@ -26,106 +19,69 @@ struct floatingToolbarView: View {
   }
 
   var body: some View {
-    HStack(alignment: .center, spacing: 12) {
-      if !isCollapsed {
-        HStack(spacing: 4) {
-          Button(action: triggerMenuTap) {
-            ZStack {
-              Circle()
-                .fill(Color.primary.opacity(0.001))
-
-              ToolbarAvatarView(
-                publicKey: toolbarPublicKey,
-                publicKeyHex: toolbarPublicKeyHex,
-                size: 38
-              )
-                .allowsHitTesting(false)
-            }
-            .frame(width: 44, height: 44)
-            .contentShape(Circle())
-          }
-          .buttonStyle(.plain)
-          .accessibilityLabel("Menu")
-
-          Button {
-            onProfileTap?()
-          } label: {
-            toolbarIcon("person.fill")
-          }
-          .buttonStyle(.plain)
-          .accessibilityLabel("Current Profile")
-
-          if canInteract {
-            Button {
-              onMessagesTap?()
-            } label: {
-              toolbarIcon("message.fill")
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Messages")
-          } else {
-            Button {
-              onInteractionRequiresKey?()
-            } label: {
-              toolbarIcon("message.fill")
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Messages")
-          }
-        }
-        .padding(.horizontal, 7)
-        .padding(.vertical, 5)
-        .background(.ultraThinMaterial, in: Capsule())
-        .overlay {
-          Capsule()
-            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
-        }
-        .shadow(color: Color.black.opacity(0.16), radius: 18, x: 0, y: 10)
-        .transition(.opacity.combined(with: .move(edge: .bottom)))
+    Button(action: action) {
+      ToolbarAvatarView(
+        publicKey: toolbarPublicKey,
+        publicKeyHex: toolbarPublicKeyHex,
+        size: 32
+      )
+      .overlay {
+        Circle()
+          .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5)
       }
-
-      Button {
-        if canInteract {
-          toolbarState.newEventSheetIsShowing.toggle()
-        } else {
-          onInteractionRequiresKey?()
-        }
-      } label: {
-        Image(systemName: "plus")
-          .font(.system(size: 24, weight: .semibold))
-          .foregroundColor(.primary)
-          .frame(width: 58, height: 58)
-          .background(.ultraThinMaterial, in: Circle())
-          .overlay {
-            Circle()
-              .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
-          }
-      }
-      .buttonStyle(.plain)
-      .shadow(color: Color.black.opacity(0.16), radius: 18, x: 0, y: 10)
-      .accessibilityLabel("New Post")
-    }
-    .frame(maxWidth: .infinity, alignment: isCollapsed ? .trailing : .center)
-    .animation(.spring(response: 0.24, dampingFraction: 0.86), value: isCollapsed)
-    .blurredSheet(.init(.ultraThinMaterial), show: $toolbarState.newEventSheetIsShowing) {
-    } content: {
-      NewEventView()
-        .environmentObject(coordinator)
-        .environmentObject(keyManager)
-        .presentationDetents([.medium, .large])
-    }
-  }
-
-  private func triggerMenuTap() {
-    onMenuTap?()
-  }
-
-  private func toolbarIcon(_ systemName: String) -> some View {
-    Image(systemName: systemName)
-      .font(.system(size: 19, weight: .semibold))
-      .foregroundColor(.primary)
-      .frame(width: 46, height: 46)
+      .frame(width: 36, height: 36)
       .contentShape(Circle())
+    }
+    .buttonStyle(.plain)
+    .accessibilityLabel("Account Menu")
+  }
+}
+
+/// Trailing compose button for creating a new post from primary screens.
+struct NewPostToolbarButton: View {
+  let action: () -> Void
+
+  var body: some View {
+    Button(action: action) {
+      Image(systemName: "plus")
+    }
+    .accessibilityLabel("New Post")
+  }
+}
+
+private struct PrimaryRootChromeToolbarModifier: ViewModifier {
+  let onMenuTap: (() -> Void)?
+  let onNewPostTap: (() -> Void)?
+
+  func body(content: Content) -> some View {
+    content.toolbar {
+      if let onMenuTap {
+        ToolbarItem(placement: .topBarLeading) {
+          AccountMenuToolbarButton(action: onMenuTap)
+        }
+        .sharedBackgroundVisibility(.hidden)
+      }
+
+      if let onNewPostTap {
+        ToolbarItem(placement: .topBarTrailing) {
+          NewPostToolbarButton(action: onNewPostTap)
+        }
+      }
+    }
+  }
+}
+
+extension View {
+  func primaryRootChromeToolbar(
+    onMenuTap: (() -> Void)?,
+    onNewPostTap: (() -> Void)?
+  ) -> some View {
+    modifier(
+      PrimaryRootChromeToolbarModifier(
+        onMenuTap: onMenuTap,
+        onNewPostTap: onNewPostTap
+      )
+    )
   }
 }
 
@@ -151,10 +107,21 @@ private struct ToolbarAvatarView: View {
   }
 }
 
-struct floatingToolbarView_Previews: PreviewProvider {
+struct PrimaryChromeToolbarButtons_Previews: PreviewProvider {
   static var previews: some View {
-    floatingToolbarView(toolbarState: ToolbarState())
-      .environmentObject(Coordinator())
-      .environmentObject(KeyManager())
+    NavigationStack {
+      Text("Preview")
+        .toolbar {
+          ToolbarItem(placement: .topBarLeading) {
+            AccountMenuToolbarButton {}
+          }
+          .sharedBackgroundVisibility(.hidden)
+
+          ToolbarItem(placement: .topBarTrailing) {
+            NewPostToolbarButton {}
+          }
+        }
+    }
+    .environmentObject(KeyManager())
   }
 }

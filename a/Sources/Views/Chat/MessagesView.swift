@@ -4,6 +4,8 @@ import SwiftData
 import SwiftUI
 
 struct MessagesView: View {
+  var onMenuTap: (() -> Void)? = nil
+
   @EnvironmentObject var keyManager: KeyManager
   @EnvironmentObject private var contentSafety: ContentSafetyStore
   @EnvironmentObject private var messagingInboxCoordinator: MessagingInboxCoordinator
@@ -37,10 +39,15 @@ struct MessagesView: View {
     .searchable(text: $searchText, prompt: "Search messages")
     .navigationTitle("Messages")
     .toolbar {
-      ToolbarItem(placement: .navigationBarTrailing) {
-        NavigationLink {
-          NewChat()
-        } label: {
+      if let onMenuTap {
+        ToolbarItem(placement: .topBarLeading) {
+          AccountMenuToolbarButton(action: onMenuTap)
+        }
+        .sharedBackgroundVisibility(.hidden)
+      }
+
+      ToolbarItem(placement: .topBarTrailing) {
+        NavigationLink(value: AppNavigation.Route.newChat) {
           Image(systemName: "square.and.pencil")
         }
         .disabled(activePublicKey == nil)
@@ -112,7 +119,7 @@ struct MessagesView: View {
         Button("Add Key") {
           showKeyGenerator = true
         }
-        .buttonStyle(.borderedProminent)
+        .buttonStyle(.inlineAction)
         .padding(.top, 4)
       }
       .frame(maxWidth: .infinity)
@@ -137,14 +144,10 @@ struct MessagesView: View {
           .multilineTextAlignment(.center)
           .frame(maxWidth: 300)
 
-        NavigationLink {
-          NewChat()
-        } label: {
+        NavigationLink(value: AppNavigation.Route.newChat) {
           Text("New Message")
-            .font(.body.weight(.semibold))
-            .frame(maxWidth: .infinity)
         }
-        .buttonStyle(.borderedProminent)
+        .buttonStyle(.inlineAction)
         .padding(.top, 4)
       }
       .frame(maxWidth: .infinity)

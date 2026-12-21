@@ -42,6 +42,14 @@ enum NostrDeepLink {
   }
 }
 
+enum PrimaryTab: String, CaseIterable, Hashable {
+  case home
+  case notifications
+  case messages
+  case profile
+  case search
+}
+
 final class AppNavigation: ObservableObject {
 
   enum Route: Hashable {
@@ -56,6 +64,7 @@ final class AppNavigation: ObservableObject {
     case event(reference: NostrEventReference)
     case thread(target: ThreadTarget)
     case messages
+    case newChat
     case notifications
     case keyManager
     case addKey(mode: KeyCreationMode)
@@ -63,6 +72,7 @@ final class AppNavigation: ObservableObject {
     case relays
     case relayDetail(relayID: String)
     case settings
+    case accountSettings
     case signingActionSettings
     case mediaUpload
     case search
@@ -79,10 +89,25 @@ final class AppNavigation: ObservableObject {
     case safetyReport(target: ModerationReportTarget, threadTarget: ThreadTarget? = nil)
     case aboutAndLegal
     case legal(document: AppLegalDocument)
+
+    var isMessagingDestination: Bool {
+      switch self {
+      case .messages, .newChat, .chat: return true
+      default: return false
+      }
+    }
   }
+
+  private(set) var messagingAccessScope = UUID()
+  /// Set when this stack hosts a profile view at its root (the Profile tab) so
+  /// tapping the same person inside their own posts stays a no-op.
+  var rootProfilePublicKey: String?
 
   @Published var path: [Route] = [] {
     didSet {
+      if oldValue.contains(where: \.isMessagingDestination), !path.contains(where: \.isMessagingDestination) {
+        messagingAccessScope = UUID()
+      }
       #if DEBUG
         print(
           "[Navigation] path \(Self.debugPath(oldValue)) -> \(Self.debugPath(path))"
@@ -98,8 +123,15 @@ final class AppNavigation: ObservableObject {
   /// True when the screen on top is this person's profile, where a link to
   /// that same profile would lead nowhere.
   func isShowingProfile(_ publicKey: String) -> Bool {
+    if path.isEmpty, let rootProfilePublicKey {
+      return rootProfilePublicKey.caseInsensitiveCompare(publicKey) == .orderedSame
+    }
     guard case .profile(let visiblePublicKey) = path.last else { return false }
     return visiblePublicKey.caseInsensitiveCompare(publicKey) == .orderedSame
+  }
+
+  func resetMessagingAccessScope() {
+    messagingAccessScope = UUID()
   }
 
   func push(
@@ -152,6 +184,7 @@ final class AppNavigation: ObservableObject {
       case .event: return "event"
       case .thread: return "thread"
       case .messages: return "messages"
+      case .newChat: return "new-chat"
       case .notifications: return "notifications"
       case .keyManager: return "key-manager"
       case .addKey(let mode): return "add-key-\(mode.rawValue)"
@@ -159,6 +192,7 @@ final class AppNavigation: ObservableObject {
       case .relays: return "relays"
       case .relayDetail: return "relay-detail"
       case .settings: return "settings"
+      case .accountSettings: return "account-settings"
       case .signingActionSettings: return "signing-action-settings"
       case .mediaUpload: return "media-upload"
       case .search: return "search"

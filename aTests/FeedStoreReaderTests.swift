@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import GRDB
 import NostrKit
@@ -54,6 +55,65 @@ final class FeedStoreReaderTests: XCTestCase {
     XCTAssertEqual(repost.content, "alice")
   }
 
+  func testEmbeddedRepostDoesNotResurfaceAnOriginalDeletedByItsAuthor() async throws {
+    let store = try NostrEventStore(writer: DatabaseQueue())
+    let note = try event(alice, kind: 1, content: "deleted original", at: 100)
+    let draft = NIP18.repost(
+      eventID: note.id, publicKey: note.publicKey, eventKind: 1,
+      originalEventJSON: String(decoding: try JSONEncoder().encode(note), as: UTF8.self)
+    )
+    let repost = try event(bob, kind: 6, tags: draft.tags, content: draft.content, at: 120)
+    let tags = [EventTag(id: "e", otherInformation: note.id)]
+    try await store.insert([note, repost, event(carol, kind: 5, tags: tags, at: 130)])
+    XCTAssertEqual(FeedStoreReader.items(ids: [repost.id], store: store).first?.content, note.content)
+
+    try await store.insert([event(alice, kind: 5, tags: tags, at: 140)])
+    XCTAssertTrue(FeedStoreReader.items(ids: [repost.id], store: store).isEmpty)
+  }
+
+  func testVoiceAndPicturePostsKeepTheSameContentInDirectRowsAndReposts() async throws {
+    let store = try NostrEventStore(writer: DatabaseQueue())
+    let audio = "https://media.example/voice.ogg"
+    let voice = try event(alice, kind: 1222, tags: [
+      EventTag(id: "imeta", otherInformation: "url \(audio)", "duration 10", "waveform 0 20 10"),
+    ], content: audio, at: 100)
+    let picture = try event(alice, kind: 20, tags: [
+      EventTag(id: "title", otherInformation: "The coast"),
+      EventTag(id: "imeta", otherInformation: "url https://media.example/coast.jpg", "dim 1200x800"),
+    ], content: "A morning walk", at: 110)
+    let bareDraft = NIP18.repost(eventID: voice.id, publicKey: voice.publicKey, eventKind: 1222)
+    let bare = try event(bob, kind: 16, tags: bareDraft.tags, at: 120)
+    let pictureJSON = String(decoding: try JSONEncoder().encode(picture), as: UTF8.self)
+    let embeddedDraft = NIP18.repost(
+      eventID: picture.id, publicKey: picture.publicKey, eventKind: 20, originalEventJSON: pictureJSON
+    )
+    let embedded = try event(carol, kind: 16, tags: embeddedDraft.tags, content: embeddedDraft.content, at: 130)
+    let unresolved = try XCTUnwrap(FeedItem(networkEvent: bare))
+    XCTAssertEqual(unresolved.unresolvedRepostReference?.kind, 1222)
+    let quotedVoice = try XCTUnwrap(LookupOnlyEvent(event: voice)?.post)
+    let hydrated = try XCTUnwrap(unresolved.resolvingRepost(with: quotedVoice))
+    XCTAssertEqual(hydrated.id, bare.id)
+
+    try await store.insert([voice, picture, bare, embedded])
+    let rows = FeedStoreReader.items(
+      scope: .crew(pubkeys: [voice.publicKey]), through: Date(timeIntervalSince1970: 1_000),
+      limit: 10, store: store
+    )
+    XCTAssertEqual(rows.map(\.id), [embedded.id, bare.id, picture.id, voice.id])
+    XCTAssertEqual(rows.map(\.kind), [20, 1222, 20, 1222])
+    let byID = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0) })
+    XCTAssertEqual(byID[embedded.id]?.typedContent, byID[picture.id]?.typedContent)
+    XCTAssertEqual(byID[bare.id], hydrated)
+    XCTAssertEqual(byID[voice.id], quotedVoice)
+    XCTAssertEqual(rows.first?.tags, picture.tags.map(NostrTag.init(eventTag:)))
+    XCTAssertEqual(rows.first?.eventId, picture.id)
+    XCTAssertEqual(rows.first?.repost?.publicKey, embedded.publicKey)
+    XCTAssertEqual(byID[embedded.id]?.nativeThreadTarget, byID[picture.id]?.nativeThreadTarget)
+    let engagement = await EventEngagementReader.engagement(for: [voice.id, picture.id], store: store)
+    XCTAssertEqual(engagement.reposterPublicKeys(of: voice.id), [bare.publicKey])
+    XCTAssertEqual(engagement.reposterPublicKeys(of: picture.id), [embedded.publicKey])
+  }
+
   func testHashtagsMatchWithoutCaseAndTimeBoundsApply() async throws {
     let store = try NostrEventStore(writer: DatabaseQueue())
     let tagged = try event(bob, kind: 1, tags: [EventTag(id: "t", otherInformation: "Nostr")], content: "#Nostr", at: 100)
@@ -70,6 +130,27 @@ final class FeedStoreReaderTests: XCTestCase {
     XCTAssertEqual(items.map(\.id), [tagged.id])
   }
 
+  func testScopedPageLimitCountsUniqueEventsAndBreaksTimestampTiesByID() async throws {
+    let store = try NostrEventStore(writer: DatabaseQueue())
+    let tag = EventTag(id: "t", otherInformation: "nostr")
+    let first = try event(alice, kind: 1, tags: [tag, tag], content: "first", at: 200)
+    let second = try event(bob, kind: 1, tags: [tag], content: "second", at: 200)
+    let third = try event(carol, kind: 1, tags: [tag], content: "third", at: 200)
+    let older = try event(alice, kind: 1, tags: [tag], content: "older", at: 100)
+    try await store.insert([third, second, first, older])
+    let expectedIDs: [String] = Array([first.id, second.id, third.id].sorted().prefix(2))
+
+    for authors in [Set<String>(), [try publicKey(alice)]] {
+      let items = FeedStoreReader.items(
+        scope: .verse(authors: authors, hashtags: ["nostr"]),
+        through: Date(timeIntervalSince1970: 200),
+        limit: 2,
+        store: store
+      )
+      XCTAssertEqual(items.map(\.id), expectedIDs)
+    }
+  }
+
   func testARepostWithAForgedEmbeddedNoteFallsBackToItsReference() async throws {
     let store = try NostrEventStore(writer: DatabaseQueue())
     let original = try event(alice, kind: 1, content: "real", at: 100)
@@ -83,7 +164,7 @@ final class FeedStoreReaderTests: XCTestCase {
       EventTag(id: "p", otherInformation: original.publicKey),
     ], content: forgedJSON, at: 120)
 
-    XCTAssertNil(NIP18.embeddedTextNoteEvent(from: repost), "A forged embedded note is never used")
+    XCTAssertNil(NIP18.embeddedRepostEvent(from: repost), "A forged embedded note is never used")
     XCTAssertEqual(
       FeedItem(networkEvent: repost)?.unresolvedRepostReference?.id, original.id,
       "A repost from a relay shows the reference, not the forged note"
@@ -121,7 +202,8 @@ final class FeedStoreReaderTests: XCTestCase {
     let store = try NostrEventStore(writer: DatabaseQueue())
     let controller = HomeFeedController(store: store, ingester: RelayEventIngester(store: store))
     controller.configure(nostrData: .shared, allowsExternalRelayReads: false)
-    XCTAssertEqual(controller.restoreCachedPage(), 0)
+    let restoredCount = await controller.restoreCachedPage()
+    XCTAssertEqual(restoredCount, 0)
 
     let note = try event(alice, kind: 1, content: "first", at: Int(Date().timeIntervalSince1970) - 60)
     try await store.insert([note])
@@ -142,7 +224,7 @@ final class FeedStoreReaderTests: XCTestCase {
     try await store.insert([repost])
     let controller = HomeFeedController(store: store, ingester: RelayEventIngester(store: store))
     controller.configure(nostrData: .shared, allowsExternalRelayReads: false)
-    controller.restoreCachedPage()
+    await controller.restoreCachedPage()
     XCTAssertEqual(controller.visibleItems.first?.unresolvedRepostReference?.id, note.id)
 
     controller.completeRepost(repost.id, with: try XCTUnwrap(FeedItem(networkEvent: note)))
@@ -153,6 +235,108 @@ final class FeedStoreReaderTests: XCTestCase {
     XCTAssertNil(row.unresolvedRepostReference)
     XCTAssertEqual(row.content, "the note")
     XCTAssertEqual(row.repost?.publicKey, repost.publicKey)
+  }
+
+  @MainActor
+  func testOlderHomePagesUseTheLocalStoreAndKeepTheirScope() async throws {
+    let store = try NostrEventStore(writer: DatabaseQueue())
+    let now = Int(Date().timeIntervalSince1970)
+    let author = try publicKey(alice)
+    let older = try event(alice, kind: 1, tags: [EventTag(id: "t", otherInformation: "swift")],
+      content: "Earlier", at: now - 120)
+    let other = try event(bob, kind: 1, content: "Other author", at: now - 130)
+    let newest = try (0..<12).map { index in
+      try event(alice, kind: 1, tags: [EventTag(id: "t", otherInformation: "swift")],
+        content: "Fresh \(index)", at: now - index)
+    }
+    try await store.insert(newest + [older, other])
+
+    let scopes: [FeedScope] = [
+      .global, .crew(pubkeys: [author]), .verse(authors: [], hashtags: ["swift"])
+    ]
+    for scope in scopes {
+      let controller = HomeFeedController(
+        store: store, ingester: RelayEventIngester(store: store),
+        loadOlderPage: { _, _, _, _, _, _ in
+          XCTFail("The older posts are already on the device")
+          return FeedPage(items: [], cursor: nil, exhausted: true)
+        }
+      )
+      controller.configure(nostrData: .shared, allowsExternalRelayReads: false)
+      controller.setScope(scope, bootstrapImmediately: false)
+      await controller.restoreCachedPage()
+      XCTAssertEqual(controller.visibleItems.map(\.id), newest.map(\.id))
+
+      let pageAppended = expectation(description: "Older rows for \(scope.debugDescription)")
+      let observer = controller.$isLoadingOlder.dropFirst().filter { !$0 }.first()
+        .sink { _ in pageAppended.fulfill() }
+      controller.loadOlder(automatically: true)
+      XCTAssertTrue(controller.isLoadingOlder, "The caller returns while the store prepares the page")
+      await fulfillment(of: [pageAppended], timeout: 3)
+      withExtendedLifetime(observer) {}
+
+      let expected: [String] = scope == .global ? [older.id, other.id] : [older.id]
+      let olderIDs = controller.visibleItems.dropFirst(newest.count).map(\.id)
+      XCTAssertEqual(olderIDs, expected)
+      XCTAssertFalse(controller.isLoadingOlder)
+    }
+  }
+
+  @MainActor
+  func testNewPostsCounterInsertsOnlyTheEligibleBatchItDisplayed() throws {
+    let store = try NostrEventStore(writer: DatabaseQueue())
+    let now = Int(Date().timeIntervalSince1970)
+    let tag = EventTag(id: "t", otherInformation: "swift")
+    let first = try event(alice, kind: 1, tags: [tag], content: "First", at: now - 4)
+    let second = try event(bob, kind: 1, tags: [tag], content: "Second", at: now - 3)
+    let later = try event(bob, kind: 1, tags: [tag], content: "Later", at: now)
+    let reply = try event(
+      alice, kind: 1, tags: [tag, EventTag(id: "e", otherInformation: first.id, "", "reply")],
+      content: "A reply", at: now - 2
+    )
+    let outside = try event(alice, kind: 1, content: "Outside My Verse", at: now - 1)
+    let controller = HomeFeedController(store: store, ingester: RelayEventIngester(store: store))
+    controller.setScope(.verse(authors: [], hashtags: ["swift"]), bootstrapImmediately: false)
+
+    controller.stagePendingNewerItems(
+      [first, second, second, reply, outside].compactMap { FeedItem(networkEvent: $0, includeReplies: true) }
+    )
+    let displayedItems = controller.pendingNewerItems
+    XCTAssertEqual(displayedItems.map(\.id), [second.id, first.id])
+
+    controller.stagePendingNewerItems([try XCTUnwrap(FeedItem(networkEvent: later))])
+    XCTAssertEqual(controller.presentPendingNewerItems(displayedItems), 2)
+    XCTAssertEqual(controller.visibleItems.map(\.id), [second.id, first.id])
+    XCTAssertEqual(controller.pendingNewerItems.map(\.id), [later.id])
+  }
+
+  @MainActor
+  func testMyVerseCounterDropsPostsAlreadyShownDuringCacheRestore() async throws {
+    let store = try NostrEventStore(writer: DatabaseQueue())
+    let now = Int(Date().timeIntervalSince1970)
+    let tag = EventTag(id: "t", otherInformation: "swift")
+    let notes = try (0..<4).map { index in
+      try event(alice, kind: 1, tags: [tag], content: "Post \(index)", at: now - 10 + index)
+    }
+    let controller = HomeFeedController(store: store, ingester: RelayEventIngester(store: store),
+      loadLatestPage: { _, _, _, _, _, _ in
+        XCTFail("A promised post can be revealed from the queue without relays")
+        return FeedPage(items: [], cursor: nil, exhausted: false, hasUnansweredSources: true)
+      }
+    )
+    controller.configure(nostrData: .shared, allowsExternalRelayReads: false)
+    controller.setScope(.verse(authors: [], hashtags: ["swift"]), bootstrapImmediately: false)
+    controller.stagePendingNewerItems(notes.compactMap { FeedItem(networkEvent: $0) })
+
+    try await store.insert(Array(notes.prefix(3)))
+    await controller.restoreCachedPage()
+
+    XCTAssertEqual(controller.visibleItems.count, 3)
+    XCTAssertEqual(controller.pendingNewerItems.map(\.id), [notes[3].id])
+    let result = await controller.loadNextPost { _ in true }
+    XCTAssertEqual(result, .updated(newerCount: 1))
+    XCTAssertEqual(controller.visibleItems.first?.id, notes[3].id)
+    XCTAssertTrue(controller.pendingNewerItems.isEmpty)
   }
 
   func testHashtagSuggestionsCountEachStoredNoteOnce() async throws {

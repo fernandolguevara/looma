@@ -98,7 +98,7 @@ enum VideoNoteDetection {
   /// The video the note's card plays, or nil. Using the rendered presentation
   /// keeps the grid from listing a note the reel cannot play.
   static func videoURL(for item: FeedItem) -> URL? {
-    guard mayContainVideo(content: item.content, tags: item.tags) else { return nil }
+    guard item.poll == nil, mayContainVideo(content: item.content, tags: item.tags) else { return nil }
     return EventRenderCache.shared.rendered(
       id: item.eventId,
       content: item.content,

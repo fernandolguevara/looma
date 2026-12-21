@@ -356,26 +356,13 @@ struct SoundCloudEmbed: Hashable, Sendable {
 
 struct SoundCloudEventPlayer: View {
   let embed: SoundCloudEmbed
-  var framedLikeMention = true
 
   var body: some View {
-    let player = SoundCloudPlayer(embed: embed)
+    SoundCloudPlayer(embed: embed)
       .frame(maxWidth: .infinity)
       .frame(height: embed.displayHeight)
       .accessibilityLabel("SoundCloud")
       .accessibilityHint("Plays this track")
-
-    if framedLikeMention {
-      player
-        .padding(12)
-        .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
-        .overlay {
-          RoundedRectangle(cornerRadius: 8)
-            .stroke(Color.secondary.opacity(0.16), lineWidth: 1)
-        }
-    } else {
-      player
-    }
   }
 }
 

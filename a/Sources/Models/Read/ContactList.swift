@@ -180,25 +180,28 @@ class RContactList {
   ) {
     guard !publicKeys.isEmpty else { return }
 
-    var followers = effectiveFollowedByPublicKeys
-    var knownFollowers = Set(followers)
-    for publicKey in publicKeys.sorted() where knownFollowers.insert(publicKey).inserted {
-      followers.append(publicKey)
-    }
-    storeFollowers(followers, in: context)
+    let followers = effectiveFollowedByPublicKeys
+    let newFollowers = publicKeys.subtracting(followers)
+    guard !newFollowers.isEmpty else { return }
+    storeFollowers(followers + newFollowers.sorted(), in: context)
   }
 
   func applyFollowers(
     _ publicKeys: Set<String>,
-    replacingKnownFollowers: Bool,
+    completion: FollowerRefreshSession.Completion,
     refreshedAt: Date,
-    isFullScan: Bool,
     in context: ModelContext
   ) {
+    if completion != .full {
+      mergeFollowerCandidates(publicKeys, in: context)
+      if completion == .incremental {
+        followedByRefreshedAt = refreshedAt
+      }
+      return
+    }
+
     let persistedFollowers = effectiveFollowedByPublicKeys
-    var followers = replacingKnownFollowers
-      ? persistedFollowers.filter(publicKeys.contains)
-      : persistedFollowers
+    var followers = persistedFollowers.filter(publicKeys.contains)
     var knownFollowers = Set(followers)
     for publicKey in publicKeys.sorted() where knownFollowers.insert(publicKey).inserted {
       followers.append(publicKey)
@@ -206,14 +209,12 @@ class RContactList {
 
     storeFollowers(followers, in: context)
     followedByRefreshedAt = refreshedAt
-    if isFullScan {
-      followedByFullScanAt = refreshedAt
-    }
+    followedByFullScanAt = refreshedAt
   }
 
   private func storeFollowers(_ followers: [String], in context: ModelContext) {
-    followedByPublicKeys = followers
-    followedByCount = followers.count
+    if followedByPublicKeys != followers { followedByPublicKeys = followers }
+    if followedByCount != followers.count { followedByCount = followers.count }
 
     let profileKeys = Array(followers.prefix(Self.followerProfileLimit))
     guard followedBy.map(\.publicKey) != profileKeys else { return }
@@ -221,17 +222,17 @@ class RContactList {
       followedBy.map { ($0.publicKey, $0) },
       uniquingKeysWith: { first, _ in first }
     )
+    let missingKeys = Set(profileKeys.filter { existingProfiles[$0] == nil })
+    let descriptor = FetchDescriptor<RUserProfile>(
+      predicate: #Predicate { missingKeys.contains($0.publicKey) }
+    )
+    let storedProfiles = missingKeys.isEmpty ? [] : (try? context.fetch(descriptor)) ?? []
+    let profiles = existingProfiles.merging(
+      Dictionary(storedProfiles.map { ($0.publicKey, $0) }, uniquingKeysWith: { first, _ in first }),
+      uniquingKeysWith: { first, _ in first }
+    )
     followedBy = profileKeys.map { publicKey in
-      if let profile = existingProfiles[publicKey] {
-        return profile
-      }
-      var descriptor = FetchDescriptor<RUserProfile>(
-        predicate: #Predicate { $0.publicKey == publicKey }
-      )
-      descriptor.fetchLimit = 1
-      if let profile = try? context.fetch(descriptor).first {
-        return profile
-      }
+      if let profile = profiles[publicKey] { return profile }
       let profile = RUserProfile.createEmpty(withPublicKey: publicKey)
       context.insert(profile)
       return profile
@@ -570,13 +571,14 @@ enum NIP02FollowListBatchFetcher {
   private static func run(_ query: NIP02FollowListRelayQuery) async -> RelayQueryResult {
     let authors = query.authors.map { $0.lowercased() }
     let expectedAuthors = Set(authors)
-    let result = await NostrOneShotQuery.events(
+    let result = await CrewRelayCooldown.shared.events(
       matching: EventFilter(
         authors: authors,
         eventKinds: [.custom(3)],
         limit: authors.count
       ),
       from: query.relayURL,
+      for: .followLists,
       timeout: requestTimeout
     )
     return RelayQueryResult(
@@ -966,14 +968,28 @@ enum FollowerRefreshPlan: Equatable {
   }
 }
 
-/// Collects one followers refresh across relays so it is written once, when
-/// every relay has finished paging.
+enum FollowerRelayPageState: Equatable {
+  case morePages
+  case exhausted
+  case incomplete
+}
+
+/// Collects one followers refresh until each relay has exhausted its pages
+/// or has stopped early.
 struct FollowerRefreshSession {
+  enum Completion: Equatable {
+    case incomplete
+    case incremental
+    case full
+  }
+
   let id = UUID()
   let startedAt: Date
   let isFullScan: Bool
   private(set) var pendingRelayURLs: Set<String>
   private(set) var publicKeys: Set<String> = []
+  private(set) var unpublishedPublicKeys: Set<String> = []
+  private var hasIncompleteRelay = false
 
   init(startedAt: Date, isFullScan: Bool, relayURLs: Set<String>) {
     self.startedAt = startedAt
@@ -985,10 +1001,25 @@ struct FollowerRefreshSession {
     pendingRelayURLs.isEmpty
   }
 
-  mutating func record(_ publicKeys: Set<String>, from relayURL: String, isFinished: Bool) {
-    self.publicKeys.formUnion(publicKeys)
-    if isFinished {
+  var completion: Completion {
+    guard isComplete, !hasIncompleteRelay else { return .incomplete }
+    return isFullScan ? .full : .incremental
+  }
+
+  mutating func markCandidatesPublished() {
+    unpublishedPublicKeys.removeAll(keepingCapacity: true)
+  }
+
+  mutating func record(_ publicKeys: Set<String>, from relayURL: String, state: FollowerRelayPageState) {
+    guard pendingRelayURLs.contains(relayURL) else { return }
+    for publicKey in publicKeys where self.publicKeys.insert(publicKey).inserted {
+      unpublishedPublicKeys.insert(publicKey)
+    }
+    if state != .morePages {
       pendingRelayURLs.remove(relayURL)
+    }
+    if state == .incomplete {
+      hasIncompleteRelay = true
     }
   }
 }

@@ -1,4 +1,5 @@
 import AVFoundation
+import GRDB
 import NostrKit
 import SwiftUI
 import XCTest
@@ -13,6 +14,186 @@ final class EmbeddedEventTests: XCTestCase {
   private let bob = String(repeating: "b2", count: 32)
   private let carol = String(repeating: "c3", count: 32)
   private let pollID = String(repeating: "5", count: 64)
+
+  @MainActor
+  func testRepostAttributionFitsOneLineBeforeAndAfterProfileHydration() throws {
+    let placeholder = EventRepostAttribution(displayName: "npub1afs…cqwpz9p7", isVerified: false)
+    let hydrated = EventRepostAttribution(displayName: "dfualan", isVerified: true)
+
+    for dynamicTypeSize in [DynamicTypeSize.large, .accessibility2] {
+      let availableWidth: CGFloat = 180
+      let proposal = CGSize(width: availableWidth, height: 500)
+      let before = UIHostingController(rootView: placeholder.dynamicTypeSize(dynamicTypeSize))
+        .sizeThatFits(in: proposal)
+      let after = UIHostingController(rootView: hydrated.dynamicTypeSize(dynamicTypeSize))
+        .sizeThatFits(in: proposal)
+      XCTAssertLessThanOrEqual(before.width, availableWidth)
+      XCTAssertLessThanOrEqual(after.width, availableWidth)
+      XCTAssertEqual(before.height, after.height, accuracy: 1)
+    }
+
+    let renderer = ImageRenderer(content: VStack(alignment: .leading, spacing: 8) {
+      placeholder
+      hydrated
+    }
+    .frame(width: 180, alignment: .leading)
+    .padding(12)
+    .background(.black)
+    .environment(\.colorScheme, .dark))
+    renderer.scale = 3
+    let attachment = XCTAttachment(image: try XCTUnwrap(renderer.uiImage))
+    attachment.name = "Repost attribution before and after profile hydration"
+    attachment.lifetime = .keepAlways
+    add(attachment)
+  }
+
+  @MainActor
+  func testRepostErrorKeepsRetryBelowItsMessageAtNarrowAndWideWidths() throws {
+    let title = "Couldn’t load the reposted note."
+    let symbol = "exclamationmark.arrow.triangle.2.circlepath"
+    let unavailable = EventReferenceStatus(title: title, systemImage: symbol, alignsWithPost: true)
+    let retryable = EventReferenceStatus(
+      title: title, systemImage: symbol, alignsWithPost: true, onRetry: {}
+    )
+
+    for (width, textSize) in [(375.0, DynamicTypeSize.large), (220.0, .accessibility2)] {
+      let proposal = CGSize(width: width, height: 500)
+      let messageSize = UIHostingController(rootView: unavailable.dynamicTypeSize(textSize))
+        .sizeThatFits(in: proposal)
+      let retrySize = UIHostingController(rootView: retryable.dynamicTypeSize(textSize))
+        .sizeThatFits(in: proposal)
+      XCTAssertLessThanOrEqual(retrySize.width, width)
+      XCTAssertGreaterThan(retrySize.height, messageSize.height + 12)
+    }
+
+    let renderer = ImageRenderer(content: VStack(alignment: .leading, spacing: 8) {
+      EventRepostAttribution(displayName: "dfralan", isVerified: true)
+        .padding(.leading, EventCardLayoutMetrics.contentLeadingInset)
+      retryable
+    }
+    .frame(width: 320, alignment: .leading)
+    .padding(12)
+    .background(.black)
+    .environment(\.colorScheme, .dark))
+    renderer.scale = 3
+    let attachment = XCTAttachment(image: try XCTUnwrap(renderer.uiImage))
+    attachment.name = "Inline repost error and retry"
+    attachment.lifetime = .keepAlways
+    add(attachment)
+  }
+
+  @MainActor
+  func testRepostMenuTargetsStaySeparateBeforeAndAfterTheOriginalLoads() throws {
+    let original = try event(
+      id: pollID, kind: 1068, publicKey: alice,
+      tags: [["option", "a", "Yes"], ["option", "b", "No"]], content: "Ship it?"
+    )
+    let originalRelay = "wss://original.example"
+    let wrapperID = String(repeating: "6", count: 64)
+    let repost = try event(
+      id: wrapperID, kind: 16, publicKey: bob,
+      tags: [["e", original.id, originalRelay], ["p", alice], ["k", "1068"]]
+    )
+    let pending = try XCTUnwrap(FeedItem(networkEvent: repost))
+    let standalone = try XCTUnwrap(FeedItem(networkEvent: original))
+    let resolved = try XCTUnwrap(pending.resolvingRepost(with: standalone))
+    for row in [pending, resolved] {
+      let model = EventViewModel(feedItem: row)
+      let wrapper = try XCTUnwrap(model.repost?.reference)
+      XCTAssertEqual(wrapper.id, wrapperID)
+      XCTAssertEqual(wrapper.kind, 16)
+      XCTAssertEqual(wrapper.publicKey, bob)
+      XCTAssertEqual(model.originalReference.id, original.id)
+      XCTAssertEqual(model.originalReference.kind, 1068)
+      XCTAssertEqual(model.originalReference.publicKey, alice)
+      XCTAssertEqual(model.originalReference.relayHints, [originalRelay])
+    }
+
+    let suite = "repost-visibility-\(UUID().uuidString)"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let safety = ContentSafetyStore(defaults: defaults)
+    XCTAssertFalse(safety.shouldHide(feedItem: pending))
+    XCTAssertTrue(safety.hideEvent(wrapperID))
+    XCTAssertTrue(safety.shouldHide(feedItem: pending))
+    XCTAssertTrue(safety.shouldHide(feedItem: resolved))
+    XCTAssertFalse(safety.shouldHide(feedItem: standalone))
+    XCTAssertTrue(safety.unhideEvent(wrapperID))
+    XCTAssertTrue(safety.hideEvent(original.id))
+    XCTAssertTrue(safety.shouldHide(feedItem: standalone))
+    XCTAssertTrue(safety.shouldHide(feedItem: resolved))
+  }
+
+  @MainActor
+  func testRepostedReplyKeepsParentAndExplicitQuoteInBothFeedResolutionPaths() throws {
+    func uniqueID() -> String {
+      UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased() + alice.prefix(32)
+    }
+
+    let parentEvent = try event(
+      id: uniqueID(), kind: 1, publicKey: alice,
+      content: "The original conversation.\nA second line for the parent."
+    )
+    let parent = try XCTUnwrap(FeedItem(networkEvent: parentEvent))
+    let quotedReference = NostrEventReference(id: parent.eventId)
+    let parentLink = try XCTUnwrap(quotedReference.encodedIdentifier)
+    let reply = try XCTUnwrap(FeedItem(networkEvent: try event(
+      id: uniqueID(), kind: 1, publicKey: bob,
+      tags: [["e", parent.eventId, "wss://parent.example", "root", alice]],
+      content: "A reply to this conversation.\nnostr:\(parentLink)"
+    ), includeReplies: true))
+    let repostEvent = try event(
+      id: uniqueID(), kind: 6, publicKey: carol,
+      tags: [["e", reply.eventId], ["p", bob]]
+    )
+    let pending = try XCTUnwrap(FeedItem(networkEvent: repostEvent))
+    let resolved = try XCTUnwrap(pending.resolvingRepost(with: reply))
+    let resolvedModel = EventViewModel(feedItem: resolved)
+    let presentation = EventRenderCache.shared.rendered(for: resolvedModel)
+
+    XCTAssertFalse(resolved.isReply)
+    XCTAssertNil(ThreadReplyContext(feedItem: pending))
+    XCTAssertEqual(resolvedModel.replyContext, ThreadReplyContext(feedItem: reply))
+    XCTAssertEqual(resolvedModel.replyParentReference?.id, parent.eventId)
+    XCTAssertEqual(resolvedModel.replyParentReference?.relayHints, ["wss://parent.example"])
+    XCTAssertEqual(presentation.referenceEmbeds, [.event(quotedReference)])
+
+    let data = NostrData.shared
+    data.rememberTextNote(parent)
+    defer {
+      data.forgetTextNote(eventID: parent.eventId)
+      data.forgetTextNote(eventID: reply.eventId)
+    }
+
+    let suite = "repost-reply-\(UUID().uuidString)"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let keyManager = KeyManager()
+    let coordinator = Coordinator(defaults: defaults)
+    let safety = ContentSafetyStore(defaults: defaults)
+
+    func height(of item: FeedItem) -> CGFloat {
+      let view = FeedEventView(feedItem: item)
+        .environmentObject(data)
+        .environmentObject(keyManager)
+        .environmentObject(coordinator)
+        .environmentObject(safety)
+        .environmentObject(AppNavigation())
+        .environmentObject(EventMediaPresenter())
+        .environmentObject(FeedEventPresenter())
+        .modelContainer(data.modelContainer)
+      return UIHostingController(rootView: view)
+        .sizeThatFits(in: CGSize(width: 340, height: 2000)).height
+    }
+
+    let placeholder = height(of: pending)
+    data.rememberTextNote(reply)
+    let cachedLookup = height(of: pending)
+    let feedRow = height(of: resolved)
+    XCTAssertGreaterThan(cachedLookup, placeholder + 60)
+    XCTAssertGreaterThan(feedRow, placeholder + 60)
+    XCTAssertEqual(cachedLookup, feedRow, accuracy: 4)
+  }
 
   /// Measure unattached hosts so no appearance task can resolve the quote
   /// before its first sizing pass. Recreating the host simulates cell reuse.
@@ -166,6 +347,9 @@ final class EmbeddedEventTests: XCTestCase {
     )
     XCTAssertNil(data.cachedQuote(for: NostrEventReference(id: pollEventID, kind: 1)))
     XCTAssertNil(data.cachedQuote(for: NostrEventReference(id: noteID, kind: LookupOnlyEventKind.poll)))
+    XCTAssertNil(data.cachedQuote(for: NostrEventReference(id: pollEventID, kind: LookupOnlyEventKind.picture)))
+    XCTAssertNil(data.cachedQuote(for: NostrEventReference(id: pollEventID, publicKey: alice)))
+    XCTAssertNil(data.cachedQuote(for: NostrEventReference(id: noteID, kind: 999)))
   }
 
   // MARK: naddr
@@ -507,7 +691,7 @@ final class EmbeddedEventTests: XCTestCase {
 
   // MARK: Lookup-only events
 
-  func testOnlyPollsVoiceMessagesAndPicturePostsAreLookupOnly() {
+  func testTypedPostKindsSupportedByReferenceLookup() {
     XCTAssertEqual(LookupOnlyEventKind.all, [1068, 1222, 1244, 20])
     XCTAssertTrue(LookupOnlyEventKind.contains(1068))
     XCTAssertTrue(LookupOnlyEventKind.contains(20))
@@ -522,7 +706,7 @@ final class EmbeddedEventTests: XCTestCase {
     XCTAssertEqual(filter["limit"] as? Int, 1)
   }
 
-  func testLookupOnlyEventKeepsKindAuthorAndTagsAndNeverBecomesANote() throws {
+  func testPollReferenceKeepsKindAuthorAndTagsAndNeverBecomesATextNote() throws {
     let poll = try event(
       id: pollID,
       kind: 1068,
@@ -543,7 +727,172 @@ final class EmbeddedEventTests: XCTestCase {
     // A kind the app cannot preserve is rejected, never read as a note.
     XCTAssertNil(LookupOnlyEvent(event: try event(kind: 1, publicKey: alice, content: "hi")))
     XCTAssertNil(LookupOnlyEvent(event: try event(kind: 1111, publicKey: alice, content: "hi")))
-    XCTAssertNil(FeedItem(networkEvent: poll), "Feeds still take notes and reposts only")
+    let item = try XCTUnwrap(FeedItem(networkEvent: poll))
+    XCTAssertEqual(item.kind, NostrPoll.kind)
+    XCTAssertEqual(item.poll, parsed)
+    XCTAssertNil(item.standaloneNoteItem)
+  }
+
+  func testPublishedPollSurvivesFeedStorageAndUsesNIP22ForComments() async throws {
+    var draft = NIP88.PollDraft()
+    draft.choices[0].text = "First"
+    XCTAssertFalse(draft.canPublish(question: "Pick #swift"))
+    draft.choices[1].text = "Second"
+    draft.allowsMultipleAnswers = true
+    draft.endsAt = Date(timeIntervalSinceNow: 3_600)
+    let relay = try XCTUnwrap(URL(string: "wss://poll.example"))
+    let publication = try XCTUnwrap(draft.publication(
+      question: "Pick #swift", relayURLs: [relay], contentWarning: .none
+    ))
+    let event = try NostrEventFactory.signedEvent(
+      privateKeyHex: String(repeating: "1", count: 64),
+      kind: publication.kind, tags: publication.tags, content: publication.content,
+      createdAt: Timestamp(date: Date())
+    )
+    let store = try NostrEventStore(writer: DatabaseQueue())
+    try await store.insert([event])
+    let items = FeedStoreReader.items(
+      scope: .verse(authors: [], hashtags: ["swift"]), through: Date(), limit: 10, store: store
+    )
+    let item = try XCTUnwrap(items.first)
+    let poll = try XCTUnwrap(item.poll)
+    XCTAssertEqual(item.id, event.id)
+    XCTAssertEqual(item.pubkey, event.publicKey)
+    XCTAssertEqual(item.tags, event.tags.map(NostrTag.init(eventTag:)))
+    XCTAssertEqual(poll.options.map(\.label), ["First", "Second"])
+    XCTAssertEqual(poll.relayHints, [relay.absoluteString])
+    XCTAssertTrue(poll.isMultipleChoice)
+    XCTAssertFalse(item.isReply)
+    XCTAssertEqual(FeedStoreReader.items(ids: [event.id], store: store), [item])
+    let presentation = EventViewModel(feedItem: item)
+    XCTAssertEqual(presentation.kind, 1068)
+    XCTAssertEqual(presentation.poll, poll)
+    XCTAssertEqual(presentation.threadTarget.commentProtocol, .nip22)
+
+    let focused = try XCTUnwrap(ThreadItem(event: event))
+    XCTAssertEqual(focused.poll, poll)
+    let reply = try NIP22ThreadStrategy().makeReplyDraft(
+      content: "My comment", target: focused.target, parseProfileMentions: false
+    )
+    XCTAssertEqual(reply.kind.integerValue, 1111)
+    XCTAssertTrue(reply.tags.contains { $0.id == "K" && $0.otherInformation.first == "1068" })
+
+    let malformed = try self.event(
+      kind: 1068, publicKey: alice, tags: [["option", "a", "Only"]], content: "Pick?"
+    )
+    XCTAssertNil(FeedItem(networkEvent: malformed))
+    XCTAssertNil(ThreadItem(event: malformed))
+  }
+
+  func testPublishedPicturePostSurvivesFeedStorageAndUsesNIP22ForComments() async throws {
+    XCTAssertNil(NIP68.picturePost(title: "Empty", description: "No pics", mediaMetadata: []))
+    XCTAssertTrue(MediaUploadPolicy.canAdd(.image, to: Array(repeating: .image, count: 19), maximumImageCount: NostrPicturePost.maximumPictures))
+    XCTAssertFalse(MediaUploadPolicy.canAdd(.image, to: Array(repeating: .image, count: 20), maximumImageCount: NostrPicturePost.maximumPictures))
+
+    let pic1 = "https://cdn.example.com/1.jpg"
+    let pic2 = "https://cdn.example.com/2.jpg"
+    let draft = try XCTUnwrap(NIP68.picturePost(
+      title: " Sunset Walk ",
+      description: "Golden hour #photography",
+      mediaMetadata: [
+        [["url", pic1], ["m", "image/jpeg"], ["dim", "1200x800"]],
+        [["url", pic2], ["m", "image/jpeg"], ["dim", "800x1000"]],
+      ],
+      isSensitive: true,
+      sensitiveReason: "flash"
+    ))
+    let event = try NostrEventFactory.signedEvent(
+      privateKeyHex: String(repeating: "2", count: 64),
+      kind: draft.kind, tags: draft.tags, content: draft.content,
+      createdAt: Timestamp(date: Date())
+    )
+    XCTAssertEqual(event.kind.integerValue, 20)
+
+    let store = try NostrEventStore(writer: DatabaseQueue())
+    try await store.insert([event])
+    let items = FeedStoreReader.items(
+      scope: .verse(authors: [], hashtags: ["photography"]), through: Date(), limit: 10, store: store
+    )
+    let item = try XCTUnwrap(items.first)
+    XCTAssertEqual(item.id, event.id)
+    XCTAssertEqual(item.kind, 20)
+    XCTAssertTrue(item.isSensitiveContent)
+    XCTAssertEqual(item.sensitiveContentReason, "flash")
+    guard case .picture(let picturePost) = item.typedContent else {
+      return XCTFail("Expected picture post typed content")
+    }
+    XCTAssertEqual(picturePost.title, "Sunset Walk")
+    XCTAssertEqual(picturePost.description, "Golden hour #photography")
+    XCTAssertEqual(picturePost.pictures.map(\.url.absoluteString), [pic1, pic2])
+
+    let model = EventViewModel(feedItem: item)
+    XCTAssertEqual(model.kind, 20)
+    XCTAssertEqual(model.threadTarget.commentProtocol, .nip22)
+
+    let focused = try XCTUnwrap(ThreadItem(event: event))
+    let reply = try NIP22ThreadStrategy().makeReplyDraft(
+      content: "Great light", target: focused.target, parseProfileMentions: false
+    )
+    XCTAssertEqual(reply.kind.integerValue, 1111)
+    XCTAssertTrue(reply.tags.contains { $0.id == "K" && $0.otherInformation.first == "20" })
+  }
+
+  func testPublishedVoiceMessageSurvivesFeedStorageAndPreservesWaveformAndNIP22() async throws {
+    XCTAssertNil(NIPA0.voiceMessage(audioURL: URL(string: "file:///tmp/local.m4a")!, metadataTags: []))
+
+    let audioURL = try XCTUnwrap(URL(string: "https://cdn.example.com/voice.m4a"))
+    let waveformTags = NIPA0.imetaMetadataTags(samples: [0.2, 0.8, 0.5], duration: 12.5)
+    let metadata = [["url", audioURL.absoluteString], ["m", "audio/mp4"]] + waveformTags
+    let draft = try XCTUnwrap(NIPA0.voiceMessage(
+      audioURL: audioURL,
+      metadataTags: metadata,
+      isSensitive: false
+    ))
+    let event = try NostrEventFactory.signedEvent(
+      privateKeyHex: String(repeating: "3", count: 64),
+      kind: draft.kind, tags: draft.tags, content: draft.content,
+      createdAt: Timestamp(date: Date())
+    )
+    XCTAssertEqual(event.kind.integerValue, 1222)
+    XCTAssertEqual(event.content, audioURL.absoluteString)
+
+    let store = try NostrEventStore(writer: DatabaseQueue())
+    try await store.insert([event])
+    let storedItem = try XCTUnwrap(FeedStoreReader.items(ids: [event.id], store: store).first)
+    XCTAssertEqual(storedItem.kind, 1222)
+    guard case .voiceMessage(let voice) = storedItem.typedContent else {
+      return XCTFail("Expected voice message typed content")
+    }
+    XCTAssertEqual(voice.url, audioURL)
+    XCTAssertEqual(voice.duration, 12.5, accuracy: 0.01)
+    XCTAssertEqual(voice.samples.count, NostrVoiceMessage.maximumBars)
+    XCTAssertFalse(voice.isReply)
+
+    let model = EventViewModel(feedItem: storedItem)
+    XCTAssertEqual(model.kind, 1222)
+    XCTAssertEqual(model.threadTarget.commentProtocol, .nip22)
+
+    let focused = try XCTUnwrap(ThreadItem(event: event))
+    let reply = try NIP22ThreadStrategy().makeReplyDraft(
+      content: "Nice note", target: focused.target, parseProfileMentions: false
+    )
+    XCTAssertEqual(reply.kind.integerValue, 1111)
+    XCTAssertTrue(reply.tags.contains { $0.id == "K" && $0.otherInformation.first == "1222" })
+  }
+
+  @MainActor
+  func testNativeVoiceURLIsRenderedOnlyByThePlayer() throws {
+    let audio = "https://cdn.example.com/r.ogg"
+    let voice = try event(kind: 1222, publicKey: alice, content: audio)
+    let lookup = try XCTUnwrap(LookupOnlyEvent(event: voice))
+    let direct = EventViewModel(feedItem: try XCTUnwrap(lookup.post))
+    let presentation = EventRenderCache.shared.rendered(for: direct)
+    guard case .voiceMessage(let message) = direct.typedContent else { return XCTFail("Missing voice player") }
+    XCTAssertEqual(direct.id, voice.id)
+    XCTAssertEqual(direct.threadTarget.focused.nostrKind, 1222)
+    XCTAssertEqual(message.url.absoluteString, audio)
+    XCTAssertNil(presentation.contentFormatted)
+    XCTAssertTrue(presentation.embeds.isEmpty)
   }
 
   func testPicturePostReadsItsPicturesTitleAndDescription() throws {
@@ -919,6 +1268,131 @@ final class EmbeddedEventTests: XCTestCase {
     )
   }
 
+  @MainActor
+  func testLookedUpNIP22CommentPreservesKindThreadTargetAndStaysOutOfFeeds() throws {
+    let rootID = String(repeating: "7", count: 64)
+    let comment = try event(
+      id: String(repeating: "8", count: 64),
+      kind: 1111,
+      publicKey: alice,
+      createdAt: 1_700_000_500,
+      tags: [
+        ["E", rootID, "", bob],
+        ["K", "1068"],
+        ["P", bob],
+        ["e", rootID, "", bob],
+        ["k", "1068"],
+        ["p", bob],
+      ],
+      content: "Quoted NIP-22 comment"
+    )
+
+    XCTAssertNil(FeedItem(networkEvent: comment, includeReplies: true))
+
+    let lookedUp = try XCTUnwrap(NostrRelay.lookedUpItems([comment], eventID: comment.id).first)
+    XCTAssertEqual(lookedUp.kind, 1111)
+    XCTAssertTrue(lookedUp.isReply)
+    XCTAssertEqual(lookedUp.nativeThreadTarget?.commentProtocol, .nip22)
+    XCTAssertEqual(lookedUp.nativeThreadTarget?.root.eventID, rootID)
+
+    let model = EventViewModel(feedItem: lookedUp)
+    XCTAssertEqual(model.kind, 1111)
+    XCTAssertEqual(model.threadTarget.commentProtocol, .nip22)
+
+    let typedReference = NostrEventReference(id: comment.id, kind: 1111, publicKey: alice)
+    let untypedReference = NostrEventReference(id: comment.id, publicKey: alice)
+    let noteOnlyReference = NostrEventReference(id: comment.id, kind: 1, publicKey: alice)
+    XCTAssertEqual(typedReference.lookupTextNoteKinds, [.custom(1111)])
+    XCTAssertEqual(untypedReference.lookupTextNoteKinds, [.textNote, .custom(1111)])
+    XCTAssertEqual(noteOnlyReference.lookupTextNoteKinds, [.textNote])
+
+    NostrData.shared.rememberTextNote(lookedUp)
+    if case .note(let cachedTyped)? = NostrData.shared.cachedQuote(for: typedReference) {
+      XCTAssertEqual(cachedTyped.kind, 1111)
+    } else {
+      XCTFail("Expected kind 1111 reference to resolve from session cache")
+    }
+    if case .note(let cachedUntyped)? = NostrData.shared.cachedQuote(for: untypedReference) {
+      XCTAssertEqual(cachedUntyped.kind, 1111)
+    } else {
+      XCTFail("Expected untyped reference to resolve remembered kind 1111 comment")
+    }
+    XCTAssertNil(NostrData.shared.cachedQuote(for: noteOnlyReference))
+  }
+
+  @MainActor
+  func testPastedNEventAndNestedNIP22CommentDecodeForPublicCacheLookup() throws {
+    let outerToken = "nevent1qqsps5497q4yy57cn9evlutwvjnjru4vtzvzp2u3dy2adv2r0fvn0zszyruct5cfr97gqhshr8rnrpd4wn7raeq86lqmv9taa6vudt8ztxdmkqcyqqqqqqg8re55y"
+    guard case .event(let outer)? = NostrPastedIdentifier(outerToken) else {
+      return XCTFail("Expected pasted nevent to parse")
+    }
+    XCTAssertEqual(outer.id, "1852a5f02a4253d89972cff16e64a721f2ac589820ab916915d6b1437a59378a")
+    XCTAssertEqual(outer.publicKey, "f985d309197c805e1719c73185b574fc3ee407d7c1b6157dee99c6ace2599bbb")
+    XCTAssertEqual(outer.kind, 1)
+    XCTAssertTrue(EmbeddedEventLookup.canUsePublicCache(for: outer))
+
+    let innerToken = "nevent1qqsdp23zmqfcfzs26q069gjsr5rlthk2pzlxa2vx9apwlntdvqejseszyrv3ry0rpcqygju59s8g9jk5wzej4ut3wexzyad7uz7ejdm7l4q82qcyqqqqg4c7hta6e"
+    guard case .event(let inner)? = NostrPastedIdentifier(innerToken) else {
+      return XCTFail("Expected nested kind 1111 nevent to parse")
+    }
+    XCTAssertEqual(inner.id, "d0aa22d813848a0ad01fa2a2501d07f5deca08be6ea9862f42efcd6d60332866")
+    XCTAssertEqual(inner.publicKey, "d91191e30e00444b942c0e82cad470b32af171764c2275bee0bd99377efd4075")
+    XCTAssertEqual(inner.kind, 1111)
+    XCTAssertTrue(EmbeddedEventLookup.canUsePublicCache(for: inner))
+  }
+
+  @MainActor
+  func testPastedRepostLooksUpItsOwnIDAndKeepsTheOriginalReference() async throws {
+    let store = try NostrEventStore(writer: DatabaseQueue())
+    let original = try NostrEventFactory.signedEvent(
+      privateKeyHex: String(repeating: "1", count: 64), kind: .textNote, tags: [],
+      content: "A note that was reposted", createdAt: Timestamp(timestamp: 1_700_000_000)
+    )
+    let signedCopy = String(decoding: try JSONEncoder().encode(original), as: UTF8.self)
+
+    for content in ["", signedCopy] {
+      let draft = NIP18.repost(
+        eventID: original.id, publicKey: original.publicKey, eventKind: 1,
+        relayHint: "wss://relay.example", originalEventJSON: content
+      )
+      let wrapper = try NostrEventFactory.signedEvent(
+        privateKeyHex: String(repeating: "2", count: 64), kind: draft.kind, tags: draft.tags,
+        content: draft.content, createdAt: Timestamp(timestamp: 1_700_000_001)
+      )
+      let link = NostrEventReference(id: wrapper.id, kind: 6, publicKey: wrapper.publicKey).canonicalLink
+      guard case .event(let reference)? = NostrPastedIdentifier(link) else {
+        return XCTFail("Expected a pasted repost reference")
+      }
+      XCTAssertTrue(reference.isRepost)
+      XCTAssertTrue(EmbeddedEventLookup.canUsePublicCache(for: reference))
+      try await store.insert([wrapper])
+      let result = await JobRunner().run(EventReferenceLookupJob(
+        reference: reference, allowsExternalRelayReads: false, nostrData: .shared, store: store
+      ))
+      guard case .note(let item) = result else { return XCTFail("Expected the cached repost") }
+      XCTAssertEqual(item.id, wrapper.id)
+      XCTAssertEqual(item.repost?.reference.kind, 6)
+      XCTAssertEqual(item.repost?.publicKey, wrapper.publicKey)
+      XCTAssertEqual(item.repost?.originalReference?.id, original.id)
+      XCTAssertEqual(item.unresolvedRepostReference != nil, content.isEmpty)
+    }
+  }
+
+  @MainActor
+  func testPublicCacheRequiresApprovalUnlessItsExactURLIsConfigured() async throws {
+    let reference = NostrEventReference(id: pollID, kind: 1111)
+    let cache = EmbeddedEventLookup.publicCacheRelay
+    let sameHostDifferentPath = try XCTUnwrap(URL(string: "wss://cache2.primal.net/other"))
+    XCTAssertEqual(EmbeddedEventLookup.externalCacheRelayURLs(for: reference, activeRelayURLs: []), [cache])
+    XCTAssertEqual(EmbeddedEventLookup.externalCacheRelayURLs(for: reference, activeRelayURLs: [sameHostDifferentPath]), [cache])
+    XCTAssertTrue(EmbeddedEventLookup.externalCacheRelayURLs(for: reference, activeRelayURLs: [cache]).isEmpty)
+
+    let gated = await EmbeddedEventLookup.lookupOnPublicCache(
+      reference, activeRelayURLs: [], allowsExternalRelayReads: false
+    )
+    XCTAssertNil(gated.value)
+  }
+
   private func event(
     id: String = String(repeating: "e", count: 64),
     kind: Int,
@@ -1128,6 +1602,36 @@ final class EmbeddedEventTests: XCTestCase {
       second.attributedContent.runs.contains { $0.link == NostrInlineText.profileURL(for: mentioned) }
     )
   }
+
+  func testEventPublicationTimeShowsYearOnlyForPastYears() throws {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+    calendar.locale = Locale(identifier: "en_US_POSIX")
+
+    let now = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 12, day: 20, hour: 12)))
+    let recentSameYear = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 6, day: 12, hour: 12)))
+    let pastYear = try XCTUnwrap(calendar.date(from: DateComponents(year: 2025, month: 9, day: 7, hour: 12)))
+    let threeDaysAgo = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 12, day: 17, hour: 12)))
+
+    XCTAssertEqual(EventDateFormatting.publicationLabel(for: threeDaysAgo, now: now, calendar: calendar), "3d")
+
+    let sameYearLabel = EventDateFormatting.publicationLabel(for: recentSameYear, now: now, calendar: calendar)
+    XCTAssertFalse(sameYearLabel.contains("2026"), sameYearLabel)
+
+    let pastYearLabel = EventDateFormatting.publicationLabel(for: pastYear, now: now, calendar: calendar)
+    XCTAssertTrue(pastYearLabel.contains("2025"), pastYearLabel)
+
+    let sameYearCalendar = EventDateFormatting.calendarDate(for: recentSameYear, relativeTo: now, calendar: calendar)
+    XCTAssertEqual(sameYearCalendar, sameYearLabel)
+
+    let pastYearCalendar = EventDateFormatting.calendarDate(for: pastYear, relativeTo: now, calendar: calendar)
+    XCTAssertEqual(pastYearCalendar, pastYearLabel)
+
+    let january = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 1, day: 1, hour: 1)))
+    let december = january.addingTimeInterval(-2 * 3_600)
+    let newYearLabel = EventDateFormatting.publicationLabel(for: december, now: january, calendar: calendar)
+    XCTAssertTrue(newYearLabel.contains("2025"), newYearLabel)
+  }
 }
 
 /// The Search video grid: which notes are videos, how far a load reads, how
@@ -1136,6 +1640,37 @@ final class EmbeddedEventTests: XCTestCase {
 final class VideoFeedTests: XCTestCase {
   private let alice = String(repeating: "a1", count: 32)
   private let bob = String(repeating: "b2", count: 32)
+
+  func testReelTailHandsOffToTheFirstNewVideoAndStaysOnEmptyResults() {
+    let previous = ["first", "last"]
+    XCTAssertEqual(VideoReelPage.tail.fillingTail(previousIDs: previous, updatedIDs: previous), .tail)
+    XCTAssertEqual(VideoReelPage.tail.fillingTail(previousIDs: previous, updatedIDs: ["last"]), .tail)
+    let updated = ["first", "last", "next", "later"]
+    XCTAssertEqual(VideoReelPage.tail.fillingTail(previousIDs: previous, updatedIDs: updated), .video("next"))
+    XCTAssertEqual(VideoReelPage.video("last").fillingTail(previousIDs: previous, updatedIDs: updated), .video("last"))
+  }
+
+  @MainActor
+  func testReelFooterKeepsAvatarAnchorWithOrWithoutCaptionContent() {
+    func footerHeight(caption: String, typeSize: DynamicTypeSize) -> CGFloat {
+      let footer = VideoReelFooter(insets: EdgeInsets(top: 44, leading: 0, bottom: 34, trailing: 0)) {
+        Circle().frame(width: VideoReelFooterMetrics.avatarSize, height: VideoReelFooterMetrics.avatarSize)
+      } caption: {
+        Text(caption).font(.subheadline).lineLimit(2)
+      } actions: {
+        Color.clear.frame(height: 0)
+      }
+      return UIHostingController(rootView: footer.dynamicTypeSize(typeSize))
+        .sizeThatFits(in: CGSize(width: 320, height: 300)).height
+    }
+
+    for size in [DynamicTypeSize.large, .accessibility2] {
+      let placeholder = footerHeight(caption: "", typeSize: size)
+      XCTAssertGreaterThan(placeholder, VideoReelFooterMetrics.avatarSize + 46)
+      XCTAssertEqual(footerHeight(caption: "One line", typeSize: size), placeholder, accuracy: 0.5)
+      XCTAssertEqual(footerHeight(caption: "A caption\nwith a second line", typeSize: size), placeholder, accuracy: 0.5)
+    }
+  }
 
   func testVideoLinksAndDeclaredVideosAreCandidates() {
     XCTAssertTrue(
@@ -1309,6 +1844,36 @@ final class VideoFeedTests: XCTestCase {
   func testYouTubeLinkAloneIsNotAReelVideo() {
     let item = note("yt-only", at: 100, content: "Listen https://www.youtube.com/watch?v=dQw4w9WgXcQ")
     XCTAssertTrue(VideoNoteDetection.videoItems(in: [item]).isEmpty)
+  }
+
+  @MainActor
+  func testMixedVideoPostOnlyReplacesPermanentlyUnplayableFilePreview() throws {
+    let url = try XCTUnwrap(URL(string: "https://media.example/video.mp4"))
+    let presentation = EventRenderCache.shared.rendered(
+      id: "youtube-with-video-file",
+      content: "\(url.absoluteString)\n\nYT\nhttps://youtu.be/6Knw_GxXPHg"
+    )
+    XCTAssertEqual(presentation.videoUrl, url)
+    XCTAssertEqual(presentation.youTube?.videoID, "6Knw_GxXPHg")
+
+    let suite = "MixedVideoPost.\(UUID().uuidString)"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let playability = VideoPlayabilityStore(defaults: defaults)
+    func previewHeight() -> CGFloat {
+      let view = EventVideoWithYouTubeAlternative(url: url, playability: playability) {
+        Color.clear.frame(height: 160)
+      }
+      return UIHostingController(rootView: view).sizeThatFits(in: CGSize(width: 300, height: 300)).height
+    }
+
+    XCTAssertEqual(previewHeight(), 160)
+    playability.recordFailure(URLError(.timedOut), for: url)
+    XCTAssertEqual(previewHeight(), 160)
+    playability.recordFailure(VideoPictureUnavailableError(), for: url)
+    XCTAssertLessThan(previewHeight(), 60)
+    playability.recordPlayable(url)
+    XCTAssertEqual(previewHeight(), 160)
   }
 
   func testWatcherSummaryShowsHashtagsAndPeopleInOrderAndHowManyMore() throws {

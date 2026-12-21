@@ -17,8 +17,11 @@ import UIKit
 /// The avatar and name of an embed's author. Reads the stored profile and
 /// asks relays for it when it is not stored yet.
 struct EmbeddedAuthorLabel: View {
+  static let defaultAvatarSize: CGFloat = 24
+  static let avatarSpacing: CGFloat = 8
+
   let publicKey: String
-  var avatarSize: CGFloat = 24
+  let avatarSize: CGFloat
   var allowsExternalRelayReads: Bool = false
 
   @EnvironmentObject private var nostrData: NostrData
@@ -26,7 +29,7 @@ struct EmbeddedAuthorLabel: View {
 
   init(
     publicKey: String,
-    avatarSize: CGFloat = 24,
+    avatarSize: CGFloat = EmbeddedAuthorLabel.defaultAvatarSize,
     allowsExternalRelayReads: Bool = false
   ) {
     let key = publicKey.lowercased()
@@ -39,7 +42,7 @@ struct EmbeddedAuthorLabel: View {
   }
 
   var body: some View {
-    HStack(spacing: 8) {
+    HStack(spacing: Self.avatarSpacing) {
       AvatarView(publicKey: publicKey, url: profiles.first?.avatarUrl, size: avatarSize)
       Text(displayName)
         .font(.footnote)
@@ -89,7 +92,7 @@ struct ExternalRelayApprovalCard: View {
   private var explanation: LocalizedStringKey {
     switch subject {
     case .event:
-      "Loading this event would contact \(relaySummary). That relay can see your IP address and the event you request."
+      "Loading this post may contact \(relaySummary) or other external relays, including public caches. They can see your IP address and what you request."
     case .profile:
       "Loading this profile's posts and details from its own relays would contact \(relaySummary). That relay can see your IP address and the profile you request."
     }
@@ -110,7 +113,7 @@ struct ExternalRelayApprovalCard: View {
           .controlSize(.small)
       } else {
         Label("Authenticate and Load", systemImage: "lock.shield")
-          .font(.subheadline.weight(.semibold))
+          .font(.subheadline.bold())
           .foregroundStyle(.tint)
       }
     }
@@ -154,7 +157,10 @@ struct ArticleReferencePreview: View {
       Group {
         switch phase {
         case .loading:
-          MentionedNoteSkeleton(accessibilityLabel: "Loading article")
+          AddressableEmbedSkeleton(
+            accessibilityLabel: "Loading article",
+            textSpacing: AddressableEmbedLayout.spacing
+          )
         case .resolved(let article):
           ArticleCard(article: article) {
             EmbeddedAuthorLabel(
@@ -248,22 +254,23 @@ struct ArticleReferencePreview: View {
 /// quoted poll or voice message, and an article. One style, so they read as the
 /// same kind of thing in a post.
 struct EmbedCardChrome: ViewModifier {
-  static let cornerRadius: CGFloat = 12
+  static let cornerRadius: CGFloat = 14
   static let padding: CGFloat = 14
 
   func body(content: Content) -> some View {
+    let shape = RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
     content
       .frame(maxWidth: .infinity, alignment: .leading)
       .padding(Self.padding)
       .background(
         Color.secondary.opacity(0.08),
-        in: RoundedRectangle(cornerRadius: Self.cornerRadius)
+        in: shape
       )
       .overlay {
-        RoundedRectangle(cornerRadius: Self.cornerRadius)
+        shape
           .stroke(Color.secondary.opacity(0.16), lineWidth: 1)
       }
-      .contentShape(RoundedRectangle(cornerRadius: Self.cornerRadius))
+      .contentShape(shape)
   }
 }
 
@@ -274,12 +281,68 @@ extension View {
   }
 }
 
+private enum AddressableEmbedLayout {
+  static let spacing: CGFloat = 10
+  static let summarySpacing: CGFloat = 4
+  static let footerSpacing: CGFloat = 8
+  static let footerTopPadding: CGFloat = 4
+}
+
+private struct AddressableEmbedSkeleton: View {
+  let accessibilityLabel: String
+  var textSpacing = AddressableEmbedLayout.summarySpacing
+
+  @ScaledMetric(relativeTo: .footnote) private var metadataHeight: CGFloat = 16
+  @ScaledMetric(relativeTo: .headline) private var titleHeight: CGFloat = 21
+  @ScaledMetric(relativeTo: .subheadline) private var summaryHeight: CGFloat = 18
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: AddressableEmbedLayout.spacing) {
+      HStack {
+        Capsule().fill(SkeletonTone.strong).frame(width: 64, height: 10)
+        Spacer()
+        Capsule().fill(SkeletonTone.soft).frame(width: 44, height: 10)
+      }
+      .frame(height: metadataHeight)
+
+      VStack(alignment: .leading, spacing: textSpacing) {
+        Capsule()
+          .fill(SkeletonTone.strong)
+          .frame(maxWidth: 192)
+          .frame(height: 13)
+          .frame(height: titleHeight)
+        Capsule()
+          .fill(SkeletonTone.medium)
+          .frame(maxWidth: 230)
+          .frame(height: 10)
+          .frame(height: summaryHeight)
+      }
+
+      HStack(spacing: EmbeddedAuthorLabel.avatarSpacing) {
+        Circle()
+          .fill(SkeletonTone.strong)
+          .frame(
+            width: EmbeddedAuthorLabel.defaultAvatarSize,
+            height: EmbeddedAuthorLabel.defaultAvatarSize
+          )
+        Capsule().fill(SkeletonTone.medium).frame(width: 88, height: 10)
+        Spacer()
+        Capsule().fill(SkeletonTone.soft).frame(width: 48, height: 10)
+      }
+      .padding(.top, AddressableEmbedLayout.footerTopPadding)
+    }
+    .skeletonShimmer()
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel(accessibilityLabel)
+  }
+}
+
 struct ArticleCard<Author: View>: View {
   let article: NostrArticle
   @ViewBuilder let author: Author
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 10) {
+    VStack(alignment: .leading, spacing: AddressableEmbedLayout.spacing) {
       HStack(alignment: .firstTextBaseline, spacing: 6) {
         Label("Article", systemImage: "doc.text")
           .font(.footnote.weight(.semibold))
@@ -287,7 +350,7 @@ struct ArticleCard<Author: View>: View {
           .font(.footnote)
           .foregroundStyle(.secondary)
         Spacer(minLength: 8)
-        Text(article.publishedAt.embedCardText)
+        Text(EventDateFormatting.calendarDate(for: article.publishedAt))
           .font(.footnote)
           .foregroundStyle(.secondary)
       }
@@ -307,7 +370,7 @@ struct ArticleCard<Author: View>: View {
           .multilineTextAlignment(.leading)
       }
 
-      HStack(spacing: 8) {
+      HStack(spacing: AddressableEmbedLayout.footerSpacing) {
         author
         Spacer(minLength: 8)
         HStack(spacing: 4) {
@@ -317,20 +380,10 @@ struct ArticleCard<Author: View>: View {
         .font(.footnote.weight(.semibold))
         .foregroundStyle(.primary)
       }
-      .padding(.top, 4)
+      .padding(.top, AddressableEmbedLayout.footerTopPadding)
     }
     .accessibilityElement(children: .combine)
     .accessibilityAddTraits(.isLink)
-  }
-}
-
-private extension Date {
-  /// "Mar 4", with the year when it is not this one.
-  var embedCardText: String {
-    let sameYear = Calendar.current.isDate(self, equalTo: Date(), toGranularity: .year)
-    return sameYear
-      ? formatted(.dateTime.month(.abbreviated).day())
-      : formatted(.dateTime.month(.abbreviated).day().year())
   }
 }
 
@@ -385,7 +438,7 @@ struct AddressableReferencePreview: View {
       Group {
         switch phase {
         case .loading:
-          MentionedNoteSkeleton(accessibilityLabel: "Loading linked event")
+          AddressableEmbedSkeleton(accessibilityLabel: "Loading linked event")
         case .resolved(let summary):
           AddressableCard(
             summary: summary,
@@ -485,12 +538,12 @@ struct AddressableCard<Author: View>: View {
   @ViewBuilder let author: Author
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 10) {
+    VStack(alignment: .leading, spacing: AddressableEmbedLayout.spacing) {
       HStack(alignment: .firstTextBaseline, spacing: 6) {
         Label(summary.kindLabel, systemImage: summary.systemImage)
           .font(.footnote.weight(.semibold))
         Spacer(minLength: 8)
-        Text(summary.updatedAt.embedCardText)
+        Text(EventDateFormatting.calendarDate(for: summary.updatedAt))
           .font(.footnote)
           .foregroundStyle(.secondary)
       }
@@ -505,7 +558,7 @@ struct AddressableCard<Author: View>: View {
           )
         }
 
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: AddressableEmbedLayout.summarySpacing) {
           Text(summary.title)
             .font(.headline)
             .foregroundStyle(.primary)
@@ -523,7 +576,7 @@ struct AddressableCard<Author: View>: View {
         .frame(maxWidth: .infinity, alignment: .leading)
       }
 
-      HStack(spacing: 8) {
+      HStack(spacing: AddressableEmbedLayout.footerSpacing) {
         author
         Spacer(minLength: 8)
         HStack(spacing: 4) {
@@ -533,7 +586,7 @@ struct AddressableCard<Author: View>: View {
         .font(.footnote.weight(.semibold))
         .foregroundStyle(.primary)
       }
-      .padding(.top, 4)
+      .padding(.top, AddressableEmbedLayout.footerTopPadding)
     }
     .accessibilityElement(children: .combine)
     .accessibilityAddTraits(.isLink)
@@ -751,6 +804,31 @@ struct NostrPollView: View {
   }
 }
 
+struct PollOptionRowStyle: ViewModifier {
+  var share: Double = 0
+  var isChosen = false
+
+  func body(content: Content) -> some View {
+    content
+      .padding(.horizontal, 12)
+      .padding(.vertical, 10)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .background(alignment: .leading) {
+        GeometryReader { proxy in
+          Rectangle()
+            .fill(.tint)
+            .opacity(isChosen ? 0.45 : 0.3)
+            .frame(width: proxy.size.width * share)
+        }
+        .accessibilityHidden(true)
+      }
+      .background(Color(uiColor: .tertiarySystemFill))
+      .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+      .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+      .animation(.easeOut(duration: 0.25), value: share)
+  }
+}
+
 /// A poll's choices, results and footer, from plain values.
 struct NostrPollResultsView: View {
   let poll: NostrPoll
@@ -825,22 +903,7 @@ struct NostrPollResultsView: View {
           .foregroundStyle(.secondary)
       }
     }
-    .padding(.horizontal, 12)
-    .padding(.vertical, 10)
-    .frame(maxWidth: .infinity, alignment: .leading)
-    .background(alignment: .leading) {
-      GeometryReader { proxy in
-        // The app's tint (Settings > accent color), like the rest of the UI.
-        Rectangle()
-          .fill(.tint)
-          .opacity(isChosen(option) ? 0.45 : 0.3)
-          .frame(width: proxy.size.width * share)
-      }
-    }
-    .background(Color(uiColor: .tertiarySystemFill))
-    .clipShape(RoundedRectangle(cornerRadius: 8))
-    .contentShape(RoundedRectangle(cornerRadius: 8))
-    .animation(.easeOut(duration: 0.25), value: share)
+    .modifier(PollOptionRowStyle(share: share, isChosen: isChosen(option)))
   }
 
   private func isChosen(_ option: NostrPoll.Option) -> Bool {
@@ -898,6 +961,40 @@ enum NostrPollTallyCache {
 
 /// A NIP-A0 voice message in a post: the chat's player, fed by the remote file
 /// and the waveform the event carries.
+struct TypedPostInteraction: View {
+  let content: LookupOnlyEvent.Content?
+
+  var body: some View {
+    switch content {
+    case .poll(let poll):
+      NostrPollView(poll: poll)
+    case .voiceMessage(let message):
+      VoiceMessageEmbed(message: message)
+    case .picture, nil:
+      EmptyView()
+    }
+  }
+}
+
+struct PicturePostCaption: View {
+  let post: NostrPicturePost
+  var descriptionLineLimit: Int? = nil
+
+  var body: some View {
+    if !post.title.isEmpty {
+      Text(post.title)
+        .font(.subheadline.weight(.semibold))
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+    if !post.description.isEmpty {
+      Text(post.description)
+        .font(.subheadline)
+        .lineLimit(descriptionLineLimit)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+  }
+}
+
 struct VoiceMessageEmbed: View {
   let message: NostrVoiceMessage
 
@@ -958,6 +1055,29 @@ struct VoiceMessageEmbed: View {
       voterCount: 4,
       viewerChoices: []
     )
+
+    static let voice = NostrVoiceMessage(
+      url: URL(string: "https://media.example/voice.ogg")!,
+      samples: NostrVoiceMessage.bars(from: [0, 22, 9, 32, 5, 21, 3]),
+      duration: 14
+    )
+
+    static let picture = NostrPicturePost(
+      title: "A morning walk",
+      description: "The coast before the rain.",
+      pictures: [.init(url: URL(string: "https://media.example/coast.jpg")!, altText: "A coastal path")]
+    )
+  }
+
+  #Preview("Voice and picture post content") {
+    VStack(alignment: .leading, spacing: 20) {
+      TypedPostInteraction(content: .voiceMessage(EmbedFixtures.voice))
+      TypedPostInteraction(content: .voiceMessage(EmbedFixtures.voice))
+        .embedCard()
+      PicturePostCaption(post: EmbedFixtures.picture)
+    }
+    .padding()
+    .environmentObject(Coordinator())
   }
 
   #Preview("Article card") {

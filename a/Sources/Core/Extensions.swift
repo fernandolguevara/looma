@@ -214,3 +214,71 @@ extension Int {
     )
   }
 }
+
+/// Shared date formatting across feed posts, quotes, articles, and embeds.
+enum EventDateFormatting {
+  static let shortDateFormatter: DateFormatter = {
+    let formatter = DateFormatter()
+    formatter.locale = .current
+    formatter.setLocalizedDateFormatFromTemplate("MMM d")
+    return formatter
+  }()
+
+  static let shortDateWithYearFormatter: DateFormatter = {
+    let formatter = DateFormatter()
+    formatter.locale = .current
+    formatter.setLocalizedDateFormatFromTemplate("MMM d yyyy")
+    return formatter
+  }()
+
+  static let fullDateFormatter: DateFormatter = {
+    let formatter = DateFormatter()
+    formatter.locale = .current
+    formatter.dateStyle = .medium
+    formatter.timeStyle = .short
+    return formatter
+  }()
+
+  /// "Mar 4" in the current year, or "Mar 4, 2025" in any other year.
+  static func calendarDate(
+    for date: Date,
+    relativeTo now: Date = Date(),
+    calendar: Calendar = .current
+  ) -> String {
+    let isSameYear = calendar.isDate(date, equalTo: now, toGranularity: .year)
+    if calendar == .current {
+      return (isSameYear ? shortDateFormatter : shortDateWithYearFormatter).string(from: date)
+    }
+
+    let formatter = DateFormatter()
+    formatter.calendar = calendar
+    formatter.timeZone = calendar.timeZone
+    formatter.locale = calendar.locale ?? .current
+    formatter.setLocalizedDateFormatFromTemplate(isSameYear ? "MMM d" : "MMM d yyyy")
+    return formatter.string(from: date)
+  }
+
+  /// Compact timestamp for feed events (`now`, `5m`, `2h`, `3d`, or `calendarDate`).
+  static func publicationLabel(
+    for date: Date,
+    now: Date = Date(),
+    calendar: Calendar = .current
+  ) -> String {
+    guard calendar.isDate(date, equalTo: now, toGranularity: .year) else {
+      return calendarDate(for: date, relativeTo: now, calendar: calendar)
+    }
+    let seconds = max(0, Int(now.timeIntervalSince(date)))
+    if seconds < 60 { return "now" }
+
+    let minutes = seconds / 60
+    if minutes < 60 { return "\(minutes)m" }
+
+    let hours = minutes / 60
+    if hours < 24 { return "\(hours)h" }
+
+    let days = hours / 24
+    if days < 7 { return "\(days)d" }
+
+    return calendarDate(for: date, relativeTo: now, calendar: calendar)
+  }
+}

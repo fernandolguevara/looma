@@ -27,6 +27,13 @@ struct EventViewModel: Identifiable, Hashable {
   /// Set only for rows that show it, the feed and profile lists; thread
   /// screens already show the conversation itself.
   let replyContext: ThreadReplyContext?
+  let typedContent: LookupOnlyEvent.Content?
+  var poll: NostrPoll? { typedContent?.poll }
+
+  var replyParentReference: NostrEventReference? {
+    guard let parent = replyContext?.parentEventReference, parent.id != id else { return nil }
+    return parent
+  }
 
   /// This note as a reference other clients can open: its relay hints, kind
   /// and author.
@@ -37,6 +44,16 @@ struct EventViewModel: Identifiable, Hashable {
       kind: kind,
       publicKey: pubkey
     )
+  }
+
+  var originalReference: NostrEventReference {
+    repost?.originalReference ?? unresolvedRepostReference ?? eventReference
+  }
+
+  var expiresAt: Date? {
+    let expiration = NIP40.expiration(in: tags)
+    if let repostExpiration = repost?.expiresAt { return min(expiration ?? repostExpiration, repostExpiration) }
+    return expiration
   }
 
   func contentPresentation(hideGeneralWarnings: Bool) -> ContentPresentationDecision {
@@ -68,7 +85,8 @@ struct EventViewModel: Identifiable, Hashable {
     repost: FeedRepost? = nil,
     unresolvedRepostReference: NostrEventReference? = nil,
     threadTarget: ThreadTarget? = nil,
-    replyContext: ThreadReplyContext? = nil
+    replyContext: ThreadReplyContext? = nil,
+    typedContent: LookupOnlyEvent.Content? = nil
   ) {
     self.id = id
     self.pubkey = pubkey
@@ -82,11 +100,12 @@ struct EventViewModel: Identifiable, Hashable {
     self.profileAvatarURL = profileAvatarURL
     self.repost = repost
     self.unresolvedRepostReference = unresolvedRepostReference
+    self.typedContent = typedContent
     let reference = ThreadReference.event(
       id: id,
       kind: kind,
       publicKey: pubkey,
-      relayHints: []
+      relayHints: typedContent?.poll?.relayHints ?? []
     )
     self.threadTarget = threadTarget ?? ThreadTarget(focused: reference)
     self.replyContext = replyContext
@@ -99,12 +118,14 @@ struct EventViewModel: Identifiable, Hashable {
       createdAt: feedItem.eventCreatedAt,
       content: feedItem.content,
       tags: feedItem.tags,
-      kind: 1,
+      kind: feedItem.kind,
       isSensitiveContent: feedItem.isSensitiveContent,
       sensitiveContentReason: feedItem.sensitiveContentReason,
       repost: feedItem.repost,
       unresolvedRepostReference: feedItem.unresolvedRepostReference,
-      replyContext: ThreadReplyContext(feedItem: feedItem)
+      threadTarget: feedItem.nativeThreadTarget,
+      replyContext: ThreadReplyContext(feedItem: feedItem),
+      typedContent: feedItem.typedContent
     )
   }
 
@@ -118,7 +139,8 @@ struct EventViewModel: Identifiable, Hashable {
       kind: threadItem.kind,
       isSensitiveContent: threadItem.isSensitiveContent,
       sensitiveContentReason: threadItem.sensitiveContentReason,
-      threadTarget: threadItem.target
+      threadTarget: threadItem.target,
+      typedContent: threadItem.typedContent
     )
   }
 
@@ -128,9 +150,153 @@ struct EventViewModel: Identifiable, Hashable {
   }
 }
 
+private struct EventExpiration: ViewModifier {
+  let deadline: Date?
+  @State private var expiredDeadline: Date?
+
+  func body(content: Content) -> some View {
+    Group {
+      if !NIP40.hasExpired(deadline), deadline == nil || expiredDeadline != deadline {
+        content
+      }
+    }
+    .task(id: deadline) {
+      guard let deadline, !NIP40.hasExpired(deadline) else { return }
+      do {
+        try await NIP40.waitUntilExpiration(deadline)
+        expiredDeadline = deadline
+      } catch {}
+    }
+  }
+}
+
+private struct PostDeletionConfirmation: ViewModifier {
+  @Binding var target: NostrEventReference?
+  @EnvironmentObject private var keyManager: KeyManager
+  @EnvironmentObject private var nostrData: NostrData
+  @EnvironmentObject private var contentSafety: ContentSafetyStore
+
+  func body(content: Content) -> some View {
+    content.confirmationDialog(
+      target?.kind.map(NIP18.repostKinds.contains) == true ? "Delete Repost?" : "Delete Post?",
+      isPresented: Binding(
+        get: { target != nil },
+        set: { if !$0 { target = nil } }
+      ),
+      titleVisibility: .visible,
+      presenting: target
+    ) { reference in
+      Button("Request Deletion", role: .destructive) {
+        Task { @MainActor in await submit(reference) }
+      }
+      Button("Cancel", role: .cancel) {}
+    } message: { _ in
+      Text("The request goes to the publication relays. Each relay decides whether to remove its copy.")
+    }
+  }
+
+  @MainActor
+  private func submit(_ reference: NostrEventReference) async {
+    guard let author = keyManager.selectedPublicKeyHex, NIP09.canDelete(reference, as: author),
+      let privateKey = await keyManager.authorizedPrivateKey(for: .deletePost),
+      keyManager.selectedPublicKeyHex == author
+    else { return }
+
+    do {
+      let legacyRelays = PostDeletionPublisher.legacyRelayURLs(for: author, nostrData: nostrData)
+      let (_, count) = try await PostDeletionPublisher.queueDeletion(
+        of: reference,
+        privateKeyHex: privateKey,
+        legacyRelayURLs: legacyRelays
+      )
+      if keyManager.selectedPublicKeyHex == author { contentSafety.hideEvent(reference.id) }
+      let sent = nostrData.isNetworkEnabled
+        ? await PostDeletionPublisher.sendPending(author: author, targetID: reference.id)
+        : 0
+      EfimerousManager.shared.showMessage(
+        sent == count ? "Deletion request accepted by \(sent) relays" : "Deletion sent to \(sent) of \(count) relays. Pending requests will retry."
+      )
+    } catch {
+      EfimerousManager.shared.showMessage(error.localizedDescription)
+    }
+  }
+}
+
+@MainActor
+private enum EventReactionAction {
+  static func isVisuallyLiked(
+    isLiked: Bool,
+    pendingReactionEventID: String?,
+    isRemovingReaction: Bool
+  ) -> Bool {
+    !isRemovingReaction && (isLiked || pendingReactionEventID != nil)
+  }
+
+  static func likeCount(
+    baseCount: Int,
+    isLiked: Bool,
+    hasSelectedKey: Bool,
+    pendingReactionEventID: String?,
+    isRemovingReaction: Bool
+  ) -> Int {
+    if isRemovingReaction && isLiked {
+      return max(0, baseCount - 1)
+    }
+    guard pendingReactionEventID != nil,
+      hasSelectedKey,
+      !isLiked
+    else {
+      return baseCount
+    }
+    return baseCount + 1
+  }
+
+  static func makeLikeEvent(
+    for event: EventViewModel,
+    eventAddress: String?,
+    privateKeyHex: String
+  ) throws -> PostEventContent {
+    let draft = NIP25.reaction(
+      eventID: event.id,
+      publicKey: event.pubkey,
+      content: "+",
+      eventKind: event.kind,
+      relayHint: event.threadTarget.focused.primaryRelayHint,
+      address: eventAddress
+    )
+    return try PostEventContent(privateKeyHex: privateKeyHex, draft: draft)
+  }
+
+  static func queueAndDeliverDeletions(
+    for references: [NostrEventReference],
+    author: String,
+    privateKeyHex: String,
+    nostrData: NostrData
+  ) async throws {
+    let legacyRelays = PostDeletionPublisher.legacyRelayURLs(for: author, nostrData: nostrData)
+    for reference in references {
+      _ = try await PostDeletionPublisher.queueDeletion(
+        of: reference,
+        privateKeyHex: privateKeyHex,
+        legacyRelayURLs: legacyRelays
+      )
+    }
+    guard nostrData.isNetworkEnabled else { return }
+    let targetIDs = references.map(\.id)
+    Task { @MainActor in
+      for targetID in targetIDs {
+        _ = await PostDeletionPublisher.sendPending(author: author, targetID: targetID)
+      }
+    }
+  }
+}
+
 enum EventViewLayout {
   /// The avatar in its own column, the text and actions beside it.
   case standard
+  /// A direct reply beneath the focused post of a thread, with a slightly
+  /// smaller avatar aligned to the focused post's leading edge and column.
+  case threadReply
   /// The author above the text, everything at full width; the focused post of
   /// a thread.
   case threadFocus
@@ -141,12 +307,55 @@ enum EventCardLayoutMetrics {
   static let avatarColumnWidth: CGFloat = 48
   static let avatarSize: CGFloat = 44
   static let avatarContentSpacing: CGFloat = 2
+  static let contentSpacing: CGFloat = 8
+  static let focusedContentSpacing: CGFloat = 12
 
   /// Compact avatar metrics for a reply rendered beneath its parent in a feed.
   static let replyAvatarColumnWidth: CGFloat = 36
   static let replyAvatarSize: CGFloat = 26
   static let replyAvatarContentSpacing: CGFloat = 4
   static let replyAvatarFrameHeight: CGFloat = 30
+
+  /// Slightly smaller avatar metrics for replies shown beneath a focused post.
+  static let threadReplyAvatarColumnWidth: CGFloat = 40
+  static let threadReplyAvatarSize: CGFloat = 36
+  static let threadReplyAvatarContentSpacing: CGFloat = 10
+  static let threadReplyAvatarFrameHeight: CGFloat = 38
+
+  struct AvatarMetrics {
+    let size: CGFloat
+    let columnWidth: CGFloat
+    let frameHeight: CGFloat
+    let contentSpacing: CGFloat
+  }
+
+  static func avatarMetrics(
+    for layout: EventViewLayout,
+    usesCompactReply: Bool = false
+  ) -> AvatarMetrics {
+    if usesCompactReply {
+      return AvatarMetrics(
+        size: replyAvatarSize,
+        columnWidth: replyAvatarColumnWidth,
+        frameHeight: replyAvatarFrameHeight,
+        contentSpacing: replyAvatarContentSpacing
+      )
+    }
+    if layout == .threadReply {
+      return AvatarMetrics(
+        size: threadReplyAvatarSize,
+        columnWidth: threadReplyAvatarColumnWidth,
+        frameHeight: threadReplyAvatarFrameHeight,
+        contentSpacing: threadReplyAvatarContentSpacing
+      )
+    }
+    return AvatarMetrics(
+      size: avatarSize,
+      columnWidth: avatarColumnWidth,
+      frameHeight: avatarFrameHeight,
+      contentSpacing: avatarContentSpacing
+    )
+  }
 
   /// Where the content column starts: the author's name and the post's text
   /// begin here, and so does the repost line above them.
@@ -170,8 +379,8 @@ enum EventCardLayoutMetrics {
 /// The line that joins a reply to the post it answers, Threads-style: it leaves
 /// the parent's avatar, runs down the avatar column and turns into the avatar of
 /// the reply, which sits one column in.
-private enum ReplyThreadMetrics {
-  static let lineWidth: CGFloat = 2
+enum ReplyThreadMetrics {
+  static let lineWidth: CGFloat = 1.5
   /// The space between the line's ends and an avatar.
   static let avatarGap: CGFloat = 8
   static let turnRadius: CGFloat = 14
@@ -231,37 +440,34 @@ private struct ReplyThreadElbow: Shape {
   }
 }
 
-private enum EventPublicationTime {
-  static let shortDateFormatter: DateFormatter = {
-    let formatter = DateFormatter()
-    formatter.locale = .current
-    formatter.setLocalizedDateFormatFromTemplate("MMM d")
-    return formatter
-  }()
+private struct EventReplyContextLine: View {
+  let context: ThreadReplyContext
+  var parentName: String? = nil
 
-  static let fullDateFormatter: DateFormatter = {
-    let formatter = DateFormatter()
-    formatter.locale = .current
-    formatter.dateStyle = .medium
-    formatter.timeStyle = .short
-    return formatter
-  }()
+  @EnvironmentObject private var navigation: AppNavigation
 
-  static func label(for date: Date, now: Date = Date()) -> String {
-    let seconds = max(0, Int(now.timeIntervalSince(date)))
+  var body: some View {
+    Button {
+      navigation.push(.thread(target: context.target))
+    } label: {
+      Label(title, systemImage: "arrow.turn.up.left")
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .lineLimit(1)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .accessibilityHint("Opens the conversation")
+  }
 
-    if seconds < 60 { return "now" }
-
-    let minutes = seconds / 60
-    if minutes < 60 { return "\(minutes)m" }
-
-    let hours = minutes / 60
-    if hours < 24 { return "\(hours)h" }
-
-    let days = hours / 24
-    if days < 7 { return "\(days)d" }
-
-    return shortDateFormatter.string(from: date)
+  private var title: String {
+    guard let publicKey = context.parentAuthorPublicKey else { return "Replying to a note" }
+    if let parentName, parentName.isValidName() {
+      return "Replying to \(parentName)"
+    }
+    let label = (bech32_pubkey(publicKey) ?? publicKey).accordionString(index: 10)
+    return "Replying to \(label)"
   }
 }
 
@@ -280,11 +486,11 @@ private struct EventPublicationTimeView: View {
         label(now: Date())
       }
     }
-    .accessibilityLabel(EventPublicationTime.fullDateFormatter.string(from: date))
+    .accessibilityLabel(EventDateFormatting.fullDateFormatter.string(from: date))
   }
 
   private func label(now: Date) -> some View {
-    Text(EventPublicationTime.label(for: date, now: now))
+    Text(EventDateFormatting.publicationLabel(for: date, now: now))
       .font(font.weight(.regular))
       .foregroundColor(.secondary)
       .monospacedDigit()
@@ -293,10 +499,105 @@ private struct EventPublicationTimeView: View {
   }
 }
 
-private struct EventCardSurface<ActionsMenu: View, Content: View>: View {
+private struct RepostOverflowMenu<OriginalActions: View>: View {
+  let repost: FeedRepost
+  let original: NostrEventReference
+  let hasOriginalActions: Bool
+  let onDelete: ((NostrEventReference) -> Void)?
+  @ViewBuilder let originalActions: () -> OriginalActions
+
+  @EnvironmentObject private var navigation: AppNavigation
+  @EnvironmentObject private var contentSafety: ContentSafetyStore
+
+  var body: some View {
+    Menu {
+      Button {
+        copyLink(to: repost.reference)
+      } label: {
+        Label("Copy Repost Link", systemImage: "link")
+      }
+
+      Menu {
+        Button {
+          navigation.push(.event(reference: original))
+        } label: {
+          Label("Open Original", systemImage: "arrow.up.right.square")
+        }
+
+        Button {
+          copyLink(to: original)
+        } label: {
+          Label("Copy Original Link", systemImage: "link")
+        }
+
+        if hasOriginalActions {
+          Divider()
+          originalActions()
+        }
+      } label: {
+        Label("Original Post", systemImage: "doc.text")
+      }
+
+      Button {
+        contentSafety.hideEvent(repost.eventId)
+        EfimerousManager.shared.showMessage("Repost hidden")
+      } label: {
+        Label("Hide Repost", systemImage: "eye.slash")
+      }
+
+      if let onDelete {
+        Button(role: .destructive) {
+          onDelete(repost.reference)
+        } label: {
+          Label("Delete Repost", systemImage: "trash")
+        }
+      }
+    } label: {
+      Image(systemName: "ellipsis")
+        .font(.system(size: 17, weight: .semibold))
+        .foregroundStyle(.primary)
+        .frame(width: 32, height: 32)
+        .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .accessibilityLabel("Repost actions")
+  }
+
+  private func copyLink(to reference: NostrEventReference) {
+    UIPasteboard.general.string = reference.canonicalLink
+    EfimerousManager.shared.showMessage("Copied")
+  }
+}
+
+struct EventRepostAttribution: View {
+  let displayName: String
+  let isVerified: Bool
+
+  var body: some View {
+    HStack(spacing: 4) {
+      Text(displayName)
+        .foregroundStyle(.primary)
+        .contentTransition(.identity)
+
+      if isVerified {
+        Image(systemName: "checkmark.seal.fill")
+          .font(.caption2.weight(.semibold))
+          .foregroundStyle(.tint)
+      }
+
+      Text("reposted this")
+        .layoutPriority(1)
+    }
+    .font(.caption.weight(.semibold))
+    .foregroundStyle(.secondary)
+    .lineLimit(1)
+  }
+}
+
+private struct EventCardSurface<HeaderAccessory: View, ActionsMenu: View, Content: View>: View {
   let event: EventViewModel
   let layout: EventViewLayout
-  var usesCompactReplyAvatar: Bool = false
+  var replyParent: NostrEventReference? = nil
   let displayName: String
   let profileAvatarURL: URL?
   let isAuthorNIP05Verified: Bool
@@ -306,49 +607,61 @@ private struct EventCardSurface<ActionsMenu: View, Content: View>: View {
   let updatesTimestampPeriodically: Bool
   let navigateToProfile: () -> Void
   let navigateToReposterProfile: (() -> Void)?
-  var headerAccessory: AnyView? = nil
+  var appliesVerticalPadding = true
+  var followAuthor: (() -> Void)? = nil
+  var isPublishingFollow = false
+  @ViewBuilder let headerAccessory: () -> HeaderAccessory
   @ViewBuilder let actionsMenu: () -> ActionsMenu
   @ViewBuilder let content: () -> Content
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 8) {
+    VStack(alignment: .leading, spacing: 6) {
       repostLegend
-      eventLayout
+      if event.unresolvedRepostReference != nil {
+        content()
+      } else if let replyParent {
+        replyConversation(with: replyParent)
+      } else {
+        eventLayout
+      }
     }
     .frame(maxWidth: .infinity, alignment: .leading)
-    .padding(.vertical, EventCardLayoutMetrics.cardVerticalPadding)
+    .padding(.vertical, appliesVerticalPadding ? EventCardLayoutMetrics.cardVerticalPadding : 0)
   }
 
-  private var avatarSize: CGFloat {
-    usesCompactReplyAvatar ? EventCardLayoutMetrics.replyAvatarSize : EventCardLayoutMetrics.avatarSize
+  private var usesCompactReplyAvatar: Bool { replyParent != nil }
+
+  private func replyConversation(with parent: NostrEventReference) -> some View {
+    VStack(alignment: .leading, spacing: 0) {
+      EventReferencePreview(
+        reference: parent,
+        sourceEventID: event.id,
+        missingTitle: "Replied note not found.",
+        unloadableTitle: "Couldn’t load the replied note.",
+        unavailableTitle: "Replied note unavailable.",
+        loadingTitle: "Loading replied note",
+        accessibilityNoun: "replied note",
+        role: .replyParent
+      )
+      eventLayout
+        .padding(.vertical, EventCardLayoutMetrics.cardVerticalPadding)
+        .padding(.leading, EventCardLayoutMetrics.contentLeadingInset)
+        .overlay(alignment: .topLeading) { ReplyThreadElbow.line }
+    }
   }
 
-  private var avatarColumnWidth: CGFloat {
-    usesCompactReplyAvatar
-      ? EventCardLayoutMetrics.replyAvatarColumnWidth
-      : EventCardLayoutMetrics.avatarColumnWidth
-  }
-
-  private var avatarFrameHeight: CGFloat {
-    usesCompactReplyAvatar
-      ? EventCardLayoutMetrics.replyAvatarFrameHeight
-      : EventCardLayoutMetrics.avatarFrameHeight
-  }
-
-  private var avatarContentSpacing: CGFloat {
-    usesCompactReplyAvatar
-      ? EventCardLayoutMetrics.replyAvatarContentSpacing
-      : EventCardLayoutMetrics.avatarContentSpacing
+  private var avatarMetrics: EventCardLayoutMetrics.AvatarMetrics {
+    EventCardLayoutMetrics.avatarMetrics(for: layout, usesCompactReply: usesCompactReplyAvatar)
   }
 
   @ViewBuilder
   private var eventLayout: some View {
     switch layout {
-    case .standard:
-      HStack(alignment: .top, spacing: avatarContentSpacing) {
+    case .standard, .threadReply:
+      HStack(alignment: .top, spacing: avatarMetrics.contentSpacing) {
         avatarButton
 
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: EventCardLayoutMetrics.contentSpacing) {
           authorHeader
           content()
         }
@@ -356,7 +669,7 @@ private struct EventCardSurface<ActionsMenu: View, Content: View>: View {
       }
 
     case .threadFocus:
-      VStack(alignment: .leading, spacing: 12) {
+      VStack(alignment: .leading, spacing: EventCardLayoutMetrics.focusedContentSpacing) {
         HStack(alignment: .top, spacing: EventCardLayoutMetrics.avatarContentSpacing) {
           avatarButton
           authorHeader
@@ -368,27 +681,53 @@ private struct EventCardSurface<ActionsMenu: View, Content: View>: View {
     }
   }
 
+  @ViewBuilder
   private var avatarButton: some View {
-    Button(action: navigateToProfile) {
-      ZStack {
-        Circle()
-          .fill(Color.primary.opacity(0.001))
+    if let followAuthor {
+      Menu {
+        Button(action: followAuthor) {
+          Label("Follow", systemImage: "plus.circle")
+        }
+        .disabled(isPublishingFollow)
 
-        AvatarView(
-          publicKey: event.pubkey,
-          url: profileAvatarURL,
-          size: avatarSize
-        )
-          .allowsHitTesting(false)
+        Button(action: navigateToProfile) {
+          Label("Visit profile", systemImage: "person")
+        }
+      } label: {
+        avatarLabel
+          .overlay(alignment: .bottomTrailing) {
+            Group {
+              if isPublishingFollow {
+                ProgressView()
+                  .controlSize(.mini)
+                  .frame(width: 17, height: 17)
+                  .background(Color(uiColor: .systemBackground), in: Circle())
+              } else {
+                AvatarCornerSymbolBadge(systemImage: "plus.circle.fill", size: 17)
+              }
+            }
+            .frame(width: 17, height: 17)
+            .accessibilityHidden(true)
+          }
       }
-      .frame(
-        width: avatarColumnWidth,
-        height: avatarFrameHeight
-      )
-      .contentShape(Rectangle())
+      .menuIndicator(.hidden)
+      .buttonStyle(.plain)
+      .accessibilityLabel("Actions for \(displayName)")
+    } else {
+      Button(action: navigateToProfile) { avatarLabel }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Profile")
     }
-    .buttonStyle(.plain)
-    .accessibilityLabel("Profile")
+  }
+
+  private var avatarLabel: some View {
+    ZStack {
+      Circle().fill(Color.primary.opacity(0.001))
+      AvatarView(publicKey: event.pubkey, url: profileAvatarURL, size: avatarMetrics.size)
+        .allowsHitTesting(false)
+    }
+    .frame(width: avatarMetrics.columnWidth, height: avatarMetrics.frameHeight)
+    .contentShape(Rectangle())
   }
 
   private var authorHeader: some View {
@@ -426,11 +765,11 @@ private struct EventCardSurface<ActionsMenu: View, Content: View>: View {
       Spacer(minLength: 8)
 
       HStack(alignment: .center, spacing: 2) {
-        if let headerAccessory {
-          headerAccessory
-        }
+        headerAccessory()
 
-        actionsMenu()
+        if event.repost == nil {
+          actionsMenu()
+        }
       }
       .layoutPriority(1)
     }
@@ -440,22 +779,30 @@ private struct EventCardSurface<ActionsMenu: View, Content: View>: View {
   @ViewBuilder
   private var repostLegend: some View {
     if let repost = event.repost {
-      if let navigateToReposterProfile {
-        Button(action: navigateToReposterProfile) {
-          repostLegendContent(repost)
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(repostAccessibilityLabel(repost))
-        .accessibilityHint("Opens the reposter's profile")
-      } else {
-        repostLegendContent(repost)
+      HStack(spacing: 8) {
+        if let navigateToReposterProfile {
+          Button(action: navigateToReposterProfile) {
+            repostLegendContent(repost)
+          }
+          .buttonStyle(.plain)
           .accessibilityLabel(repostAccessibilityLabel(repost))
+          .accessibilityHint("Opens the reposter's profile")
+        } else {
+          repostLegendContent(repost)
+            .accessibilityLabel(repostAccessibilityLabel(repost))
+        }
+
+        Spacer(minLength: 0)
+        actionsMenu()
+          .frame(height: 18)
+          .layoutPriority(1)
       }
     }
   }
 
   private func repostAccessibilityLabel(_ repost: FeedRepost) -> String {
-    "\(reposterDisplayName) reposted this, \(EventPublicationTime.fullDateFormatter.string(from: repost.createdAt))"
+    let name = isReposterNIP05Verified ? "\(reposterDisplayName), verified NIP-05" : reposterDisplayName
+    return "\(name) reposted this, \(EventDateFormatting.fullDateFormatter.string(from: repost.createdAt))"
   }
 
   /// One line above the card, on the content column's left edge, the one the
@@ -471,24 +818,7 @@ private struct EventCardSurface<ActionsMenu: View, Content: View>: View {
       AvatarView(publicKey: repost.publicKey, url: reposterAvatarURL, size: 18)
 
       HStack(alignment: .center, spacing: 5) {
-        HStack(alignment: .center, spacing: 2) {
-          Text(reposterDisplayName)
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(.primary)
-            .lineLimit(1)
-
-          if isReposterNIP05Verified {
-            Image(systemName: "checkmark.seal.fill")
-              .font(.system(size: 8, weight: .semibold))
-              .foregroundStyle(.tint)
-              .accessibilityLabel("Verified NIP-05")
-          }
-        }
-
-        Text("reposted this")
-          .font(.caption.weight(.semibold))
-          .foregroundStyle(.secondary)
-          .lineLimit(1)
+        EventRepostAttribution(displayName: reposterDisplayName, isVerified: isReposterNIP05Verified)
 
         EventPublicationTimeView(
           date: repost.createdAt,
@@ -500,6 +830,9 @@ private struct EventCardSurface<ActionsMenu: View, Content: View>: View {
     // The legend lines up with the text, wherever the layout puts it.
     .padding(.leading, EventCardLayoutMetrics.contentLeadingInset)
     .contentShape(Rectangle())
+    // Profile hydration replaces the placeholder key in place, even when
+    // the surrounding feed is animating a new row.
+    .transaction { $0.animation = nil }
   }
 
   private var authorPublicKeyLabel: String {
@@ -562,10 +895,8 @@ private struct ExpandableEventText: View {
           }
         } label: {
           Text(isExpanded ? "Show Less" : "Read More")
-            .font(.subheadline.weight(.semibold))
-            .foregroundStyle(.tint)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.inlineAction)
         .accessibilityLabel(isExpanded ? "Collapse post" : "Read full post")
       }
     }
@@ -729,7 +1060,6 @@ struct ZapSenderSummary: Hashable, Identifiable {
 
 struct FeedEventView: View, Equatable {
   private static let mediaAspectRatio = EventMediaLayout.fallbackAspectRatio
-  private static let mediaCornerRadius: CGFloat = 14
 
   @EnvironmentObject private var nostrData: NostrData
   @EnvironmentObject private var navigation: AppNavigation
@@ -749,12 +1079,13 @@ struct FeedEventView: View, Equatable {
   private let presentation: EventPresentationModel
 
   @State private var isPublishingFollow = false
-  @State private var followStateOverride: Bool?
-  @State private var didOfferFollow = false
+  @State private var justFollowedAuthor = false
   @State private var isPublishingReport = false
   @State private var isPublishingReaction = false
   @State private var isPublishingRepost = false
+  @State private var deletionTarget: NostrEventReference?
   @State private var pendingReactionEventID: String?
+  @State private var isRemovingReaction = false
   @State private var pendingRepostEventID: String?
   @State private var zapSenderProfileRevision = 0
   @State private var likePopID = UUID()
@@ -791,50 +1122,6 @@ struct FeedEventView: View, Equatable {
       )
   }
 
-  /// For a note that answers another, Threads-style: the answered note as a
-  /// full post above, this note one column in below it, joined by the thread
-  /// line. When the note already quotes its parent, or the parent is not
-  /// addressed by event id, a single "Replying to <name>" line stands in
-  /// instead, so the parent is never shown twice.
-  private var threadedReplyParent: NostrEventReference? {
-    guard event.repost == nil,
-      let parent = event.replyContext?.parentEventReference,
-      !quotesNote(id: parent.id)
-    else { return nil }
-    return parent
-  }
-
-  private func quotesNote(id: String) -> Bool {
-    presentation.referenceEmbeds.contains { embed in
-      if case .event(let reference) = embed { return reference.id == id }
-      return false
-    }
-  }
-
-  private func replyContextLine(_ context: ThreadReplyContext) -> some View {
-    Button {
-      navigation.push(.thread(target: context.target))
-    } label: {
-      Label(replyContextTitle(for: context), systemImage: "arrow.turn.up.left")
-        .font(.caption)
-        .foregroundStyle(.secondary)
-        .lineLimit(1)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .contentShape(Rectangle())
-    }
-    .buttonStyle(.plain)
-    .accessibilityHint("Opens the conversation")
-  }
-
-  private func replyContextTitle(for context: ThreadReplyContext) -> String {
-    guard let publicKey = context.parentAuthorPublicKey else { return "Replying to a note" }
-    if let name = supplement?.replyParentProfile?.name, name.isValidName() {
-      return "Replying to \(name)"
-    }
-    let label = (bech32_pubkey(publicKey) ?? publicKey).accordionString(index: 10)
-    return "Replying to \(label)"
-  }
-
   static func == (lhs: FeedEventView, rhs: FeedEventView) -> Bool {
     lhs.event == rhs.event
       && lhs.supplement == rhs.supplement
@@ -859,19 +1146,34 @@ struct FeedEventView: View, Equatable {
       resetBlurState()
     }
     .onChange(of: isLiked) { _, newValue in
-      guard newValue else { return }
-      pendingReactionEventID = nil
+      if newValue {
+        pendingReactionEventID = nil
+      } else {
+        isRemovingReaction = false
+      }
     }
     .onChange(of: isReposted) { _, newValue in
       guard newValue else { return }
       pendingRepostEventID = nil
     }
+    .onChange(of: selectedPublicKeyHex) { _, _ in
+      justFollowedAuthor = false
+      pendingReactionEventID = nil
+      isRemovingReaction = false
+      isPublishingReaction = false
+    }
+    .onChange(of: isFollowedByViewer) { _, _ in
+      justFollowedAuthor = false
+    }
     .onChange(of: event.id) { _, _ in
-      isPublishingFollow = false
-      followStateOverride = nil
-      didOfferFollow = false
+      justFollowedAuthor = false
+      pendingReactionEventID = nil
+      isRemovingReaction = false
+      isPublishingReaction = false
       hasRevealedContentWarning = false
     }
+    .modifier(EventExpiration(deadline: event.expiresAt))
+    .modifier(PostDeletionConfirmation(target: $deletionTarget))
   }
 
   private var contentPresentationDecision: ContentPresentationDecision {
@@ -888,37 +1190,12 @@ struct FeedEventView: View, Equatable {
     return false
   }
 
-  @ViewBuilder
   private var cardSurface: some View {
-    if let parent = threadedReplyParent {
-      VStack(alignment: .leading, spacing: 0) {
-        EventReferencePreview(
-          reference: parent,
-          sourceEventID: event.id,
-          missingTitle: "Replied note not found.",
-          unloadableTitle: "Couldn’t load the replied note.",
-          unavailableTitle: "Replied note unavailable.",
-          loadingTitle: "Loading replied note",
-          accessibilityNoun: "replied note",
-          role: .replyParent
-        )
-        eventSurface(showsReplyLine: false, usesCompactReplyAvatar: true)
-          .padding(.leading, EventCardLayoutMetrics.contentLeadingInset)
-          .overlay(alignment: .topLeading) { ReplyThreadElbow.line }
-      }
-    } else {
-      eventSurface(showsReplyLine: true, usesCompactReplyAvatar: false)
-    }
-  }
-
-  private func eventSurface(
-    showsReplyLine: Bool,
-    usesCompactReplyAvatar: Bool
-  ) -> some View {
-    EventCardSurface(
+    let parent = event.replyParentReference
+    return EventCardSurface(
       event: event,
       layout: .standard,
-      usesCompactReplyAvatar: usesCompactReplyAvatar,
+      replyParent: parent,
       displayName: displayName,
       profileAvatarURL: profileAvatarURL,
       isAuthorNIP05Verified: isAuthorNIP05Verified,
@@ -928,13 +1205,16 @@ struct FeedEventView: View, Equatable {
       updatesTimestampPeriodically: false,
       navigateToProfile: navigateToProfile,
       navigateToReposterProfile: navigateToReposterProfile,
-      headerAccessory: followHeaderAccessory,
+      appliesVerticalPadding: parent == nil || event.repost != nil,
+      followAuthor: showsAvatarFollowMenu ? followAuthor : nil,
+      isPublishingFollow: isPublishingFollow,
+      headerAccessory: { EmptyView() },
       actionsMenu: {
         eventActionsMenu
       },
       content: {
-        if showsReplyLine, let context = event.replyContext {
-          replyContextLine(context)
+        if parent == nil, let context = event.replyContext {
+          EventReplyContextLine(context: context, parentName: supplement?.replyParentProfile?.name)
         }
         eventContentAndActions
       }
@@ -966,13 +1246,13 @@ struct FeedEventView: View, Equatable {
         .frame(maxHeight: .infinity, alignment: .bottom)
         .allowsHitTesting(false)
 
-        HStack(alignment: .bottom, spacing: 12) {
+        VideoReelFooter(insets: insets) {
+          reelAuthor
+        } caption: {
           reelCaption
+        } actions: {
           reelActions
         }
-        .padding(.leading, max(16, insets.leading))
-        .padding(.trailing, max(8, insets.trailing))
-        .padding(.bottom, insets.bottom + 12)
 
       case .sensitiveUnavailable:
         sensitiveContentUnavailableView
@@ -1001,57 +1281,50 @@ struct FeedEventView: View, Equatable {
     }
   }
 
-  private var reelCaption: some View {
-    VStack(alignment: .leading, spacing: 8) {
+  private var reelAuthor: some View {
+    Button(action: navigateToProfile) {
       HStack(spacing: 10) {
-        Button(action: navigateToProfile) {
-          HStack(spacing: 10) {
-            AvatarView(publicKey: event.pubkey, url: profileAvatarURL, size: 36)
+        AvatarView(publicKey: event.pubkey, url: profileAvatarURL, size: VideoReelFooterMetrics.avatarSize)
 
-            Text(displayName)
-              .font(.subheadline.weight(.semibold))
-              .lineLimit(1)
+        Text(displayName)
+          .font(.subheadline.weight(.semibold))
+          .lineLimit(1)
 
-            if isAuthorNIP05Verified {
-              Image(systemName: "checkmark.seal.fill")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.tint)
-                .accessibilityLabel("Verified NIP-05")
-            }
-          }
-          .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityHint("Opens the profile")
-
-        if let followHeaderAccessory {
-          followHeaderAccessory
+        if isAuthorNIP05Verified {
+          Image(systemName: "checkmark.seal.fill")
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.tint)
+            .accessibilityLabel("Verified NIP-05")
         }
       }
-
-      if let content = presentation.contentWithoutImageLinks ?? presentation.contentFormatted,
-        !content.characters.isEmpty
-      {
-        Button(action: navigateToOriginalPost) {
-          Text(
-            NostrInlineText.resolvingProfileMentions(
-              in: content,
-              displayNamesByPublicKey: supplement?.mentionProfileNames ?? [:],
-              font: .subheadline.weight(.semibold)
-            )
-          )
-          .font(.subheadline)
-          .lineLimit(2)
-          .multilineTextAlignment(.leading)
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityHint("Opens the post")
-      }
+      .contentShape(Rectangle())
     }
-    .foregroundStyle(.white)
-    .frame(maxWidth: .infinity, alignment: .leading)
+    .buttonStyle(.plain)
+    .accessibilityHint("Opens the profile")
+  }
+
+  @ViewBuilder
+  private var reelCaption: some View {
+    if let content = presentation.contentWithoutImageLinks ?? presentation.contentFormatted,
+      !content.characters.isEmpty
+    {
+      Button(action: navigateToOriginalPost) {
+        Text(
+          NostrInlineText.resolvingProfileMentions(
+            in: content,
+            displayNamesByPublicKey: supplement?.mentionProfileNames ?? [:],
+            font: .subheadline.weight(.semibold)
+          )
+        )
+        .font(.subheadline)
+        .lineLimit(2)
+        .multilineTextAlignment(.leading)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .accessibilityHint("Opens the post")
+    }
   }
 
   private var reelActions: some View {
@@ -1065,7 +1338,6 @@ struct FeedEventView: View, Equatable {
       shareControl
       eventActionsMenu
     }
-    .frame(width: 56)
     .environment(\.eventActionLabelAxis, .vertical)
   }
 
@@ -1160,7 +1432,8 @@ struct FeedEventView: View, Equatable {
         unavailableTitle: "Reposted note unavailable.",
         loadingTitle: "Loading reposted note",
         accessibilityNoun: "reposted note",
-        onResolvedTextNote: { item in
+        role: .repostOriginal,
+        onResolvedOriginal: { item in
           nostrData.announceResolvedRepost(eventID: repostEventID, with: item)
         }
       )
@@ -1197,10 +1470,16 @@ struct FeedEventView: View, Equatable {
           presentation: presentation,
           sourceEventID: event.id
         )
+
+        if case .picture(let post) = event.typedContent {
+          PicturePostCaption(post: post)
+        }
       }
       .frame(maxWidth: .infinity, alignment: .leading)
       .contentShape(Rectangle())
       .onTapGesture(perform: navigateToOriginalPost)
+
+      TypedPostInteraction(content: event.typedContent)
 
       if let soundCloud = presentation.soundCloud {
         SoundCloudEventPlayer(embed: soundCloud)
@@ -1256,7 +1535,11 @@ struct FeedEventView: View, Equatable {
   }
 
   private var isVisuallyLiked: Bool {
-    isLiked || pendingReactionEventID != nil
+    EventReactionAction.isVisuallyLiked(
+      isLiked: isLiked,
+      pendingReactionEventID: pendingReactionEventID,
+      isRemovingReaction: isRemovingReaction
+    )
   }
 
   private var isReposted: Bool {
@@ -1276,15 +1559,13 @@ struct FeedEventView: View, Equatable {
   }
 
   private var likeCount: Int {
-    let baseCount = supplement?.likeCount ?? 0
-    guard pendingReactionEventID != nil,
-      selectedPublicKeyHex != nil,
-      !isLiked
-    else {
-      return baseCount
-    }
-
-    return baseCount + 1
+    EventReactionAction.likeCount(
+      baseCount: supplement?.likeCount ?? 0,
+      isLiked: isLiked,
+      hasSelectedKey: selectedPublicKeyHex != nil,
+      pendingReactionEventID: pendingReactionEventID,
+      isRemovingReaction: isRemovingReaction
+    )
   }
 
   private var commentCount: Int {
@@ -1366,7 +1647,7 @@ struct FeedEventView: View, Equatable {
   @ViewBuilder
   private var reactionControl: some View {
     Button {
-      publishLike()
+      toggleLike()
     } label: {
       LikeControlLabel(
         isLiked: isVisuallyLiked,
@@ -1455,76 +1736,101 @@ struct FeedEventView: View, Equatable {
 
   @ViewBuilder
   private var eventActionsMenu: some View {
-    Menu {
-      if !navigation.isShowingProfile(event.pubkey) {
-        Button {
-          navigateToProfile()
-        } label: {
-          Label("Open Profile", systemImage: "person.crop.circle")
+    if let repost = event.repost {
+      RepostOverflowMenu(
+        repost: repost,
+        original: event.originalReference,
+        hasOriginalActions: event.unresolvedRepostReference == nil && contentPresentationDecision == .display,
+        onDelete: keyManager.canSignWithSelectedIdentity && NIP09.canDelete(repost.reference, as: selectedPublicKeyHex)
+          ? { deletionTarget = $0 } : nil
+      ) {
+        eventActionItems
+      }
+    } else {
+      Menu {
+        eventActionItems
+      } label: {
+        Group {
+          if isPublishingReport {
+            ProgressView()
+              .controlSize(.small)
+          } else {
+            Image(systemName: "ellipsis")
+              .font(.system(size: 17, weight: .semibold))
+          }
         }
+        .foregroundColor(.primary)
+        .frame(width: 32, height: 32)
+        .contentShape(Circle())
       }
-
-      Button {
-        copyEventContent()
-      } label: {
-        Label("Copy Content", systemImage: "doc.on.doc")
-      }
-
-      CopyEventIdentifierMenu(event: event)
-
-      Button {
-        copyUserPublicKey()
-      } label: {
-        Label("Copy npub", systemImage: "key.horizontal")
-      }
-
-      Button {
-        copyProfileURL()
-      } label: {
-        Label("Copy Profile Link", systemImage: "link")
-      }
-
-      Button {
-        navigation.push(.qr(publicKey: event.pubkey))
-      } label: {
-        Label("QR Code", systemImage: "qrcode")
-      }
-
-      Divider()
-
-      Button {
-        contentSafety.hideEvent(event.id)
-        EfimerousManager.shared.showMessage("Post hidden")
-      } label: {
-        Label("Hide Post", systemImage: "eye.slash")
-      }
-
-      if event.pubkey != selectedPublicKeyHex {
-        Button(role: .destructive) {
-          blockEventAuthor()
-        } label: {
-          Label("Block Account", systemImage: "hand.raised")
-        }
-      }
-
-      reportMenu
-    } label: {
-      Group {
-        if isPublishingReport {
-          ProgressView()
-            .controlSize(.small)
-        } else {
-          Image(systemName: "ellipsis")
-            .font(.system(size: 17, weight: .semibold))
-        }
-      }
-      .foregroundColor(.primary)
-      .frame(width: 32, height: 32)
-      .contentShape(Circle())
+      .buttonStyle(.plain)
+      .disabled(isPublishingReport)
+      .accessibilityLabel("More")
     }
-    .buttonStyle(.plain)
-    .disabled(isPublishingReport)
-    .accessibilityLabel("More")
+  }
+
+  @ViewBuilder
+  private var eventActionItems: some View {
+    if !navigation.isShowingProfile(event.pubkey) {
+      Button {
+        navigateToProfile()
+      } label: {
+        Label("Open Profile", systemImage: "person.crop.circle")
+      }
+    }
+
+    Button {
+      copyEventContent()
+    } label: {
+      Label("Copy Content", systemImage: "doc.on.doc")
+    }
+
+    CopyEventIdentifierMenu(event: event)
+
+    Button {
+      copyUserPublicKey()
+    } label: {
+      Label("Copy npub", systemImage: "key.horizontal")
+    }
+
+    Button {
+      copyProfileURL()
+    } label: {
+      Label("Copy Profile Link", systemImage: "link")
+    }
+
+    Button {
+      navigation.push(.qr(publicKey: event.pubkey))
+    } label: {
+      Label("QR Code", systemImage: "qrcode")
+    }
+
+    Divider()
+
+    if keyManager.canSignWithSelectedIdentity && NIP09.canDelete(event.eventReference, as: selectedPublicKeyHex) {
+      Button(role: .destructive) {
+        deletionTarget = event.eventReference
+      } label: {
+        Label("Delete Post", systemImage: "trash")
+      }
+    }
+
+    Button {
+      contentSafety.hideEvent(event.id)
+      EfimerousManager.shared.showMessage("Post hidden")
+    } label: {
+      Label("Hide Post", systemImage: "eye.slash")
+    }
+
+    if event.pubkey != selectedPublicKeyHex {
+      Button(role: .destructive) {
+        blockEventAuthor()
+      } label: {
+        Label("Block Account", systemImage: "hand.raised")
+      }
+    }
+
+    reportMenu
   }
 
   @ViewBuilder
@@ -1545,13 +1851,14 @@ struct FeedEventView: View, Equatable {
       if shouldLoadAttachment(videoUrl) {
         let mediaItem = EventFullscreenMediaItem.video(url: videoUrl)
 
-        mediaContainer(aspectRatio: mediaAspectRatio(for: videoUrl)) {
-          EventVideoAttachment(url: videoUrl) { posterSize in
+        EventMediaFrame(aspectRatio: mediaAspectRatio(for: videoUrl)) {
+          EventVideoAttachment(url: videoUrl, hasYouTubeAlternative: presentation.youTube != nil) { posterSize in
             recordMediaAspectRatio(posterSize, for: videoUrl)
           } onOpenFullscreen: {
             openFullscreenMedia(mediaItem)
           }
         }
+        .usingYouTubeAlternative(for: videoUrl, available: presentation.youTube != nil)
       } else {
         attachmentPlaceholder(for: [videoUrl], includesVideo: true)
       }
@@ -1611,59 +1918,22 @@ struct FeedEventView: View, Equatable {
   private func imageView(for imageUrl: URL, fillsPage: Bool = false) -> some View {
     let mediaItem = EventFullscreenMediaItem.image(url: imageUrl)
 
-    mediaContainer(aspectRatio: fillsPage ? nil : mediaAspectRatio(for: imageUrl)) {
-      switch imageUrl.pathExtension.lowercased() {
-      case "gif", "webp", "svg":
-        AnimatedImage(
-          url: imageUrl,
-          context: [
-            .imageThumbnailPixelSize: CGSize(width: 1_024, height: 768)
-          ]
-        )
-          .onSuccess { image, _, _ in
-            recordMediaAspectRatio(image.size, for: imageUrl)
-          }
-          .resizable()
-          .coveringMediaFrame(
-            aspectRatio: naturalMediaAspectRatio(for: imageUrl) ?? mediaAspectRatio(for: imageUrl))
-          .blur(radius: isBlurred ? 40 : 0)
-
-      default:
-        EventStillImage(
-          url: imageUrl, isBlurred: isBlurred,
-          naturalAspectRatio: naturalMediaAspectRatio(for: imageUrl)
-        ) { size in
-          recordMediaAspectRatio(size, for: imageUrl)
-        }
-        .id(imageUrl)
+    EventMediaFrame(
+      aspectRatio: fillsPage ? nil : mediaAspectRatio(for: imageUrl),
+      showsPlaceholder: false
+    ) {
+      EventImageAttachment(
+        url: imageUrl, isBlurred: isBlurred,
+        naturalAspectRatio: naturalMediaAspectRatio(for: imageUrl)
+      ) { size in
+        recordMediaAspectRatio(size, for: imageUrl)
       }
+      .id(imageUrl)
     }
     .gesture(mediaTapGesture(for: mediaItem))
     .accessibilityAction {
       openFullscreenMedia(mediaItem)
     }
-  }
-
-  /// With no ratio the container takes the size it is offered, which is how a
-  /// page of a carousel fills the frame the carousel decided on.
-  private func mediaContainer<Content: View>(
-    aspectRatio: CGFloat?,
-    @ViewBuilder content: @escaping () -> Content
-  ) -> some View {
-    GeometryReader { proxy in
-      ZStack {
-        EventMediaSkeleton()
-
-        content()
-          .frame(width: proxy.size.width, height: proxy.size.height)
-          .clipped()
-      }
-    }
-    .fittingAspectRatio(aspectRatio)
-    .frame(maxWidth: .infinity, alignment: .leading)
-    .background(Color.secondary.opacity(0.08))
-    .clipShape(RoundedRectangle(cornerRadius: Self.mediaCornerRadius, style: .continuous))
-    .contentShape(RoundedRectangle(cornerRadius: Self.mediaCornerRadius, style: .continuous))
   }
 
   private func mediaTapGesture(for mediaItem: EventFullscreenMediaItem) -> some Gesture {
@@ -1794,24 +2064,34 @@ struct FeedEventView: View, Equatable {
       return
     }
 
-    eventPresenter.sheet = .share(
-      event: event,
-      authorDisplayName: displayName,
-      authorAvatarURL: profileAvatarURL
-    )
+    eventPresenter.sheet = .share(event: event)
   }
 
-  private func publishLike() {
-    guard !isPublishingReaction else { return }
-    guard !isLiked else { return }
+  private func toggleLike() {
+    guard !isPublishingReaction, !isRemovingReaction else { return }
 
-    guard keyManager.selectedPrivateKeyHex != nil else {
+    guard keyManager.selectedPrivateKeyHex != nil,
+      let author = keyManager.selectedPublicKeyHex
+    else {
       requestKey()
       return
     }
 
+    if isLiked {
+      removeConfirmedLike(author: author)
+      return
+    }
+
+    // A pending like has not landed in NostrEventStore yet: do not double-send
+    // a second like or queue an unconfirmed deletion.
+    guard pendingReactionEventID == nil else { return }
+
+    isPublishingReaction = true
     Task { @MainActor in
-      guard let privateKeyHex = await keyManager.authorizedPrivateKey(for: .like) else {
+      guard let privateKeyHex = await keyManager.authorizedPrivateKey(for: .like),
+        keyManager.selectedPublicKeyHex == author
+      else {
+        isPublishingReaction = false
         return
       }
       publishLike(privateKeyHex: privateKeyHex)
@@ -1821,20 +2101,17 @@ struct FeedEventView: View, Equatable {
   private func publishLike(privateKeyHex: String) {
     let relayUrls = selectedRelayURLs()
     guard !relayUrls.isEmpty else {
+      isPublishingReaction = false
       EfimerousManager.shared.showMessage("Select at least one relay")
       return
     }
 
     do {
-      let draft = NIP25.reaction(
-        eventID: event.id,
-        publicKey: event.pubkey,
-        content: "+",
-        eventKind: event.kind,
-        relayHint: event.threadTarget.focused.primaryRelayHint,
-        address: eventAddress
+      let reactionEvent = try EventReactionAction.makeLikeEvent(
+        for: event,
+        eventAddress: eventAddress,
+        privateKeyHex: privateKeyHex
       )
-      let reactionEvent = try PostEventContent(privateKeyHex: privateKeyHex, draft: draft)
 
       likePopID = UUID()
       withAnimation(.spring(response: 0.16, dampingFraction: 0.62)) {
@@ -1844,7 +2121,48 @@ struct FeedEventView: View, Equatable {
       UIImpactFeedbackGenerator(style: .light).impactOccurred()
       publishReaction(reactionEvent, to: relayUrls)
     } catch {
+      isPublishingReaction = false
       EfimerousManager.shared.showMessage("Could not create reaction")
+    }
+  }
+
+  private func removeConfirmedLike(author: String) {
+    isPublishingReaction = true
+    let targetEventID = event.id
+    Task { @MainActor in
+      guard let privateKeyHex = await keyManager.authorizedPrivateKey(for: .like),
+        keyManager.selectedPublicKeyHex == author
+      else {
+        isPublishingReaction = false
+        return
+      }
+
+      let references = await EventEngagementReader.likeReferences(for: targetEventID, by: author)
+      guard !references.isEmpty,
+        event.id == targetEventID,
+        keyManager.selectedPublicKeyHex == author
+      else {
+        isPublishingReaction = false
+        return
+      }
+
+      withAnimation(.spring(response: 0.16, dampingFraction: 0.68)) {
+        isRemovingReaction = true
+      }
+      UIImpactFeedbackGenerator(style: .light).impactOccurred()
+
+      do {
+        try await EventReactionAction.queueAndDeliverDeletions(
+          for: references,
+          author: author,
+          privateKeyHex: privateKeyHex,
+          nostrData: nostrData
+        )
+      } catch {
+        isRemovingReaction = false
+        EfimerousManager.shared.showMessage(error.localizedDescription)
+      }
+      isPublishingReaction = false
     }
   }
 
@@ -1857,38 +2175,44 @@ struct FeedEventView: View, Equatable {
       return
     }
 
-    Task { @MainActor in
-      guard let privateKeyHex = await keyManager.authorizedPrivateKey(for: .repost) else {
-        return
-      }
-      publishRepost(privateKeyHex: privateKeyHex)
-    }
-  }
-
-  private func publishRepost(privateKeyHex: String) {
+    let account = keyManager.selectedPublicKeyHex
     let relayUrls = selectedRelayURLs()
     guard !relayUrls.isEmpty else {
       EfimerousManager.shared.showMessage("Select at least one relay")
       return
     }
 
-    do {
-      let draft = NIP18.repost(
-        eventID: event.id,
-        publicKey: event.pubkey,
-        eventKind: event.kind,
-        relayHint: event.threadTarget.focused.primaryRelayHint
-      )
-      let repostEvent = try PostEventContent(privateKeyHex: privateKeyHex, draft: draft)
-
-      withAnimation(.spring(response: 0.16, dampingFraction: 0.7)) {
-        pendingRepostEventID = repostEvent.event.id
-        isPublishingRepost = true
+    isPublishingRepost = true
+    Task { @MainActor in
+      guard let privateKeyHex = await keyManager.authorizedPrivateKey(for: .repost),
+        keyManager.selectedPublicKeyHex == account
+      else {
+        isPublishingRepost = false
+        return
       }
-      UIImpactFeedbackGenerator(style: .light).impactOccurred()
-      publishRepost(repostEvent, to: relayUrls)
-    } catch {
-      EfimerousManager.shared.showMessage("Could not create repost")
+
+      do {
+        let draft = try await NIP18.prepareRepost(
+          of: event.eventReference,
+          relayURLs: relayUrls,
+          allowsExternalRelayReads: !keyManager.requiresAuthenticationForExternalRelayReads,
+          modelContainer: nostrData.modelContainer
+        )
+        guard keyManager.selectedPublicKeyHex == account else {
+          isPublishingRepost = false
+          return
+        }
+        let repostEvent = try PostEventContent(privateKeyHex: privateKeyHex, draft: draft)
+        withAnimation(.spring(response: 0.16, dampingFraction: 0.7)) {
+          pendingRepostEventID = repostEvent.event.id
+        }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        publishRepost(repostEvent, to: relayUrls)
+      } catch {
+        isPublishingRepost = false
+        let message = (error as? NIP18.RepostError)?.localizedDescription ?? "Could not create repost"
+        EfimerousManager.shared.showMessage(message)
+      }
     }
   }
 
@@ -2097,84 +2421,36 @@ struct FeedEventView: View, Equatable {
     EfimerousManager.shared.showMessage("Copied")
   }
 
-  private var isFollowingAuthor: Bool {
-    followStateOverride ?? isFollowedByViewer
-  }
-
-  private var showsFollowControl: Bool {
+  private var showsAvatarFollowMenu: Bool {
     guard allowsFollow, let selectedPublicKeyHex, event.pubkey != selectedPublicKeyHex else {
       return false
     }
-
-    if didOfferFollow {
-      return true
-    }
-
-    return !isFollowingAuthor
+    return !isFollowedByViewer && !justFollowedAuthor
   }
 
-  private var followHeaderAccessory: AnyView? {
-    guard showsFollowControl else { return nil }
-    return AnyView(followButton)
-  }
-
-  private var followButton: some View {
-    let title = isFollowingAuthor ? "Following" : "Follow"
-
-    return Button(action: toggleFollow) {
-      Group {
-        if isPublishingFollow {
-          ProgressView()
-            .controlSize(.mini)
-            .tint(isFollowingAuthor ? Color.primary : Color(uiColor: .systemBackground))
-        } else {
-          Text(title)
-            .font(.caption.weight(.semibold))
-        }
-      }
-      .padding(.horizontal, 10)
-      .padding(.vertical, 5)
+  private func followAuthor() {
+    guard showsAvatarFollowMenu, !isPublishingFollow, let owner = selectedPublicKeyHex else {
+      return
     }
-    .buttonStyle(.plain)
-    .foregroundStyle(isFollowingAuthor ? Color.primary : Color(uiColor: .systemBackground))
-    .background {
-      Capsule(style: .continuous)
-        .fill(isFollowingAuthor ? Color.clear : Color.primary)
-    }
-    .overlay {
-      if isFollowingAuthor {
-        Capsule(style: .continuous)
-          .strokeBorder(Color.secondary.opacity(0.45), lineWidth: 1)
-      }
-    }
-    .disabled(isPublishingFollow)
-    .accessibilityLabel(title)
-    .accessibilityHint(isFollowingAuthor ? "Stops following this account" : "Follows this account")
-  }
-
-  private func toggleFollow() {
-    guard !isPublishingFollow else { return }
-
-    guard keyManager.selectedPrivateKeyHex != nil else {
-      onInteractionRequiresKey?()
+    guard keyManager.canSignWithSelectedIdentity else {
+      requestKey()
       return
     }
 
-    let shouldFollow = !isFollowingAuthor
     isPublishingFollow = true
-    didOfferFollow = true
     Task { @MainActor in
       defer { isPublishingFollow = false }
-      if let isFollowing = await FollowListChange.publish(
+      guard selectedPublicKeyHex == owner else { return }
+      if await FollowListChange.publish(
         targetPublicKey: event.pubkey,
-        shouldFollow: shouldFollow,
+        shouldFollow: true,
         acceptsIncompleteRead: false,
         keyManager: keyManager,
         nostrData: nostrData,
         contentSafety: contentSafety,
         presenter: eventPresenter
-      ) {
-        followStateOverride = isFollowing
+      ) == true, selectedPublicKeyHex == owner {
+        justFollowedAuthor = true
       }
     }
   }
@@ -2187,14 +2463,14 @@ struct FeedEventView: View, Equatable {
 @MainActor
 final class FeedEventPresenter: ObservableObject {
   enum Sheet: Identifiable {
-    case share(event: EventViewModel, authorDisplayName: String, authorAvatarURL: URL?)
+    case share(event: EventViewModel)
     case quote(QuoteComposerContext)
     case keyGenerator
     case zappers(eventID: String, senders: [ZapSenderSummary])
 
     var id: String {
       switch self {
-      case .share(let event, _, _):
+      case .share(let event):
         "share-\(event.id)"
       case .quote(let context):
         "quote-\(context.id)"
@@ -2229,7 +2505,7 @@ struct FollowConfirmation: Identifiable {
   }
 }
 
-/// Follows or unfollows an account from a feed row or a profile. When only
+/// Follows or unfollows an account from a feed row, post or profile. When only
 /// some relays return the follow list, it asks through the presenter before
 /// building on what they returned.
 @MainActor
@@ -2291,6 +2567,7 @@ private struct FeedEventPresentations: ViewModifier {
   @EnvironmentObject private var navigation: AppNavigation
   @EnvironmentObject private var nostrData: NostrData
   @EnvironmentObject private var contentSafety: ContentSafetyStore
+  @State private var shareDetent: PresentationDetent = .medium
 
   func body(content: Content) -> some View {
     content
@@ -2320,22 +2597,30 @@ private struct FeedEventPresentations: ViewModifier {
       } message: { confirmation in
         Text(confirmation.message)
       }
+      .onChange(of: presenter.sheet?.id) { _, newID in
+        if newID?.hasPrefix("share-") == true {
+          shareDetent = .medium
+        }
+      }
       .sheet(item: $presenter.sheet) { sheet in
         switch sheet {
-        case .share(let event, let authorDisplayName, let authorAvatarURL):
+        case .share(let event):
           EventShareSheet(
             event: event,
-            authorDisplayName: authorDisplayName,
-            authorAvatarURL: authorAvatarURL,
+            isCompact: shareDetent == .medium,
+            onRequestExpand: {
+              shareDetent = .large
+            },
             onOpenChat: { publicKey in
               navigation.push(.chat(publicKey: publicKey))
             }
           )
           .environmentObject(keyManager)
+          .presentationDetents([.medium, .large], selection: $shareDetent)
+          .presentationDragIndicator(.visible)
         case .quote(let context):
           NewEventView(quoteContext: context)
             .environmentObject(keyManager)
-            .presentationDetents([.medium, .large])
         case .keyGenerator:
           NavigationStack {
             KeyGen(initialMode: keyManager.keyCreationModeForSigning)
@@ -2357,12 +2642,70 @@ extension View {
   }
 }
 
+private struct FocusedPostFollowButton: View {
+  let ownerPublicKey: String
+  let targetPublicKey: String
+
+  @EnvironmentObject private var keyManager: KeyManager
+  @EnvironmentObject private var nostrData: NostrData
+  @EnvironmentObject private var contentSafety: ContentSafetyStore
+  @EnvironmentObject private var eventPresenter: FeedEventPresenter
+
+  @State private var following: AccountFollowing?
+  @State private var isPublishing = false
+
+  var body: some View {
+    let isFollowing = following?.follows(targetPublicKey) == true
+    Button {
+      changeFollow(shouldFollow: !isFollowing)
+    } label: {
+      if isPublishing {
+        ProgressView()
+          .controlSize(.mini)
+      } else {
+        Text(isFollowing ? "Following" : "Follow")
+          .font(.caption.weight(.semibold))
+      }
+    }
+    .buttonStyle(.bordered)
+    .buttonBorderShape(.capsule)
+    .controlSize(.small)
+    .tint(.primary)
+    .disabled(isPublishing)
+    .accessibilityLabel(isFollowing ? "Following" : "Follow")
+    .accessibilityHint(isFollowing ? "Stops following this account" : "Follows this account")
+    .observingFollowing(of: ownerPublicKey, into: $following)
+  }
+
+  private func changeFollow(shouldFollow: Bool) {
+    guard keyManager.selectedPublicKeyHex == ownerPublicKey, !isPublishing else { return }
+    guard keyManager.canSignWithSelectedIdentity else {
+      keyManager.requestSigningKey { eventPresenter.sheet = .keyGenerator }
+      return
+    }
+
+    isPublishing = true
+    Task { @MainActor in
+      defer { isPublishing = false }
+      guard keyManager.selectedPublicKeyHex == ownerPublicKey else { return }
+      _ = await FollowListChange.publish(
+        targetPublicKey: targetPublicKey,
+        shouldFollow: shouldFollow,
+        acceptsIncompleteRead: false,
+        keyManager: keyManager,
+        nostrData: nostrData,
+        contentSafety: contentSafety,
+        presenter: eventPresenter
+      )
+    }
+  }
+}
+
 struct EventView: View {
 
   // MARK: - Properties
 
   private static let mediaAspectRatio = EventMediaLayout.fallbackAspectRatio
-  private static let mediaCornerRadius: CGFloat = 14
 
   // ENVIROMENT OBJECTS
   @EnvironmentObject var nostrData: NostrData
@@ -2379,6 +2722,9 @@ struct EventView: View {
   /// screen that already is that thread and has its own place to reply.
   private let onComment: (() -> Void)?
   private let layout: EventViewLayout
+  private let appliesVerticalPadding: Bool
+  private let showsActionsMenu: Bool
+  private let showsReplyConversation: Bool
   private let presentation: EventPresentationModel
   @Query private var userProfiles: [RUserProfile]
   @Query private var reposterProfiles: [RUserProfile]
@@ -2399,6 +2745,7 @@ struct EventView: View {
   @State private var renderedMediaShapes = EventRenderedMediaShapes()
   @State private var isContentExpanded = false
   @State private var hasRevealedContentWarning = false
+  @State private var deletionTarget: NostrEventReference?
 
   init(
     threadItem: ThreadItem,
@@ -2414,22 +2761,37 @@ struct EventView: View {
     )
   }
 
-  /// The note a feed reply answers, shown in full above the reply. Its own
-  /// reply context is not shown: only the direct parent appears in a feed.
-  init(replyParent item: FeedItem) {
-    self.init(event: EventViewModel(feedItem: item))
+  /// The full note shown above a reply or below a repost's attribution.
+  fileprivate init(
+    referencedNote item: FeedItem,
+    appliesVerticalPadding: Bool = true,
+    showsActionsMenu: Bool = true,
+    showsReplyConversation: Bool = false
+  ) {
+    self.init(
+      event: EventViewModel(feedItem: item),
+      appliesVerticalPadding: appliesVerticalPadding,
+      showsActionsMenu: showsActionsMenu,
+      showsReplyConversation: showsReplyConversation
+    )
   }
 
   private init(
     event: EventViewModel,
     onInteractionRequiresKey: (() -> Void)? = nil,
     layout: EventViewLayout = .standard,
-    onComment: (() -> Void)? = nil
+    onComment: (() -> Void)? = nil,
+    appliesVerticalPadding: Bool = true,
+    showsActionsMenu: Bool = true,
+    showsReplyConversation: Bool = false
   ) {
     self.event = event
     self.onInteractionRequiresKey = onInteractionRequiresKey
     self.onComment = onComment
     self.layout = layout
+    self.appliesVerticalPadding = appliesVerticalPadding
+    self.showsActionsMenu = showsActionsMenu
+    self.showsReplyConversation = showsReplyConversation
     self.presentation = EventRenderCache.shared.rendered(for: event)
 
 
@@ -2457,9 +2819,11 @@ struct EventView: View {
   }
 
   var body: some View {
+    let parent = showsReplyConversation ? event.replyParentReference : nil
     EventCardSurface(
       event: event,
       layout: layout,
+      replyParent: parent,
       displayName: displayName,
       profileAvatarURL: profileAvatarURL,
       isAuthorNIP05Verified: isAuthorNIP05Verified,
@@ -2469,10 +2833,22 @@ struct EventView: View {
       updatesTimestampPeriodically: true,
       navigateToProfile: navigateToProfile,
       navigateToReposterProfile: nil,
+      appliesVerticalPadding: appliesVerticalPadding,
+      headerAccessory: {
+        if layout == .threadFocus, let owner = selectedPublicKeyHex, owner != event.pubkey {
+          FocusedPostFollowButton(ownerPublicKey: owner, targetPublicKey: event.pubkey)
+            .id(owner)
+        }
+      },
       actionsMenu: {
-        eventActionsMenu
+        if showsActionsMenu {
+          eventActionsMenu
+        }
       },
       content: {
+        if showsReplyConversation, parent == nil, let context = event.replyContext {
+          EventReplyContextLine(context: context)
+        }
         eventContentAndActions
       }
     )
@@ -2497,6 +2873,8 @@ struct EventView: View {
     .onChange(of: event.id) { _, _ in
       hasRevealedContentWarning = false
     }
+    .modifier(EventExpiration(deadline: event.expiresAt))
+    .modifier(PostDeletionConfirmation(target: $deletionTarget))
   }
 
   private var contentPresentationDecision: ContentPresentationDecision {
@@ -2520,6 +2898,12 @@ struct EventView: View {
         presentation: presentation,
         sourceEventID: event.id
       )
+
+      if case .picture(let post) = event.typedContent {
+        PicturePostCaption(post: post)
+      }
+
+      TypedPostInteraction(content: event.typedContent)
 
       if let soundCloud = presentation.soundCloud {
         SoundCloudEventPlayer(embed: soundCloud)
@@ -2723,6 +3107,14 @@ struct EventView: View {
 
       Divider()
 
+      if keyManager.canSignWithSelectedIdentity && NIP09.canDelete(event.eventReference, as: selectedPublicKeyHex) {
+        Button(role: .destructive) {
+          deletionTarget = event.eventReference
+        } label: {
+          Label("Delete Post", systemImage: "trash")
+        }
+      }
+
       Button {
         contentSafety.hideEvent(event.id)
         EfimerousManager.shared.showMessage("Post hidden")
@@ -2776,13 +3168,14 @@ struct EventView: View {
       if shouldLoadAttachment(videoUrl) {
         let mediaItem = EventFullscreenMediaItem.video(url: videoUrl)
 
-        mediaContainer(aspectRatio: mediaAspectRatio(for: videoUrl)) {
-          EventVideoAttachment(url: videoUrl) { posterSize in
+        EventMediaFrame(aspectRatio: mediaAspectRatio(for: videoUrl)) {
+          EventVideoAttachment(url: videoUrl, hasYouTubeAlternative: presentation.youTube != nil) { posterSize in
             recordMediaAspectRatio(posterSize, for: videoUrl)
           } onOpenFullscreen: {
             openFullscreenMedia(mediaItem)
           }
         }
+        .usingYouTubeAlternative(for: videoUrl, available: presentation.youTube != nil)
       } else {
         attachmentPlaceholder(for: [videoUrl], includesVideo: true)
       }
@@ -3018,59 +3411,22 @@ struct EventView: View {
   private func imageView(for imageUrl: URL, fillsPage: Bool = false) -> some View {
     let mediaItem = EventFullscreenMediaItem.image(url: imageUrl)
 
-    mediaContainer(aspectRatio: fillsPage ? nil : mediaAspectRatio(for: imageUrl)) {
-      switch imageUrl.pathExtension.lowercased() {
-      case "gif", "webp", "svg":
-        AnimatedImage(
-          url: imageUrl,
-          context: [
-            .imageThumbnailPixelSize: CGSize(width: 1_024, height: 768)
-          ]
-        )
-          .onSuccess { image, _, _ in
-            recordMediaAspectRatio(image.size, for: imageUrl)
-          }
-          .resizable()
-          .coveringMediaFrame(
-            aspectRatio: naturalMediaAspectRatio(for: imageUrl) ?? mediaAspectRatio(for: imageUrl))
-          .blur(radius: isBlurred ? 40 : 0)
-
-      default:
-        EventStillImage(
-          url: imageUrl, isBlurred: isBlurred,
-          naturalAspectRatio: naturalMediaAspectRatio(for: imageUrl)
-        ) { size in
-          recordMediaAspectRatio(size, for: imageUrl)
-        }
-        .id(imageUrl)
+    EventMediaFrame(
+      aspectRatio: fillsPage ? nil : mediaAspectRatio(for: imageUrl),
+      showsPlaceholder: false
+    ) {
+      EventImageAttachment(
+        url: imageUrl, isBlurred: isBlurred,
+        naturalAspectRatio: naturalMediaAspectRatio(for: imageUrl)
+      ) { size in
+        recordMediaAspectRatio(size, for: imageUrl)
       }
+      .id(imageUrl)
     }
     .gesture(mediaTapGesture(for: mediaItem))
     .accessibilityAction {
       openFullscreenMedia(mediaItem)
     }
-  }
-
-  /// With no ratio the container takes the size it is offered, which is how a
-  /// page of a carousel fills the frame the carousel decided on.
-  private func mediaContainer<Content: View>(
-    aspectRatio: CGFloat?,
-    @ViewBuilder content: @escaping () -> Content
-  ) -> some View {
-    GeometryReader { proxy in
-      ZStack {
-        EventMediaSkeleton()
-
-        content()
-          .frame(width: proxy.size.width, height: proxy.size.height)
-          .clipped()
-      }
-    }
-    .fittingAspectRatio(aspectRatio)
-    .frame(maxWidth: .infinity, alignment: .leading)
-    .background(Color.secondary.opacity(0.08))
-    .clipShape(RoundedRectangle(cornerRadius: Self.mediaCornerRadius, style: .continuous))
-    .contentShape(RoundedRectangle(cornerRadius: Self.mediaCornerRadius, style: .continuous))
   }
 
   private func mediaTapGesture(for mediaItem: EventFullscreenMediaItem) -> some Gesture {
@@ -3225,6 +3581,7 @@ struct EventActionBar: View {
   @State private var isPublishingReaction = false
   @State private var isPublishingRepost = false
   @State private var pendingReactionEventID: String?
+  @State private var isRemovingReaction = false
   @State private var pendingRepostEventID: String?
   @State private var zapSenderProfileRevision = 0
   @State private var likePopID = UUID()
@@ -3254,15 +3611,26 @@ struct EventActionBar: View {
   var body: some View {
     eventFooter
       .task(id: event.id) {
+        pendingReactionEventID = nil
+        isRemovingReaction = false
+        isPublishingReaction = false
         storedEngagement.track(event.id)
         nostrData.requestZapReceipts(forEventID: event.id)
       }
       .task(id: zapSenderProfileHydrationKey) {
         hydrateMissingZapSenderProfilesIfNeeded()
       }
-      .onChange(of: isLiked) { _, newValue in
-        guard newValue else { return }
+      .onChange(of: selectedPublicKeyHex) { _, _ in
         pendingReactionEventID = nil
+        isRemovingReaction = false
+        isPublishingReaction = false
+      }
+      .onChange(of: isLiked) { _, newValue in
+        if newValue {
+          pendingReactionEventID = nil
+        } else {
+          isRemovingReaction = false
+        }
       }
       .onChange(of: isReposted) { _, newValue in
         guard newValue else { return }
@@ -3281,7 +3649,11 @@ struct EventActionBar: View {
   }
 
   private var isVisuallyLiked: Bool {
-    isLiked || pendingReactionEventID != nil
+    EventReactionAction.isVisuallyLiked(
+      isLiked: isLiked,
+      pendingReactionEventID: pendingReactionEventID,
+      isRemovingReaction: isRemovingReaction
+    )
   }
 
   private var isReposted: Bool {
@@ -3308,11 +3680,14 @@ struct EventActionBar: View {
   }
 
   private var likeCount: Int {
-    var likerPublicKeys = storedEngagement.engagement.likerPublicKeys(of: event.id)
-    if let selectedPublicKeyHex, pendingReactionEventID != nil {
-      likerPublicKeys.insert(selectedPublicKeyHex.lowercased())
-    }
-    return likerPublicKeys.count
+    let baseCount = storedEngagement.engagement.likerPublicKeys(of: event.id).count
+    return EventReactionAction.likeCount(
+      baseCount: baseCount,
+      isLiked: isLiked,
+      hasSelectedKey: selectedPublicKeyHex != nil,
+      pendingReactionEventID: pendingReactionEventID,
+      isRemovingReaction: isRemovingReaction
+    )
   }
 
   private var commentCount: Int {
@@ -3416,7 +3791,7 @@ struct EventActionBar: View {
   @ViewBuilder
   private var reactionControl: some View {
     Button {
-      publishLike()
+      toggleLike()
     } label: {
       LikeControlLabel(
         isLiked: isVisuallyLiked,
@@ -3516,11 +3891,7 @@ struct EventActionBar: View {
       return
     }
 
-    eventPresenter.sheet = .share(
-      event: event,
-      authorDisplayName: authorDisplayName,
-      authorAvatarURL: authorAvatarURL
-    )
+    eventPresenter.sheet = .share(event: event)
   }
 
   private func requestKey() {
@@ -3548,17 +3919,31 @@ struct EventActionBar: View {
     )
   }
 
-  private func publishLike() {
-    guard !isPublishingReaction else { return }
-    guard !isLiked else { return }
+  private func toggleLike() {
+    guard !isPublishingReaction, !isRemovingReaction else { return }
 
-    guard keyManager.selectedPrivateKeyHex != nil else {
+    guard keyManager.selectedPrivateKeyHex != nil,
+      let author = keyManager.selectedPublicKeyHex
+    else {
       requestKey()
       return
     }
 
+    if isLiked {
+      removeConfirmedLike(author: author)
+      return
+    }
+
+    // A pending like has not landed in NostrEventStore yet: do not double-send
+    // a second like or queue an unconfirmed deletion.
+    guard pendingReactionEventID == nil else { return }
+
+    isPublishingReaction = true
     Task { @MainActor in
-      guard let privateKeyHex = await keyManager.authorizedPrivateKey(for: .like) else {
+      guard let privateKeyHex = await keyManager.authorizedPrivateKey(for: .like),
+        keyManager.selectedPublicKeyHex == author
+      else {
+        isPublishingReaction = false
         return
       }
       publishLike(privateKeyHex: privateKeyHex)
@@ -3568,20 +3953,17 @@ struct EventActionBar: View {
   private func publishLike(privateKeyHex: String) {
     let relayUrls = selectedRelayURLs()
     guard !relayUrls.isEmpty else {
+      isPublishingReaction = false
       EfimerousManager.shared.showMessage("Select at least one relay")
       return
     }
 
     do {
-      let draft = NIP25.reaction(
-        eventID: event.id,
-        publicKey: event.pubkey,
-        content: "+",
-        eventKind: event.kind,
-        relayHint: event.threadTarget.focused.primaryRelayHint,
-        address: eventAddress
+      let reactionEvent = try EventReactionAction.makeLikeEvent(
+        for: event,
+        eventAddress: eventAddress,
+        privateKeyHex: privateKeyHex
       )
-      let reactionEvent = try PostEventContent(privateKeyHex: privateKeyHex, draft: draft)
 
       likePopID = UUID()
       withAnimation(.spring(response: 0.16, dampingFraction: 0.62)) {
@@ -3591,7 +3973,48 @@ struct EventActionBar: View {
       UIImpactFeedbackGenerator(style: .light).impactOccurred()
       publishReaction(reactionEvent, to: relayUrls)
     } catch {
+      isPublishingReaction = false
       EfimerousManager.shared.showMessage("Could not create reaction")
+    }
+  }
+
+  private func removeConfirmedLike(author: String) {
+    isPublishingReaction = true
+    let targetEventID = event.id
+    Task { @MainActor in
+      guard let privateKeyHex = await keyManager.authorizedPrivateKey(for: .like),
+        keyManager.selectedPublicKeyHex == author
+      else {
+        isPublishingReaction = false
+        return
+      }
+
+      let references = await EventEngagementReader.likeReferences(for: targetEventID, by: author)
+      guard !references.isEmpty,
+        event.id == targetEventID,
+        keyManager.selectedPublicKeyHex == author
+      else {
+        isPublishingReaction = false
+        return
+      }
+
+      withAnimation(.spring(response: 0.16, dampingFraction: 0.68)) {
+        isRemovingReaction = true
+      }
+      UIImpactFeedbackGenerator(style: .light).impactOccurred()
+
+      do {
+        try await EventReactionAction.queueAndDeliverDeletions(
+          for: references,
+          author: author,
+          privateKeyHex: privateKeyHex,
+          nostrData: nostrData
+        )
+      } catch {
+        isRemovingReaction = false
+        EfimerousManager.shared.showMessage(error.localizedDescription)
+      }
+      isPublishingReaction = false
     }
   }
 
@@ -3604,38 +4027,44 @@ struct EventActionBar: View {
       return
     }
 
-    Task { @MainActor in
-      guard let privateKeyHex = await keyManager.authorizedPrivateKey(for: .repost) else {
-        return
-      }
-      publishRepost(privateKeyHex: privateKeyHex)
-    }
-  }
-
-  private func publishRepost(privateKeyHex: String) {
+    let account = keyManager.selectedPublicKeyHex
     let relayUrls = selectedRelayURLs()
     guard !relayUrls.isEmpty else {
       EfimerousManager.shared.showMessage("Select at least one relay")
       return
     }
 
-    do {
-      let draft = NIP18.repost(
-        eventID: event.id,
-        publicKey: event.pubkey,
-        eventKind: event.kind,
-        relayHint: event.threadTarget.focused.primaryRelayHint
-      )
-      let repostEvent = try PostEventContent(privateKeyHex: privateKeyHex, draft: draft)
-
-      withAnimation(.spring(response: 0.16, dampingFraction: 0.7)) {
-        pendingRepostEventID = repostEvent.event.id
-        isPublishingRepost = true
+    isPublishingRepost = true
+    Task { @MainActor in
+      guard let privateKeyHex = await keyManager.authorizedPrivateKey(for: .repost),
+        keyManager.selectedPublicKeyHex == account
+      else {
+        isPublishingRepost = false
+        return
       }
-      UIImpactFeedbackGenerator(style: .light).impactOccurred()
-      publishRepost(repostEvent, to: relayUrls)
-    } catch {
-      EfimerousManager.shared.showMessage("Could not create repost")
+
+      do {
+        let draft = try await NIP18.prepareRepost(
+          of: event.eventReference,
+          relayURLs: relayUrls,
+          allowsExternalRelayReads: !keyManager.requiresAuthenticationForExternalRelayReads,
+          modelContainer: nostrData.modelContainer
+        )
+        guard keyManager.selectedPublicKeyHex == account else {
+          isPublishingRepost = false
+          return
+        }
+        let repostEvent = try PostEventContent(privateKeyHex: privateKeyHex, draft: draft)
+        withAnimation(.spring(response: 0.16, dampingFraction: 0.7)) {
+          pendingRepostEventID = repostEvent.event.id
+        }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        publishRepost(repostEvent, to: relayUrls)
+      } catch {
+        isPublishingRepost = false
+        let message = (error as? NIP18.RepostError)?.localizedDescription ?? "Could not create repost"
+        EfimerousManager.shared.showMessage(message)
+      }
     }
   }
 
@@ -4006,20 +4435,31 @@ private struct EventCountIconLabel: View {
   }
 }
 
+private struct ShareRecipientItem: Identifiable {
+  let publicKey: String
+  let profile: ProfileSearchProfile?
+
+  var id: String { publicKey }
+}
+
 private struct EventShareSheet: View {
   let event: EventViewModel
-  let authorDisplayName: String
-  let authorAvatarURL: URL?
+  let isCompact: Bool
+  let onRequestExpand: () -> Void
   let onOpenChat: (String) -> Void
 
   @EnvironmentObject private var outbox: DirectMessageOutbox
 
   @Environment(\.dismiss) private var dismiss
   @Environment(\.modelContext) private var modelContext
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @EnvironmentObject private var keyManager: KeyManager
   @EnvironmentObject private var contentSafety: ContentSafetyStore
+  @Query private var verifiedProfiles: [RUserProfile]
 
   @State private var searchText = ""
+  @State private var messageText = ""
+  @State private var selectedRecipientPublicKey: String?
   @State private var peopleSearch = ProfileSearchController()
   @State private var recentRecipientPublicKeys: [String] = []
   @State private var followingPublicKeys: [String] = []
@@ -4027,44 +4467,81 @@ private struct EventShareSheet: View {
   @State private var sendingPublicKey: String?
   @State private var errorMessage: String?
   @State private var showKeyGenerator = false
+  @FocusState private var isSearchFocused: Bool
+
+  init(
+    event: EventViewModel,
+    isCompact: Bool,
+    onRequestExpand: @escaping () -> Void,
+    onOpenChat: @escaping (String) -> Void
+  ) {
+    self.event = event
+    self.isCompact = isCompact
+    self.onRequestExpand = onRequestExpand
+    self.onOpenChat = onOpenChat
+    let verifiedRaw = NIP05VerificationStatus.verified.rawValue
+    _verifiedProfiles = Query(
+      FetchDescriptor<RUserProfile>(
+        predicate: #Predicate { $0.nip05VerificationStatusRaw == verifiedRaw }
+      )
+    )
+  }
+
+  private static let gridColumns = Array(
+    repeating: GridItem(.flexible(), spacing: 12),
+    count: 3
+  )
 
   var body: some View {
-    NavigationStack {
-      List {
-        if activePublicKey == nil {
-          noKeySection
-        } else {
-          eventPreviewSection
-          searchSection
-          directRecipientSection
-          recipientsSection
-        }
-      }
-      .listStyle(.insetGrouped)
-      .navigationTitle("Share")
-      .navigationBarTitleDisplayMode(.inline)
-      .toolbar {
-        ToolbarItem(placement: .cancellationAction) {
-          Button("Cancel") {
-            dismiss()
-          }
-        }
-      }
+    mainContent
       .onAppear {
         refreshSuggestions()
       }
       .onChange(of: searchText) { _, _ in
         scheduleSearch()
       }
+      .onChange(of: isSearchFocused) { _, focused in
+        if focused && isCompact {
+          onRequestExpand()
+        }
+      }
+      .task(id: nip05VerificationTaskID) {
+        await verifyDisplayedNIP05Identifiers()
+      }
       .onDisappear {
         peopleSearch.cancel()
       }
       .sheet(isPresented: $showKeyGenerator) {
-        NavigationStack {
-          KeyGen(initialMode: keyManager.keyCreationModeForSigning)
-            .environmentObject(keyManager)
-        }
+        keyGeneratorSheet
       }
+  }
+
+  @ViewBuilder
+  private var mainContent: some View {
+    if activePublicKey == nil {
+      List {
+        noKeySection
+      }
+      .listStyle(.insetGrouped)
+    } else {
+      VStack(spacing: 0) {
+        searchBar
+          .padding(.horizontal, 16)
+          .padding(.top, 22)
+          .padding(.bottom, 12)
+
+        recipientContent
+          .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+
+        shareFooter
+      }
+    }
+  }
+
+  private var keyGeneratorSheet: some View {
+    NavigationStack {
+      KeyGen(initialMode: keyManager.keyCreationModeForSigning)
+        .environmentObject(keyManager)
     }
   }
 
@@ -4077,17 +4554,224 @@ private struct EventShareSheet: View {
     searchText.trimmingCharacters(in: .whitespacesAndNewlines)
   }
 
+  private var trimmedMessageText: String {
+    messageText.trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+
   private var pastedPublicKey: String? {
     ProfileSearchController.pastedPublicKey(in: trimmedSearchText)
   }
 
-  private var shareMessage: String {
+  private var canSend: Bool {
+    selectedRecipientPublicKey != nil && sendingPublicKey == nil
+  }
+
+  private var shareLink: String {
     NostrEventReference(
       id: event.id,
       relayHints: event.threadTarget.focused.relayHints,
       kind: event.kind,
       publicKey: event.pubkey
     ).canonicalLink
+  }
+
+  private var composedShareMessage: String {
+    guard !trimmedMessageText.isEmpty else { return shareLink }
+    return "\(trimmedMessageText)\n\n\(shareLink)"
+  }
+
+  private var searchBar: some View {
+    HStack(spacing: 8) {
+      Image(systemName: "magnifyingglass")
+        .font(.subheadline.weight(.medium))
+        .foregroundStyle(.secondary)
+
+      TextField("Search", text: $searchText)
+        .focused($isSearchFocused)
+        .textFieldStyle(.plain)
+        .textInputAutocapitalization(.never)
+        .autocorrectionDisabled()
+        .submitLabel(.search)
+
+      if !searchText.isEmpty {
+        Button {
+          searchText = ""
+        } label: {
+          Image(systemName: "xmark.circle.fill")
+            .font(.subheadline)
+            .foregroundStyle(.secondary)
+            .frame(width: 24, height: 24)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Clear search")
+      }
+    }
+    .padding(.horizontal, 14)
+    .frame(minHeight: 40)
+    .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
+    .accessibilityElement(children: .contain)
+  }
+
+  @ViewBuilder
+  private var recipientContent: some View {
+    let items = displayedRecipientItems
+    if items.isEmpty {
+      if trimmedSearchText.isEmpty {
+        ContentUnavailableView(
+          "No Contacts Yet",
+          systemImage: "person.2",
+          description: Text("Search by name, NIP-05, or paste an npub to share.")
+        )
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+      } else if peopleSearch.isSearchingRelays {
+        HStack(spacing: 10) {
+          ProgressView()
+            .controlSize(.small)
+          Text("Searching relays...")
+            .font(.subheadline)
+            .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+      } else {
+        searchEmptyState
+          .padding(.horizontal, 16)
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
+      }
+    } else if isCompact {
+      ScrollView(.horizontal) {
+        LazyHStack(alignment: .top, spacing: 14) {
+          ForEach(items) { item in
+            recipientAvatarButton(for: item, width: 84)
+          }
+
+          if peopleSearch.isSearchingRelays {
+            ProgressView()
+              .controlSize(.small)
+              .frame(width: 64, height: 64)
+          }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+      }
+      .scrollIndicators(.hidden)
+    } else {
+      ScrollView(.vertical) {
+        LazyVGrid(columns: Self.gridColumns, spacing: 18) {
+          ForEach(items) { item in
+            recipientAvatarButton(for: item, width: nil)
+          }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+
+        if peopleSearch.isSearchingRelays {
+          HStack(spacing: 10) {
+            ProgressView()
+              .controlSize(.small)
+            Text("Searching relays...")
+              .font(.subheadline)
+              .foregroundStyle(.secondary)
+          }
+          .padding(.vertical, 12)
+        }
+      }
+      .scrollDismissesKeyboard(.interactively)
+    }
+  }
+
+  private func recipientAvatarButton(for item: ShareRecipientItem, width: CGFloat?) -> some View {
+    ShareRecipientAvatarCell(
+      publicKey: item.publicKey,
+      profile: item.profile,
+      isVerified: verifiedPublicKeys.contains(item.publicKey.lowercased()),
+      isSelected: selectedRecipientPublicKey == item.publicKey,
+      fixedWidth: width,
+      action: {
+        toggleRecipientSelection(item.publicKey)
+      }
+    )
+  }
+
+  private var shareFooter: some View {
+    VStack(spacing: 12) {
+      if let errorMessage {
+        Text(errorMessage)
+          .font(.caption)
+          .foregroundStyle(.red)
+          .frame(maxWidth: .infinity, alignment: .leading)
+      }
+
+      TextField("Message...", text: $messageText, axis: .vertical)
+        .textFieldStyle(.plain)
+        .textInputAutocapitalization(.sentences)
+        .lineLimit(1...4)
+        .padding(.horizontal, 2)
+
+      Button(action: sendSelectedShare) {
+        ZStack {
+          Text("Send").opacity(sendingPublicKey != nil ? 0 : 1)
+          if sendingPublicKey != nil {
+            ProgressView()
+              .controlSize(.small)
+              .tint(Color(uiColor: .systemBackground))
+          }
+        }
+      }
+      .buttonStyle(ComposerPostButtonStyle(fillsWidth: true))
+      .disabled(!canSend)
+    }
+    .padding(.horizontal, 16)
+    .padding(.top, 12)
+    .padding(.bottom, 12)
+    .background(.bar)
+    .overlay(alignment: .top) { Divider() }
+  }
+
+  private var displayedRecipientItems: [ShareRecipientItem] {
+    if let pastedPublicKey,
+      pastedPublicKey != activePublicKey,
+      !contentSafety.isBlocked(pastedPublicKey)
+    {
+      return [
+        ShareRecipientItem(
+          publicKey: pastedPublicKey,
+          profile: profile(for: pastedPublicKey)
+        )
+      ]
+    }
+
+    guard trimmedSearchText.isEmpty else {
+      return displayedRecipients.map {
+        ShareRecipientItem(publicKey: $0.publicKey, profile: $0.profile)
+      }
+    }
+
+    let currentUserPublicKey = activePublicKey
+    var seen = Set<String>()
+    var items: [ShareRecipientItem] = []
+
+    for publicKey in recentRecipientPublicKeys + followingPublicKeys {
+      guard publicKey != currentUserPublicKey,
+        !contentSafety.isBlocked(publicKey),
+        seen.insert(publicKey).inserted
+      else {
+        continue
+      }
+      items.append(ShareRecipientItem(publicKey: publicKey, profile: profile(for: publicKey)))
+    }
+
+    for profile in suggestions {
+      guard profile.publicKey != currentUserPublicKey,
+        !contentSafety.isBlocked(profile.publicKey),
+        seen.insert(profile.publicKey).inserted
+      else {
+        continue
+      }
+      items.append(ShareRecipientItem(publicKey: profile.publicKey, profile: profile))
+    }
+
+    return items
   }
 
   @ViewBuilder
@@ -4110,7 +4794,7 @@ private struct EventShareSheet: View {
         Button("Add Key") {
           showKeyGenerator = true
         }
-        .buttonStyle(.borderedProminent)
+        .buttonStyle(.inlineAction)
         .padding(.top, 4)
       }
       .frame(maxWidth: .infinity)
@@ -4119,160 +4803,18 @@ private struct EventShareSheet: View {
     .listRowBackground(Color.clear)
   }
 
-  /// The note as a quoted note looks, so the person sees what they send.
-  private var eventPreviewSection: some View {
-    Section {
-      OutgoingNotePreview(
-        event: event,
-        authorDisplayName: authorDisplayName,
-        authorAvatarURL: authorAvatarURL
-      )
-      .listRowInsets(EdgeInsets())
-      .listRowBackground(Color.clear)
+  private func toggleRecipientSelection(_ publicKey: String) {
+    errorMessage = nil
+    let nextSelection: String? = selectedRecipientPublicKey == publicKey ? nil : publicKey
+    withAnimation(reduceMotion ? nil : .snappy(duration: 0.18)) {
+      selectedRecipientPublicKey = nextSelection
     }
+    UISelectionFeedbackGenerator().selectionChanged()
   }
 
-  private var searchSection: some View {
-    Section {
-      TextField("Name, NIP-05, or npub", text: $searchText, axis: .vertical)
-        .textInputAutocapitalization(.never)
-        .autocorrectionDisabled()
-        .lineLimit(1...3)
-    } header: {
-      Text("Send To")
-    } footer: {
-      if let errorMessage {
-        Text(errorMessage)
-          .foregroundColor(.red)
-      }
-    }
-  }
-
-  @ViewBuilder
-  private var directRecipientSection: some View {
-    if let pastedPublicKey,
-      pastedPublicKey != activePublicKey,
-      !contentSafety.isBlocked(pastedPublicKey)
-    {
-      Section {
-        ShareRecipientRow(
-          publicKey: pastedPublicKey,
-          profile: profile(for: pastedPublicKey),
-          isSending: sendingPublicKey == pastedPublicKey,
-          action: {
-            sendShare(to: pastedPublicKey)
-          }
-        )
-      } header: {
-        Text("Direct")
-      }
-    }
-  }
-
-  @ViewBuilder
-  private var recipientsSection: some View {
-    if trimmedSearchText.isEmpty {
-      let directKey = pastedPublicKey
-      let currentUserPublicKey = activePublicKey
-      let recentKeys = recentRecipientPublicKeys.filter {
-        $0 != currentUserPublicKey
-          && $0 != directKey
-          && !contentSafety.isBlocked($0)
-      }
-      let recentSet = Set(recentKeys)
-      let followingKeys = followingPublicKeys.filter {
-        $0 != currentUserPublicKey
-          && $0 != directKey
-          && !recentSet.contains($0)
-          && !contentSafety.isBlocked($0)
-      }
-      let alreadyShown = Set(recentKeys + followingKeys)
-      let fallbackProfiles = suggestions.filter {
-        $0.publicKey != currentUserPublicKey
-          && $0.publicKey != directKey
-          && !alreadyShown.contains($0.publicKey)
-          && !contentSafety.isBlocked($0.publicKey)
-      }
-
-      if !recentKeys.isEmpty {
-        Section("Recent Messages") {
-          ForEach(recentKeys, id: \.self) { publicKey in
-            ShareRecipientRow(
-              publicKey: publicKey,
-              profile: profile(for: publicKey),
-              isSending: sendingPublicKey == publicKey,
-              action: {
-                sendShare(to: publicKey)
-              }
-            )
-          }
-        }
-      }
-
-      if !followingKeys.isEmpty {
-        Section("Following") {
-          ForEach(followingKeys, id: \.self) { publicKey in
-            ShareRecipientRow(
-              publicKey: publicKey,
-              profile: profile(for: publicKey),
-              isSending: sendingPublicKey == publicKey,
-              action: {
-                sendShare(to: publicKey)
-              }
-            )
-          }
-        }
-      }
-
-      if !fallbackProfiles.isEmpty {
-        Section("Suggestions") {
-          ForEach(fallbackProfiles, id: \.publicKey) { profile in
-            ShareRecipientRow(
-              publicKey: profile.publicKey,
-              profile: profile,
-              isSending: sendingPublicKey == profile.publicKey,
-              action: {
-                sendShare(to: profile.publicKey)
-              }
-            )
-          }
-        }
-      }
-    } else if pastedPublicKey == nil {
-      let results = displayedRecipients
-
-      if !results.isEmpty || peopleSearch.isSearchingRelays {
-        Section("Profiles") {
-          ForEach(results) { result in
-            ShareRecipientRow(
-              publicKey: result.publicKey,
-              profile: result.profile,
-              isSending: sendingPublicKey == result.publicKey,
-              action: {
-                sendShare(to: result.publicKey)
-              }
-            )
-          }
-
-          if peopleSearch.isSearchingRelays {
-            HStack(spacing: 12) {
-              ProgressView()
-                .controlSize(.small)
-
-              Text("Searching relays...")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-            }
-            .accessibilityElement(children: .combine)
-          }
-        }
-      } else {
-        Section {
-          searchEmptyState
-        }
-        .listRowBackground(Color.clear)
-      }
-    }
+  private func sendSelectedShare() {
+    guard let selectedRecipientPublicKey else { return }
+    sendShare(to: selectedRecipientPublicKey)
   }
 
   /// Why a search found nobody, the same way Search says it.
@@ -4329,6 +4871,34 @@ private struct EventShareSheet: View {
         isBlocked: { contentSafety.isBlocked($0) }
       )
     )
+  }
+
+  private var verifiedPublicKeys: Set<String> {
+    Set(verifiedProfiles.map { $0.publicKey.lowercased() })
+  }
+
+  private var nip05VerificationTaskID: [String] {
+    guard activePublicKey != nil else { return [] }
+    return displayedRecipientItems.prefix(24).compactMap { item in
+      let identifier = item.profile?.nip05.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+      guard !identifier.isEmpty else { return nil }
+      return "\(item.publicKey):\(identifier)"
+    }
+  }
+
+  private func verifyDisplayedNIP05Identifiers() async {
+    let verified = verifiedPublicKeys
+    for item in displayedRecipientItems.prefix(24) {
+      guard !Task.isCancelled else { return }
+      let publicKey = item.publicKey
+      guard !verified.contains(publicKey.lowercased()),
+        let identifier = item.profile?.nip05.trimmingCharacters(in: .whitespacesAndNewlines),
+        !identifier.isEmpty
+      else {
+        continue
+      }
+      await NostrData.shared.verifyNIP05IfNeeded(forPublicKey: publicKey, identifier: identifier)
+    }
   }
 
   private func refreshSuggestions() {
@@ -4459,7 +5029,7 @@ private struct EventShareSheet: View {
       guard let sender = DirectMessageSender(privateKeyHex: privateKeyHex, relayURLs: relayURLs) else {
         throw NostrEventSigningError.invalidPrivateKey
       }
-      try outbox.sendText(shareMessage, to: peerPublicKey, from: sender)
+      try outbox.sendText(composedShareMessage, to: peerPublicKey, from: sender)
     } catch {
       sendingPublicKey = nil
       errorMessage = DirectMessageOutbox.userFacingMessage(for: error)
@@ -4475,62 +5045,95 @@ private struct EventShareSheet: View {
   }
 }
 
-private struct ShareRecipientRow: View {
+private struct ShareRecipientAvatarCell: View {
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   let publicKey: String
   let profile: ProfileSearchProfile?
-  let isSending: Bool
+  let isVerified: Bool
+  let isSelected: Bool
+  let fixedWidth: CGFloat?
   let action: () -> Void
 
   var body: some View {
-    HStack(spacing: 12) {
-      AvatarView(publicKey: publicKey, url: profile?.avatarURL, size: 42)
+    Button(action: action) {
+      VStack(spacing: 8) {
+        ZStack(alignment: .bottomTrailing) {
+          AvatarView(publicKey: publicKey, url: profile?.avatarURL, size: 64)
 
-      VStack(alignment: .leading, spacing: 3) {
-        Text(displayName)
-          .font(.body.weight(.semibold))
-          .foregroundColor(.primary)
-          .lineLimit(1)
-
-        Text(secondaryText)
-          .font(.caption)
-          .foregroundColor(.secondary)
-          .lineLimit(1)
-      }
-
-      Spacer(minLength: 8)
-
-      Button(action: action) {
-        if isSending {
-          ProgressView()
-            .controlSize(.small)
-        } else {
-          Image(systemName: "paperplane.fill")
-            .font(.system(size: 16, weight: .semibold))
+          AvatarCornerSymbolBadge(systemImage: "checkmark.circle.fill", size: 20)
+            .scaleEffect(isSelected ? 1 : 0.4)
+            .opacity(isSelected ? 1 : 0)
+            .animation(
+              reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.62),
+              value: isSelected
+            )
         }
+
+        VStack(spacing: 2) {
+          HStack(spacing: 3) {
+            Text(primaryLabel)
+              .font(.footnote.weight(.medium))
+              .foregroundStyle(.primary)
+              .lineLimit(1)
+
+            if hasDisplayName && isVerified {
+              Image(systemName: "checkmark.seal.fill")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.tint)
+                .fixedSize()
+                .layoutPriority(1)
+                .accessibilityLabel("Verified NIP-05")
+            }
+          }
+
+          Text(hasDisplayName ? shortPublicKey : " ")
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .opacity(hasDisplayName ? 1 : 0)
+        }
+        .multilineTextAlignment(.center)
       }
-      .buttonStyle(.bordered)
-      .controlSize(.small)
-      .disabled(isSending)
-      .accessibilityLabel("Send")
+      .frame(width: fixedWidth)
+      .frame(maxWidth: fixedWidth == nil ? .infinity : nil)
+      .contentShape(Rectangle())
     }
-    .padding(.vertical, 4)
+    .buttonStyle(.plain)
+    .accessibilityAddTraits(isSelected ? [.isSelected] : [])
   }
 
-  private var displayName: String {
-    if let name = profile?.name, name.isValidName() {
-      return name
-    }
-    return shortPublicKey
+  private var validName: String? {
+    guard let name = profile?.name, name.isValidName() else { return nil }
+    return name
   }
 
-  /// The NIP-05 identifier people search by, or the key when there is none.
-  private var secondaryText: String {
-    let nip05 = profile?.nip05.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    return nip05.isEmpty ? shortPublicKey : nip05
+  private var hasDisplayName: Bool {
+    validName != nil
+  }
+
+  private var primaryLabel: String {
+    validName ?? shortPublicKey
   }
 
   private var shortPublicKey: String {
-    (bech32_pubkey(publicKey) ?? publicKey).accordionString(index: 10)
+    (bech32_pubkey(publicKey) ?? publicKey).accordionString(index: 6)
+  }
+}
+
+private struct AvatarCornerSymbolBadge: View {
+  let systemImage: String
+  let size: CGFloat
+
+  var body: some View {
+    Image(systemName: systemImage)
+      .font(.system(size: size))
+      .symbolRenderingMode(.palette)
+      .foregroundStyle(Color(uiColor: .systemBackground), Color.primary)
+      .frame(width: size, height: size)
+      .overlay {
+        Circle().stroke(Color(uiColor: .systemBackground), lineWidth: 2)
+      }
+      .accessibilityHidden(true)
   }
 }
 
@@ -4632,6 +5235,13 @@ private struct LookupOnlyPreviewModel: Equatable {
   let profile: FeedProfileSnapshot?
 }
 
+private enum QuoteCardLayoutMetrics {
+  static let avatarSize: CGFloat = 30
+  static let authorSpacing: CGFloat = 8
+  static let timestampSpacing: CGFloat = 6
+  static let contentSpacing: CGFloat = 8
+}
+
 /// The author line of a quoted event: avatar, name, verification and time.
 private struct QuotedAuthorHeader: View {
   let publicKey: String
@@ -4639,8 +5249,8 @@ private struct QuotedAuthorHeader: View {
   let date: Date
 
   var body: some View {
-    HStack(spacing: 8) {
-      AvatarView(publicKey: publicKey, url: profile?.avatarURL, size: 30)
+    HStack(spacing: QuoteCardLayoutMetrics.authorSpacing) {
+      AvatarView(publicKey: publicKey, url: profile?.avatarURL, size: QuoteCardLayoutMetrics.avatarSize)
 
       HStack(spacing: 4) {
         Text(displayName)
@@ -4654,7 +5264,7 @@ private struct QuotedAuthorHeader: View {
         }
       }
 
-      Spacer(minLength: 6)
+      Spacer(minLength: QuoteCardLayoutMetrics.timestampSpacing)
 
       EventPublicationTimeView(date: date, updatesPeriodically: false)
     }
@@ -4702,7 +5312,7 @@ private struct EventInlineMedia: View {
     }
 
     if let soundCloud = presentation.soundCloud {
-      SoundCloudEventPlayer(embed: soundCloud, framedLikeMention: false)
+      SoundCloudEventPlayer(embed: soundCloud)
     }
 
     if let youTube = presentation.youTube {
@@ -4712,13 +5322,14 @@ private struct EventInlineMedia: View {
     if let videoUrl = presentation.videoUrl {
       if shouldLoadAttachment(videoUrl) {
         let mediaItem = EventFullscreenMediaItem.video(url: videoUrl)
-        mediaContainer(aspectRatio: mediaAspectRatio(for: videoUrl)) {
-          EventVideoAttachment(url: videoUrl) { posterSize in
+        EventMediaFrame(aspectRatio: mediaAspectRatio(for: videoUrl)) {
+          EventVideoAttachment(url: videoUrl, hasYouTubeAlternative: presentation.youTube != nil) { posterSize in
             recordMediaAspectRatio(posterSize, for: videoUrl)
           } onOpenFullscreen: {
             openFullscreenMedia(mediaItem)
           }
         }
+        .usingYouTubeAlternative(for: videoUrl, available: presentation.youTube != nil)
       } else {
         attachmentPlaceholder(for: [videoUrl], includesVideo: true)
       }
@@ -4750,58 +5361,22 @@ private struct EventInlineMedia: View {
   private func imageView(for imageUrl: URL, fillsPage: Bool = false) -> some View {
     let mediaItem = EventFullscreenMediaItem.image(url: imageUrl)
 
-    mediaContainer(aspectRatio: fillsPage ? nil : mediaAspectRatio(for: imageUrl)) {
-      switch imageUrl.pathExtension.lowercased() {
-      case "gif", "webp", "svg":
-        AnimatedImage(
-          url: imageUrl,
-          context: [
-            .imageThumbnailPixelSize: CGSize(width: 1_024, height: 768)
-          ]
-        )
-        .onSuccess { image, _, _ in
-          recordMediaAspectRatio(image.size, for: imageUrl)
-        }
-        .resizable()
-        .coveringMediaFrame(
-          aspectRatio: naturalMediaAspectRatio(for: imageUrl) ?? mediaAspectRatio(for: imageUrl))
-        .blur(radius: isBlurred ? 40 : 0)
-      default:
-        EventStillImage(
-          url: imageUrl, isBlurred: isBlurred,
-          naturalAspectRatio: naturalMediaAspectRatio(for: imageUrl)
-        ) { size in
-          recordMediaAspectRatio(size, for: imageUrl)
-        }
-        .id(imageUrl)
+    EventMediaFrame(
+      aspectRatio: fillsPage ? nil : mediaAspectRatio(for: imageUrl),
+      showsPlaceholder: false
+    ) {
+      EventImageAttachment(
+        url: imageUrl, isBlurred: isBlurred,
+        naturalAspectRatio: naturalMediaAspectRatio(for: imageUrl)
+      ) { size in
+        recordMediaAspectRatio(size, for: imageUrl)
       }
+      .id(imageUrl)
     }
     .gesture(mediaTapGesture(for: mediaItem))
     .accessibilityAction {
       openFullscreenMedia(mediaItem)
     }
-  }
-
-  /// With no ratio the container takes the size it is offered, which is how a
-  /// page of a carousel fills the frame the carousel decided on.
-  private func mediaContainer<Content: View>(
-    aspectRatio: CGFloat?,
-    @ViewBuilder content: @escaping () -> Content
-  ) -> some View {
-    GeometryReader { proxy in
-      ZStack {
-        EventMediaSkeleton()
-
-        content()
-          .frame(width: proxy.size.width, height: proxy.size.height)
-          .clipped()
-      }
-    }
-    .fittingAspectRatio(aspectRatio)
-    .frame(maxWidth: .infinity, alignment: .leading)
-    .background(Color.secondary.opacity(0.08))
-    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-    .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
   }
 
   private func mediaTapGesture(for mediaItem: EventFullscreenMediaItem) -> some Gesture {
@@ -4898,73 +5473,157 @@ private struct EventInlineMedia: View {
   }
 }
 
-/// A reply's parent while it loads: the shape of a post, avatar column and all,
-/// so the thread line has an avatar to leave from and the row keeps its layout.
-private struct ReplyParentSkeleton: View {
-  var accessibilityLabel = "Loading replied note"
+/// Uses the same avatar column and content origin as the loaded event card.
+struct EventCardSkeleton: View {
+  var layout: EventViewLayout = .standard
+  var showsActions = false
+  var accessibilityLabel = "Loading post"
+  var appliesVerticalPadding = true
+  var fadesBottom = false
 
   var body: some View {
-    HStack(alignment: .top, spacing: EventCardLayoutMetrics.avatarContentSpacing) {
-      Circle()
-        .fill(SkeletonTone.strong)
-        .frame(width: EventCardLayoutMetrics.avatarSize, height: EventCardLayoutMetrics.avatarSize)
-        .frame(
-          width: EventCardLayoutMetrics.avatarColumnWidth,
-          height: EventCardLayoutMetrics.avatarFrameHeight
-        )
+    Group {
+      switch layout {
+      case .standard, .threadReply:
+        HStack(alignment: .top, spacing: avatarMetrics.contentSpacing) {
+          avatar
 
-      VStack(alignment: .leading, spacing: 8) {
-        Capsule()
-          .fill(SkeletonTone.strong)
-          .frame(width: 140, height: 12)
-        Capsule()
-          .fill(SkeletonTone.soft)
-          .frame(width: 96, height: 10)
-        Capsule()
-          .fill(SkeletonTone.medium)
-          .frame(maxWidth: .infinity, minHeight: 12, maxHeight: 12)
-        Capsule()
-          .fill(SkeletonTone.soft)
-          .frame(maxWidth: 220, minHeight: 12, maxHeight: 12)
+          VStack(alignment: .leading, spacing: EventCardLayoutMetrics.contentSpacing) {
+            author
+            content
+          }
+        }
+      case .threadFocus:
+        VStack(alignment: .leading, spacing: EventCardLayoutMetrics.focusedContentSpacing) {
+          HStack(alignment: .top, spacing: EventCardLayoutMetrics.avatarContentSpacing) {
+            avatar
+            author
+          }
+          content
+        }
       }
-      .padding(.top, 6)
     }
-    .padding(.vertical, EventCardLayoutMetrics.cardVerticalPadding)
+    .padding(.vertical, appliesVerticalPadding ? EventCardLayoutMetrics.cardVerticalPadding : 0)
     .frame(maxWidth: .infinity, alignment: .leading)
     .skeletonShimmer()
+    .fadedFromBottom(fadesBottom)
     .accessibilityElement(children: .ignore)
     .accessibilityLabel(accessibilityLabel)
   }
+
+  private var avatarMetrics: EventCardLayoutMetrics.AvatarMetrics {
+    EventCardLayoutMetrics.avatarMetrics(for: layout)
+  }
+
+  private var avatar: some View {
+    Circle()
+      .fill(SkeletonTone.strong)
+      .frame(width: avatarMetrics.size, height: avatarMetrics.size)
+      .frame(width: avatarMetrics.columnWidth, height: avatarMetrics.frameHeight)
+  }
+
+  private var author: some View {
+    VStack(alignment: .leading, spacing: 2) {
+      Capsule()
+        .fill(SkeletonTone.strong)
+        .frame(width: 132, height: 12)
+        .frame(height: 18)
+      Capsule()
+        .fill(SkeletonTone.soft)
+        .frame(width: 96, height: 10)
+        .frame(height: 14)
+    }
+  }
+
+  private var content: some View {
+    VStack(alignment: .leading, spacing: EventCardLayoutMetrics.contentSpacing) {
+      Capsule()
+        .fill(SkeletonTone.medium)
+        .frame(maxWidth: .infinity, minHeight: 13, maxHeight: 13)
+      Capsule()
+        .fill(SkeletonTone.soft)
+        .frame(maxWidth: 220, minHeight: 13, maxHeight: 13)
+
+      if showsActions {
+        EventActionsSkeleton()
+      }
+    }
+  }
 }
 
-struct MentionedNoteSkeleton: View {
+private extension View {
+  @ViewBuilder
+  func fadedFromBottom(_ isEnabled: Bool) -> some View {
+    if isEnabled {
+      mask {
+        LinearGradient(
+          stops: [
+            .init(color: .black, location: 0),
+            .init(color: .black.opacity(0.68), location: 0.35),
+            .init(color: .black.opacity(0.24), location: 0.70),
+            .init(color: .clear, location: 0.94),
+          ],
+          startPoint: .top,
+          endPoint: .bottom
+        )
+      }
+    } else {
+      self
+    }
+  }
+}
+
+private struct EventActionsSkeleton: View {
+  var body: some View {
+    HStack(spacing: EventActionMetrics.rowSpacing) {
+      ForEach(0..<4, id: \.self) { _ in
+        Circle()
+          .fill(SkeletonTone.soft)
+          .frame(width: EventActionMetrics.rowIconSize, height: EventActionMetrics.rowIconSize)
+          .frame(width: EventActionMetrics.iconFrame, height: EventActionMetrics.rowHeight)
+      }
+    }
+  }
+}
+
+private struct MentionedNoteSkeleton: View {
   var accessibilityLabel = "Loading mentioned note"
+  var showsActions = false
+
+  @ScaledMetric(relativeTo: .subheadline) private var textLineHeight: CGFloat = 18
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 8) {
-      HStack(spacing: 8) {
+    VStack(alignment: .leading, spacing: QuoteCardLayoutMetrics.contentSpacing) {
+      HStack(spacing: QuoteCardLayoutMetrics.authorSpacing) {
         Circle()
           .fill(SkeletonTone.strong)
-          .frame(width: 30, height: 30)
+          .frame(width: QuoteCardLayoutMetrics.avatarSize, height: QuoteCardLayoutMetrics.avatarSize)
 
         Capsule()
           .fill(SkeletonTone.strong)
           .frame(width: 112, height: 12)
+          .frame(height: textLineHeight)
 
-        Spacer(minLength: 8)
+        Spacer(minLength: QuoteCardLayoutMetrics.timestampSpacing)
 
         Capsule()
           .fill(SkeletonTone.soft)
           .frame(width: 28, height: 10)
       }
 
-      VStack(alignment: .leading, spacing: 6) {
+      VStack(alignment: .leading, spacing: 0) {
         Capsule()
           .fill(SkeletonTone.medium)
           .frame(maxWidth: .infinity, minHeight: 12, maxHeight: 12)
+          .frame(height: textLineHeight)
         Capsule()
           .fill(SkeletonTone.soft)
           .frame(maxWidth: 210, minHeight: 12, maxHeight: 12)
+          .frame(height: textLineHeight)
+      }
+
+      if showsActions {
+        EventActionsSkeleton()
       }
     }
     .skeletonShimmer()
@@ -5155,19 +5814,26 @@ struct EventReferencePreview: View {
   var loadingTitle = "Loading mentioned note"
   var accessibilityNoun = "mentioned note"
   var role: Role = .quote
-  /// A note quoted in a post shows its own actions under it, like a feed
-  /// reply's parent; a card that only previews a note (in the composer, a
-  /// message, search, or a repost still loading) does not.
+  /// Feed quotes show the original's counters and actions. Compact previews
+  /// used by the composer, messages and search omit them.
   var showsEventActions = false
-  var onResolvedTextNote: ((FeedItem) -> Void)? = nil
+  var onResolvedOriginal: ((FeedItem) -> Void)? = nil
 
   enum Role {
     /// A note quoted in another one's text: a card inside that note.
     case quote
+    /// The content of a repost, in the regular post layout under its attribution.
+    case repostOriginal
+    /// The repost itself, opened from its share link.
+    case repost
     /// The note a feed reply answers: a full post above the reply, with the
-    /// thread line down its avatar column. A status, an approval or a poll
-    /// stays a card, in the content column.
+    /// thread line down its avatar column. Status and approval controls use
+    /// the same columns while the original is unavailable.
     case replyParent
+
+    var rendersReferencedPostInline: Bool {
+      self == .repostOriginal || self == .replyParent
+    }
   }
 
   @EnvironmentObject private var keyManager: KeyManager
@@ -5188,7 +5854,92 @@ struct EventReferencePreview: View {
   }
 }
 
+struct RepostDetailView: View {
+  let reference: NostrEventReference
+  @StateObject private var eventPresenter = FeedEventPresenter()
+
+  var body: some View {
+    ScrollView {
+      EventReferencePreview(
+        reference: reference, sourceEventID: "", missingTitle: "Repost not found.",
+        unloadableTitle: "Couldn’t load the repost.", unavailableTitle: "Repost unavailable.",
+        loadingTitle: "Loading repost", accessibilityNoun: "repost", role: .repost
+      )
+      .padding(16)
+    }
+    .navigationTitle("Repost")
+    .navigationBarTitleDisplayMode(.inline)
+    .feedEventPresentations(eventPresenter)
+  }
+}
+
+struct EventReferenceStatus: View {
+  let title: String
+  let systemImage: String
+  let alignsWithPost: Bool
+  var onRetry: (() -> Void)? = nil
+
+  var body: some View {
+    if alignsWithPost {
+      HStack(alignment: .firstTextBaseline, spacing: EventCardLayoutMetrics.avatarContentSpacing) {
+        icon.frame(width: EventCardLayoutMetrics.avatarColumnWidth)
+
+        VStack(alignment: .leading, spacing: 6) {
+          message
+          retryButton
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+      }
+    } else {
+      HStack(spacing: 12) {
+        HStack(spacing: 10) {
+          icon
+          message
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+
+        retryButton
+      }
+    }
+  }
+
+  private var icon: some View {
+    Image(systemName: systemImage)
+      .font(.title3)
+      .foregroundStyle(.secondary)
+      .accessibilityHidden(true)
+  }
+
+  private var message: some View {
+    Text(title)
+      .font(.subheadline)
+      .foregroundStyle(.primary)
+      .fixedSize(horizontal: false, vertical: true)
+  }
+
+  @ViewBuilder
+  private var retryButton: some View {
+    if let onRetry {
+      Button("Try Again", action: onRetry)
+        .buttonStyle(.inlineAction)
+        .fixedSize(horizontal: !alignsWithPost, vertical: false)
+    }
+  }
+}
+
 private struct EventReferenceCard: View {
+  private struct LookupScope: Equatable {
+    let reference: NostrEventReference
+    let account: String?
+  }
+
+  private struct LookupRequest: Equatable {
+    let scope: LookupScope
+    let allowsExternalRelayReads: Bool
+    let attempt: Int
+  }
+
   private enum Phase: Equatable {
     case loading
     case resolved(EventReferencePreviewModel)
@@ -5196,6 +5947,7 @@ private struct EventReferenceCard: View {
     case externalRelayAuthorization([URL])
     /// Every relay that was asked answered without it.
     case notFound
+    case expired
     /// A relay did not answer, so it may exist: offered again with a retry.
     case couldNotLoad
   }
@@ -5211,30 +5963,81 @@ private struct EventReferenceCard: View {
   @EnvironmentObject private var coordinator: Coordinator
 
   @State private var phase: Phase = .loading
+  @State private var completedLookup: LookupRequest?
   /// Bumped by Try Again, which restarts the lookup.
   @State private var attempt = 0
-  @State private var externalRelayApprovalPublicKey: String?
+  @State private var externalRelayApproval: LookupScope?
   @State private var isAuthorizingExternalRelay = false
 
   var body: some View {
-    Group {
+    VStack(alignment: .leading, spacing: 0) {
       switch configuration.role {
       case .quote:
         phaseContent
           .frame(maxWidth: .infinity, alignment: .leading)
           .embedCard()
+      case .repostOriginal:
+        repostOriginalContent
+      case .repost:
+        phaseContent
       case .replyParent:
         replyParentContent
       }
     }
-    .task(id: attempt) {
-      await resolveReference()
+    .task(id: lookupRequest) {
+      await resolveReference(lookupRequest)
+    }
+    .onChange(of: lookupScope) { previous, current in
+      externalRelayApproval = nil
+      if previous.reference != current.reference { phase = .loading }
     }
     .task(id: reference.id) {
       await observeArrivalWhileUnresolved()
     }
     .task(id: resolvedProfileObserverTaskID) {
       await observePersistedProfilesWhileMissingMetadata()
+    }
+    .task(id: originalExpiration) {
+      guard let deadline = originalExpiration else { return }
+      do {
+        try await NIP40.waitUntilExpiration(deadline)
+        phase = .expired
+      } catch {}
+    }
+  }
+
+  private var originalExpiration: Date? {
+    switch displayPhase {
+    case .resolved(let preview): return preview.item.expiresAt
+    case .resolvedLookupOnly(let preview): return preview.event.expiresAt
+    default: return nil
+    }
+  }
+
+  @ViewBuilder
+  private var repostOriginalContent: some View {
+    switch displayPhase {
+    case .loading:
+      EventCardSkeleton(
+        showsActions: true,
+        accessibilityLabel: configuration.loadingTitle,
+        appliesVerticalPadding: false
+      )
+    case .resolved(let preview) where !shouldHide(preview.item):
+      EventView(
+        referencedNote: preview.item,
+        appliesVerticalPadding: false,
+        showsActionsMenu: false,
+        showsReplyConversation: true
+      )
+    case .resolvedLookupOnly(let preview) where !shouldHide(preview.event):
+      resolvedLookupOnlyPreview(preview)
+        .padding(.leading, EventCardLayoutMetrics.contentLeadingInset)
+    case .externalRelayAuthorization:
+      phaseContent
+        .padding(.leading, EventCardLayoutMetrics.contentLeadingInset)
+    default:
+      phaseContent
     }
   }
 
@@ -5245,7 +6048,7 @@ private struct EventReferenceCard: View {
     switch phase {
     case .loading, .couldNotLoad, .notFound, .externalRelayAuthorization:
       return cachedResolvedPhase ?? phase
-    case .resolved, .resolvedLookupOnly:
+    case .resolved, .resolvedLookupOnly, .expired:
       return phase
     }
   }
@@ -5255,9 +6058,7 @@ private struct EventReferenceCard: View {
     case .note(let item):
       return .resolved(resolvedPreviewModel(for: item))
     case .lookupOnly(let event):
-      return .resolvedLookupOnly(
-        LookupOnlyPreviewModel(event: event, profile: profileSnapshot(for: event.publicKey))
-      )
+      return resolvedPhase(for: event)
     case nil:
       return nil
     }
@@ -5273,9 +6074,9 @@ private struct EventReferenceCard: View {
     Group {
       switch current {
       case .loading:
-        ReplyParentSkeleton(accessibilityLabel: configuration.loadingTitle)
+        EventCardSkeleton(accessibilityLabel: configuration.loadingTitle)
       case .resolved(let preview) where showsPost:
-        EventView(replyParent: preview.item)
+        EventView(referencedNote: preview.item)
       default:
         HStack(alignment: .top, spacing: EventCardLayoutMetrics.avatarContentSpacing) {
           IdentityFaceAvatarView(
@@ -5291,7 +6092,6 @@ private struct EventReferenceCard: View {
 
           phaseContent
             .frame(maxWidth: .infinity, alignment: .leading)
-            .embedCard()
         }
         .padding(.vertical, EventCardLayoutMetrics.cardVerticalPadding)
       }
@@ -5312,30 +6112,21 @@ private struct EventReferenceCard: View {
     Group {
       switch displayPhase {
       case .loading:
-        MentionedNoteSkeleton(accessibilityLabel: configuration.loadingTitle)
+        MentionedNoteSkeleton(
+          accessibilityLabel: configuration.loadingTitle,
+          showsActions: configuration.showsEventActions
+        )
       case .notFound:
         statusLabel(configuration.missingTitle, systemImage: "doc")
+      case .expired:
+        statusLabel(configuration.role == .repostOriginal ? "Original post expired" : "Post expired",
+                    systemImage: "clock")
       case .couldNotLoad:
-        HStack(spacing: 12) {
-          statusLabel(
-            configuration.unloadableTitle,
-            systemImage: "exclamationmark.arrow.triangle.2.circlepath"
-          )
-
-          Button {
-            attempt += 1
-          } label: {
-            Text("Try Again")
-              .font(.subheadline.weight(.semibold))
-              .foregroundStyle(.tint)
-              .lineLimit(1)
-              .fixedSize(horizontal: true, vertical: false)
-              .padding(.vertical, 10)
-              .padding(.leading, 8)
-              .contentShape(Rectangle())
-          }
-          .buttonStyle(.plain)
-          .padding(.vertical, -10)
+        statusLabel(
+          configuration.unloadableTitle,
+          systemImage: "exclamationmark.arrow.triangle.2.circlepath"
+        ) {
+          attempt += 1
         }
       case .externalRelayAuthorization(let relayURLs):
         Button(action: authorizeExternalRelayRead) {
@@ -5349,6 +6140,11 @@ private struct EventReferenceCard: View {
       case .resolved(let preview):
         if shouldHide(preview.item) {
           statusLabel(configuration.unavailableTitle, systemImage: "eye.slash")
+        } else if configuration.role == .repost {
+          FeedEventView(feedItem: preview.item, supplement: nil)
+        } else if preview.item.unresolvedRepostReference != nil {
+          NavigationLink("Open Repost", value: AppNavigation.Route.event(reference: reference))
+            .buttonStyle(.inlineAction)
         } else {
           resolvedPreview(preview)
         }
@@ -5362,25 +6158,13 @@ private struct EventReferenceCard: View {
     }
   }
 
-  @ViewBuilder
-  private func statusLabel(_ title: String, systemImage: String?) -> some View {
-    HStack(spacing: 10) {
-      if let systemImage {
-        Image(systemName: systemImage)
-          .font(.title3)
-          .foregroundStyle(.secondary)
-      } else {
-        ProgressView()
-          .controlSize(.small)
-      }
-
-      Text(title)
-        .font(.subheadline)
-        .foregroundStyle(systemImage == nil ? Color.secondary : Color.primary)
-        .fixedSize(horizontal: false, vertical: true)
-    }
-    .frame(maxWidth: .infinity, alignment: .leading)
-    .accessibilityElement(children: .combine)
+  private func statusLabel(_ title: String, systemImage: String, onRetry: (() -> Void)? = nil) -> some View {
+    EventReferenceStatus(
+      title: title,
+      systemImage: systemImage,
+      alignsWithPost: configuration.role == .repostOriginal,
+      onRetry: onRetry
+    )
   }
 
   private func resolvedPreview(_ preview: EventReferencePreviewModel) -> some View {
@@ -5391,11 +6175,11 @@ private struct EventReferenceCard: View {
       mentionNames: preview.mentionProfileNames
     )
 
-    return VStack(alignment: .leading, spacing: 8) {
+    return VStack(alignment: .leading, spacing: QuoteCardLayoutMetrics.contentSpacing) {
       Button {
         navigation.push(.event(reference: reference))
       } label: {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: QuoteCardLayoutMetrics.contentSpacing) {
           QuotedAuthorHeader(
             publicKey: preview.item.pubkey,
             profile: preview.profile,
@@ -5429,12 +6213,16 @@ private struct EventReferenceCard: View {
     }
   }
 
-  /// A quoted poll or voice message: the author (who opens their profile, as
-  /// there is no thread to open) above the poll or the player.
+  /// A compact typed event with its own counters when used as a feed quote.
   private func resolvedLookupOnlyPreview(_ preview: LookupOnlyPreviewModel) -> some View {
-    VStack(alignment: .leading, spacing: 10) {
+    let event = preview.event.post.map(EventViewModel.init(feedItem:))
+    return VStack(alignment: .leading, spacing: QuoteCardLayoutMetrics.contentSpacing) {
       Button {
-        navigation.push(.profile(publicKey: preview.event.publicKey))
+        if let event {
+          navigation.push(.thread(target: event.threadTarget))
+        } else {
+          navigation.push(.profile(publicKey: preview.event.publicKey))
+        }
       } label: {
         QuotedAuthorHeader(
           publicKey: preview.event.publicKey,
@@ -5444,7 +6232,11 @@ private struct EventReferenceCard: View {
         .contentShape(Rectangle())
       }
       .buttonStyle(.plain)
-      .accessibilityLabel("Open profile of \(displayName(for: preview))")
+      .accessibilityLabel(
+        event == nil
+          ? "Open profile of \(displayName(for: preview))"
+          : "Open \(configuration.accessibilityNoun) by \(displayName(for: preview))"
+      )
 
       switch preview.event.content {
       case .poll(let poll):
@@ -5455,39 +6247,27 @@ private struct EventReferenceCard: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .multilineTextAlignment(.leading)
         }
-        NostrPollView(poll: poll)
-      case .voiceMessage(let message):
-        VoiceMessageEmbed(message: message)
+      case .voiceMessage:
+        EmptyView()
       case .picture(let post):
-        pictureContent(post, tags: preview.event.tags)
+        PicturePostCaption(post: post, descriptionLineLimit: 4)
+        EventInlineMedia(presentation: EventPresentationModel(picturePost: post, tags: preview.event.tags))
+      }
+
+      TypedPostInteraction(content: preview.event.content)
+
+      if configuration.showsEventActions, let event {
+        EventActionBar(
+          event: event,
+          authorDisplayName: displayName(for: preview),
+          authorAvatarURL: preview.profile?.avatarURL
+        )
       }
     }
   }
 
-  /// A picture post: its title and description above its pictures, which
-  /// follow the same loading, blur and full-screen rules as a note's.
-  @ViewBuilder
-  private func pictureContent(_ post: NostrPicturePost, tags: [NostrTag]) -> some View {
-    if !post.title.isEmpty {
-      Text(post.title)
-        .font(.subheadline.weight(.semibold))
-        .foregroundStyle(.primary)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .multilineTextAlignment(.leading)
-    }
-    if !post.description.isEmpty {
-      Text(post.description)
-        .font(.subheadline)
-        .foregroundStyle(.primary)
-        .lineLimit(4)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .multilineTextAlignment(.leading)
-    }
-    EventInlineMedia(presentation: EventPresentationModel(picturePost: post, tags: tags))
-  }
-
   @MainActor
-  private func resolveReference() async {
+  private func resolveReference(_ request: LookupRequest) async {
     // A retained card can reappear after its author request was cancelled.
     // Refresh the author without collapsing the already measured content.
     switch phase {
@@ -5500,9 +6280,11 @@ private struct EventReferenceCard: View {
       requestQuotedAuthorProfileIfNeeded(for: preview.event.publicKey)
       return
     default:
+      guard completedLookup != request else { return }
       phase = .loading
     }
     guard reference.id != sourceEventID else {
+      completedLookup = request
       phase = .notFound
       return
     }
@@ -5511,43 +6293,51 @@ private struct EventReferenceCard: View {
       EventReferenceLookupJob(
         reference: reference,
         allowsExternalRelayReads: externalRelayReadsAreAllowed,
-        nostrData: nostrData
+        nostrData: nostrData,
+        repostEventID: configuration.role == .repostOriginal ? sourceEventID : nil
       )
     )
-    guard !Task.isCancelled else { return }
+    guard !Task.isCancelled, request == lookupRequest else { return }
+    completedLookup = request
+    if promoteFromCachedQuoteIfAvailable() { return }
 
     switch resolution {
     case .note(let item):
-      phase = .resolved(resolvedPreviewModel(for: item))
-      configuration.onResolvedTextNote?(item)
-      requestQuotedNoteProfilesIfNeeded(for: item)
+      applyResolvedOriginal(item)
     case .lookupOnly(let event):
-      phase = .resolvedLookupOnly(
-        LookupOnlyPreviewModel(event: event, profile: profileSnapshot(for: event.publicKey))
-      )
-      requestQuotedAuthorProfileIfNeeded(for: event.publicKey)
+      applyResolvedTypedEvent(event)
     case .needsExternalRelayApproval(let relayURLs):
       phase = .externalRelayAuthorization(relayURLs)
     case .notFound:
       phase = .notFound
+    case .expired:
+      phase = .expired
     case .couldNotLoad:
       phase = .couldNotLoad
     }
   }
 
+  private var lookupScope: LookupScope {
+    LookupScope(reference: reference, account: keyManager.selectedPublicKeyHex)
+  }
+
+  private var lookupRequest: LookupRequest {
+    LookupRequest(scope: lookupScope, allowsExternalRelayReads: externalRelayReadsAreAllowed, attempt: attempt)
+  }
+
   private var externalRelayReadsAreAllowed: Bool {
     !keyManager.requiresAuthenticationForExternalRelayReads
-      || externalRelayApprovalPublicKey == keyManager.selectedPublicKeyHex
+      || externalRelayApproval == lookupScope
   }
 
   private func authorizeExternalRelayRead() {
     guard !isAuthorizingExternalRelay else { return }
     isAuthorizingExternalRelay = true
+    let scope = lookupScope
     Task { @MainActor in
       defer { isAuthorizingExternalRelay = false }
-      guard await keyManager.authorizeExternalRelayRead() else { return }
-      externalRelayApprovalPublicKey = keyManager.selectedPublicKeyHex
-      await resolveReference()
+      guard await keyManager.authorizeExternalRelayRead(), scope == lookupScope else { return }
+      externalRelayApproval = scope
     }
   }
 
@@ -5632,7 +6422,12 @@ private struct EventReferenceCard: View {
         if let targetKind, event.kind.integerValue != targetKind {
           continue
         }
-        if event.kind == .textNote,
+        if reference.isRepost, EmbeddedEventLookup.matches(event, reference),
+          let repost = FeedStoreReader.items(from: [event], store: .shared).first
+        {
+          applyResolvedOriginal(repost)
+          continuation.finish()
+        } else if event.kind == .textNote || event.kind == .custom(1111),
           let item = NostrRelay.lookedUpItems([event], eventID: noteID).first
         {
           nostrData.rememberTextNote(item)
@@ -5660,7 +6455,7 @@ private struct EventReferenceCard: View {
   @discardableResult
   private func promoteFromCachedQuoteIfAvailable() -> Bool {
     switch phase {
-    case .resolved, .resolvedLookupOnly:
+    case .resolved, .resolvedLookupOnly, .expired:
       return true
     case .loading, .couldNotLoad, .notFound, .externalRelayAuthorization:
       break
@@ -5668,18 +6463,39 @@ private struct EventReferenceCard: View {
 
     switch nostrData.cachedQuote(for: reference) {
     case .note(let item):
-      phase = .resolved(resolvedPreviewModel(for: item))
-      configuration.onResolvedTextNote?(item)
-      requestQuotedNoteProfilesIfNeeded(for: item)
+      applyResolvedOriginal(item)
       return true
     case .lookupOnly(let event):
-      phase = .resolvedLookupOnly(
-        LookupOnlyPreviewModel(event: event, profile: profileSnapshot(for: event.publicKey))
-      )
-      requestQuotedAuthorProfileIfNeeded(for: event.publicKey)
+      applyResolvedTypedEvent(event)
       return true
     case nil:
       return false
+    }
+  }
+
+  private func resolvedPhase(for event: LookupOnlyEvent) -> Phase {
+    if configuration.role.rendersReferencedPostInline, let post = event.post {
+      return .resolved(resolvedPreviewModel(for: post))
+    }
+    return .resolvedLookupOnly(
+      LookupOnlyPreviewModel(event: event, profile: profileSnapshot(for: event.publicKey))
+    )
+  }
+
+  @MainActor
+  private func applyResolvedOriginal(_ item: FeedItem) {
+    phase = .resolved(resolvedPreviewModel(for: item))
+    configuration.onResolvedOriginal?(item)
+    requestQuotedNoteProfilesIfNeeded(for: item)
+  }
+
+  @MainActor
+  private func applyResolvedTypedEvent(_ event: LookupOnlyEvent) {
+    if configuration.role.rendersReferencedPostInline, let post = event.post {
+      applyResolvedOriginal(post)
+    } else {
+      phase = resolvedPhase(for: event)
+      requestQuotedAuthorProfileIfNeeded(for: event.publicKey)
     }
   }
 
@@ -5827,6 +6643,7 @@ private struct EventReferenceCard: View {
   /// A quoted poll or voice message follows the rules of a quoted note:
   /// content warnings, blocked authors and hidden events.
   private func shouldHide(_ event: LookupOnlyEvent) -> Bool {
+    if let post = event.post { return shouldHide(post) }
     let warning = event.contentWarning
     return ContentSafetyPolicy.presentationDecision(
       isSensitive: warning.isSensitive,
@@ -6059,12 +6876,9 @@ enum EventStillImageLoader {
   }
 }
 
-/// A still image in a post. `KFImage` always draws one empty frame before it
-/// starts loading, even for a picture that is already decoded in memory, which
-/// showed the skeleton flashing whenever a row was rebuilt (leaving a profile
-/// and entering it again). A picture found in memory is drawn on the first
-/// frame instead; anything else goes through `KFImage` as before.
-private struct EventStillImage: View {
+/// Photos are drawn inline. A placeholder fills their space while loading or
+/// blurred, then leaves the loaded image's transparent areas clear.
+private struct EventImageAttachment: View {
   let url: URL
   let isBlurred: Bool
   /// The picture's own shape when it is already known, so it is drawn at that
@@ -6072,9 +6886,9 @@ private struct EventStillImage: View {
   let naturalAspectRatio: CGFloat?
   let onImageSize: (CGSize) -> Void
 
-  // Chosen once per view identity so a later cache fill cannot swap the branch
-  // under a `KFImage` that is already on screen.
+  private let usesAnimatedImage: Bool
   @State private var memoryImage: UIImage?
+  @State private var hasLoaded: Bool
 
   init(
     url: URL, isBlurred: Bool, naturalAspectRatio: CGFloat?,
@@ -6084,30 +6898,84 @@ private struct EventStillImage: View {
     self.isBlurred = isBlurred
     self.naturalAspectRatio = naturalAspectRatio
     self.onImageSize = onImageSize
-    _memoryImage = State(initialValue: EventStillImageLoader.memoryCachedImage(for: url))
+    let usesAnimatedImage = ["gif", "webp", "svg"].contains(url.pathExtension.lowercased())
+    self.usesAnimatedImage = usesAnimatedImage
+    // A decoded still image can render on the first frame, without a loading flash.
+    let cachedImage = usesAnimatedImage ? nil : EventStillImageLoader.memoryCachedImage(for: url)
+    _memoryImage = State(initialValue: cachedImage)
+    _hasLoaded = State(initialValue: cachedImage != nil)
   }
 
   var body: some View {
+    let aspectRatio = memoryImage.map { $0.size.width / max($0.size.height, 1) }
+      ?? naturalAspectRatio
+    image
+      .coveringMediaFrame(aspectRatio: aspectRatio)
+      .blur(radius: isBlurred ? 40 : 0)
+      .background {
+        if !hasLoaded || isBlurred {
+          EventMediaSkeleton()
+        }
+      }
+  }
+
+  @ViewBuilder
+  private var image: some View {
     if let memoryImage {
       Image(uiImage: memoryImage)
         .resizable()
-        .coveringMediaFrame(
-          aspectRatio: memoryImage.size.height > 0
-            ? memoryImage.size.width / memoryImage.size.height : nil)
-        .blur(radius: isBlurred ? 40 : 0)
         .onAppear { onImageSize(memoryImage.size) }
+    } else if usesAnimatedImage {
+      AnimatedImage(
+        url: url,
+        context: [.imageThumbnailPixelSize: CGSize(width: 1_024, height: 768)]
+      )
+      .onSuccess { image, _, _ in finishLoading(size: image.size) }
+      .resizable()
     } else {
       KFImage(url)
         .setProcessor(EventStillImageLoader.processor)
-        .onSuccess { result in
-          onImageSize(result.image.size)
-        }
+        .onSuccess { result in finishLoading(size: result.image.size) }
         .resizable()
         .cancelOnDisappear(true)
         .transition(.fade(duration: 0.16))
-        .coveringMediaFrame(aspectRatio: naturalAspectRatio)
-        .blur(radius: isBlurred ? 40 : 0)
     }
+  }
+
+  private func finishLoading(size: CGSize) {
+    onImageSize(size)
+    hasLoaded = true
+  }
+}
+
+/// A single size and clipping shape for media in the feed, threads and quotes.
+/// A carousel supplies the page size when there is no aspect ratio.
+private struct EventMediaFrame<Content: View>: View {
+  let aspectRatio: CGFloat?
+  var showsPlaceholder = true
+  @ViewBuilder let content: () -> Content
+
+  var body: some View {
+    GeometryReader { proxy in
+      ZStack {
+        if showsPlaceholder {
+          EventMediaSkeleton()
+        }
+
+        content()
+          .frame(width: proxy.size.width, height: proxy.size.height)
+          .clipped()
+      }
+    }
+    .fittingAspectRatio(aspectRatio)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background {
+      if showsPlaceholder {
+        Color.secondary.opacity(0.08)
+      }
+    }
+    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+    .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
   }
 }
 
@@ -6247,18 +7115,35 @@ final class EventRenderCache: @unchecked Sendable {
   /// cells read the cache instead of parsing during layout. Bounded by the
   /// list's prefetch window, which stays well under the cache's count limit.
   func prerender(_ events: [EventViewModel]) {
-    let inputs = events.map { (id: $0.id, content: $0.content, tags: $0.tags) }
+    let inputs = events.filter { event in
+      switch event.typedContent {
+      case .voiceMessage, .picture: return false
+      case .poll, nil: return true
+      }
+    }
     guard !inputs.isEmpty else { return }
     prerenderQueue.async {
       for input in inputs {
-        _ = self.rendered(id: input.id, content: input.content, tags: input.tags)
+        _ = self.rendered(for: input)
       }
     }
   }
 
   func rendered(for event: EventViewModel) -> EventPresentationModel {
-    rendered(id: event.id, content: event.content, tags: event.tags)
+    switch event.typedContent {
+    case .voiceMessage:
+      return Self.emptyPresentation
+    case .picture(let post):
+      return EventPresentationModel(picturePost: post, tags: event.tags)
+    case .poll, nil:
+      return rendered(id: event.id, content: event.content, tags: event.tags)
+    }
   }
+
+  private static let emptyPresentation = EventPresentationModel(
+    contentFormatted: nil, contentWithoutImageLinks: nil, embeds: [],
+    mediaDimensions: [:], inlineImage: nil, soundCloud: nil
+  )
 
   func rendered(id: String, content: String, tags: [NostrTag] = []) -> EventPresentationModel {
     let metadataKey = tags
@@ -6443,7 +7328,11 @@ private struct EventDecodedImageAttachment: View {
       .blur(radius: isBlurred ? 40 : 0)
       .aspectRatio(aspectRatio, contentMode: .fit)
       .frame(maxWidth: .infinity, alignment: .leading)
-      .background(Color.secondary.opacity(0.08))
+      .background {
+        if isBlurred {
+          EventMediaSkeleton()
+        }
+      }
       .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
       .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
       .onTapGesture {
@@ -6505,7 +7394,7 @@ private struct SensitiveContentUnavailableView: View {
 
       if let onViewAnyway {
         Button("View Anyway", systemImage: "eye", action: onViewAnyway)
-          .buttonStyle(.bordered)
+          .buttonStyle(.inlineAction)
           .accessibilityHint("Shows this post without changing sensitive-content settings")
       }
     }
@@ -7504,7 +8393,7 @@ private struct EventVideoFailureNotice: View {
           .multilineTextAlignment(.center)
       } else {
         Button("Try Again", action: onRetry)
-          .buttonStyle(.bordered)
+          .buttonStyle(.inlineAction)
       }
     }
     .foregroundStyle(.white)
@@ -7513,8 +8402,37 @@ private struct EventVideoFailureNotice: View {
   }
 }
 
+private extension View {
+  @ViewBuilder
+  func usingYouTubeAlternative(for url: URL, available: Bool) -> some View {
+    if available {
+      EventVideoWithYouTubeAlternative(url: url, playability: .shared) { self }
+    } else {
+      self
+    }
+  }
+}
+
+/// Keeps the source accessible even when this device cannot play the file
+/// inline. The YouTube player, rendered by the post, remains available.
+struct EventVideoWithYouTubeAlternative<Preview: View>: View {
+  let url: URL
+  @ObservedObject var playability: VideoPlayabilityStore
+  @ViewBuilder let preview: () -> Preview
+
+  var body: some View {
+    if LinkPreviewDescriptor.detect(url: url) != nil, playability.isUnplayable(url) {
+      Link("Open Video File", destination: url)
+        .buttonStyle(.inlineAction)
+    } else {
+      preview()
+    }
+  }
+}
+
 private struct EventVideoAttachment: View {
   let url: URL
+  let hasYouTubeAlternative: Bool
   let onPosterLoaded: (CGSize) -> Void
   let onOpenFullscreen: () -> Void
 
@@ -7530,10 +8448,12 @@ private struct EventVideoAttachment: View {
 
   init(
     url: URL,
+    hasYouTubeAlternative: Bool,
     onPosterLoaded: @escaping (CGSize) -> Void,
     onOpenFullscreen: @escaping () -> Void
   ) {
     self.url = url
+    self.hasYouTubeAlternative = hasYouTubeAlternative
     self.onPosterLoaded = onPosterLoaded
     self.onOpenFullscreen = onOpenFullscreen
     let storedPoster = ChatMediaDerivativeStore.shared.storedPoster(for: url)
@@ -7647,12 +8567,12 @@ private struct EventVideoAttachment: View {
       }
     }
     .task(id: url) {
-      guard
-        let derived = await ChatMediaDerivativeStore.shared.poster(
-          for: url,
-          maxPixelSize: 1_024 * displayScale
-        )
-      else {
+      let result = await ChatMediaDerivativeStore.shared.posterResult(for: url, maxPixelSize: 1_024 * displayScale)
+      guard !Task.isCancelled else { return }
+      guard case .success(let derived) = result else {
+        if hasYouTubeAlternative, case .failure(let error) = result {
+          VideoPlayabilityStore.shared.recordFailure(error, for: url)
+        }
         return
       }
 
@@ -7661,7 +8581,7 @@ private struct EventVideoAttachment: View {
       if let image = await ChatAttachmentImageStore.shared.image(
         for: derived.url,
         maxPixelSize: 1_024 * displayScale
-      ) {
+      ), !Task.isCancelled {
         posterImage = image
       }
     }

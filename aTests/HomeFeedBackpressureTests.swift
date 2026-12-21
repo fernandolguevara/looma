@@ -13,6 +13,14 @@ private func makeStore() throws -> NostrEventStore {
   try NostrEventStore(writer: DatabaseQueue())
 }
 
+private func makeOfflineFeedData(suiteName: String) throws -> NostrData {
+  let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+  defaults.set(false, forKey: NostrData.networkEnabledDefaultsKey)
+  let configuration = ModelConfiguration(isStoredInMemoryOnly: true)
+  let container = try ModelContainer(for: RelayItem.self, configurations: configuration)
+  return NostrData(modelContainer: container, defaults: defaults)
+}
+
 /// A signed note for those stores; keys are small test scalars.
 private func storedNote(
   by privateKey: String,
@@ -398,7 +406,7 @@ final class HomeFeedBackpressureTests: XCTestCase {
   }
 
   @MainActor
-  func testWaitingPostsAreReadBackFromTheStoreWithTheScopeRules() async throws {
+  func testWaitingPostsFromTheStoreUseTheScopeRules() async throws {
     let store = try makeStore()
     let now = Date()
     let rootID = String(repeating: "b", count: 64)
@@ -412,13 +420,12 @@ final class HomeFeedBackpressureTests: XCTestCase {
     let other = try storedNote(by: String(repeating: "2", count: 64), content: "Not waiting", at: now)
     try await store.insert([waiting, waitingReply, other])
 
-    let items = HomeFeedController.cachedItems(
-      scope: .global,
-      ids: [waiting.id, waitingReply.id, "missing"],
-      store: store
+    let controller = HomeFeedController(store: store, ingester: RelayEventIngester(store: store))
+    controller.stagePendingNewerItems(
+      FeedStoreReader.items(ids: [waiting.id, waitingReply.id, "missing"], store: store)
     )
 
-    XCTAssertEqual(items.map(\.id), [waiting.id])
+    XCTAssertEqual(controller.pendingNewerItems.map(\.id), [waiting.id])
   }
 
   func testRelaySocketsNeverNegotiateCompression() throws {
@@ -581,10 +588,10 @@ final class HomeFeedBackpressureTests: XCTestCase {
       }
     )
     let target = String(repeating: "c", count: 64)
-    var reports: [(count: Int, isFinished: Bool)] = []
-    relay.onFollowersPage = { owner, _, publicKeys, isFinished in
+    var reports: [(count: Int, state: FollowerRelayPageState)] = []
+    relay.onFollowersPage = { owner, _, publicKeys, state in
       XCTAssertEqual(owner, target)
-      reports.append((publicKeys.count, isFinished))
+      reports.append((publicKeys.count, state))
     }
     func followersSubscription() -> Subscription? {
       relay.contactListSubs.first { $0.subType == "followedBy" }?.subscription
@@ -620,7 +627,144 @@ final class HomeFeedBackpressureTests: XCTestCase {
     try deliverPage(followers: [(4, 90)])
     XCTAssertNil(followersSubscription())
     XCTAssertEqual(reports.map(\.count), [3, 4, 4])
-    XCTAssertEqual(reports.map(\.isFinished), [false, false, true])
+    XCTAssertEqual(reports.map(\.state), [.morePages, .morePages, .exhausted])
+  }
+
+  @MainActor
+  func testFollowedByScanDoesNotSubmitKind3ToEventStoreOrFollowNotifications() async throws {
+    let schema = Schema([
+      RUserProfile.self, RContactList.self, RFollowNotification.self,
+    ])
+    let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
+    let container = try ModelContainer(for: schema, configurations: [configuration])
+    let eventStore = try makeStore()
+    let ingester = RelayEventIngester(store: eventStore)
+    let admission = HomeLiveEventAdmission()
+    let relay = NostrRelay(
+      urlString: "wss://relay.example.com",
+      modelContainer: container,
+      persistenceActor: RelayPersistenceActor(modelContainer: container),
+      zapReceiptValidator: ZapReceiptValidator(modelContainer: container),
+      eventIngester: ingester,
+      homeLiveAdmission: { eventID, createdAt, item in
+        admission.admit(eventID: eventID, createdAt: createdAt, item: item)
+      }
+    )
+
+    let target = String(repeating: "c", count: 64)
+    let follower = String(repeating: "d", count: 64)
+    let contactEventID = String(repeating: "e", count: 64)
+    var reportedCount = 0
+    var finishedScan = false
+    relay.onFollowersPage = { owner, _, publicKeys, state in
+      XCTAssertEqual(owner, target)
+      reportedCount = publicKeys.count
+      finishedScan = state == .exhausted
+    }
+
+    relay.subscribeContactList(
+      forPublicKey: target,
+      followers: NostrRelay.FollowersRequest(since: nil)
+    )
+    let subID = try XCTUnwrap(relay.contactListSubs.first { $0.subType == "followedBy" }?.subscription.id)
+    let contactJSON = """
+      ["EVENT","\(subID)",{"id":"\(contactEventID)","pubkey":"\(follower)","created_at":1700000000,"kind":3,"tags":[["p","\(target)"],["p","\(String(repeating: "f", count: 64))"]],"content":"","sig":"\(String(repeating: "0", count: 128))"}]
+      """
+    relay.parse(try RelayMessage(text: contactJSON))
+    relay.parse(try RelayMessage(text: #"["EOSE","\#(subID)"]"#))
+    let nextSubID = try XCTUnwrap(relay.contactListSubs.first { $0.subType == "followedBy" }?.subscription.id)
+    relay.parse(try RelayMessage(text: #"["EOSE","\#(nextSubID)"]"#))
+
+    await ingester.flushNow()
+    try await Task.sleep(for: .milliseconds(450))
+
+    XCTAssertEqual(reportedCount, 1)
+    XCTAssertTrue(finishedScan)
+    XCTAssertNil(eventStore.eventNow(id: contactEventID))
+    let followNotifications = try ModelContext(container).fetch(FetchDescriptor<RFollowNotification>())
+    XCTAssertTrue(followNotifications.isEmpty)
+  }
+
+  @MainActor
+  func testFollowedByScanBoundsConcurrentRelaysAndStopsAtGlobalCap() throws {
+    NostrRelay.resetIngestionGate()
+    let schema = Schema([
+      RUserProfile.self, RContactList.self, RFollowNotification.self,
+    ])
+    let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
+    let container = try ModelContainer(for: schema, configurations: [configuration])
+    let persistence = RelayPersistenceActor(modelContainer: container)
+    let zapValidator = ZapReceiptValidator(modelContainer: container)
+    let admission = HomeLiveEventAdmission()
+
+    var relays: [NostrRelay] = []
+    var sockets: [RecordingRelayConnection] = []
+    var stateByRelay: [Int: FollowerRelayPageState] = [:]
+
+    for index in 0..<5 {
+      let urlString = "wss://relay\(index).example.com"
+      let relay = NostrRelay(
+        urlString: urlString,
+        modelContainer: container,
+        persistenceActor: persistence,
+        zapReceiptValidator: zapValidator,
+        homeLiveAdmission: { eventID, createdAt, item in
+          admission.admit(eventID: eventID, createdAt: createdAt, item: item)
+        }
+      )
+      let socket = RecordingRelayConnection(url: try XCTUnwrap(URL(string: urlString)))
+      relay.connection = socket
+      relay.connected = true
+      relay.onFollowersPage = { _, _, _, state in
+        stateByRelay[index] = state
+      }
+      relays.append(relay)
+      sockets.append(socket)
+    }
+
+    let target = String(repeating: "a", count: 64)
+    let sharedRequest = NostrRelay.FollowersRequest(since: nil)
+    for relay in relays {
+      relay.subscribeContactList(
+        forPublicKey: target,
+        followers: sharedRequest,
+        includeFollowing: false
+      )
+    }
+
+    // Only the concurrency cap (3) relays should transmit followedBy REQs initially.
+    let activeSentCounts = sockets.map { $0.sentMessages.count }
+    XCTAssertEqual(activeSentCounts, [1, 1, 1, 0, 0])
+
+    // Finishing relay 0 promotes queued relay 3 into its slot.
+    let sub0 = try XCTUnwrap(relays[0].contactListSubs.first?.subscription.id)
+    relays[0].parse(try RelayMessage(text: #"["EOSE","\#(sub0)"]"#))
+    XCTAssertEqual(stateByRelay[0], .exhausted)
+    XCTAssertEqual(sockets[3].sentMessages.count, 1)
+    XCTAssertEqual(sockets[4].sentMessages.count, 0)
+
+    // Reaching the global follower cap on relay 1 stops pagination on relay 1
+    // and completes queued relay 4 without ever sending its REQ.
+    let sub1 = try XCTUnwrap(relays[1].contactListSubs.first?.subscription.id)
+    let sig = String(repeating: "0", count: 128)
+    for followerIndex in 1...10_000 {
+      let follower = String(format: "%064x", followerIndex)
+      let eventID = String(format: "%064x", followerIndex + 100_000)
+      let json = """
+        ["EVENT","\(sub1)",{"id":"\(eventID)","pubkey":"\(follower)","created_at":\(2_000_000 - followerIndex),"kind":3,"tags":[["p","\(target)"]],"content":"","sig":"\(sig)"}]
+        """
+      relays[1].parse(try RelayMessage(text: json))
+    }
+    relays[1].parse(try RelayMessage(text: #"["EOSE","\#(sub1)"]"#))
+
+    XCTAssertEqual(stateByRelay[1], .incomplete)
+    XCTAssertEqual(stateByRelay[4], .incomplete)
+    let relay1REQs = sockets[1].sentMessages.filter { $0.hasPrefix(#"["REQ","#) }
+    XCTAssertEqual(relay1REQs.count, 1, "Global cap must prevent a second page REQ")
+    XCTAssertEqual(sockets[4].sentMessages.count, 0, "Queued relay must finish without sending REQ")
+
+    relays[2].handleSocketEvent(.receiveFailed(URLError(.networkConnectionLost)), from: sockets[2])
+    XCTAssertEqual(stateByRelay[2], .incomplete)
   }
 
   @MainActor
@@ -629,14 +773,14 @@ final class HomeFeedBackpressureTests: XCTestCase {
 
     pullRefresh.updatePull(distance: 36, isTracking: true)
     XCTAssertEqual(pullRefresh.progress, 0.5)
-    XCTAssertFalse(pullRefresh.dragEnded())
+    XCTAssertNil(pullRefresh.dragEnded())
 
     pullRefresh.updatePull(distance: 90, isTracking: false)
     XCTAssertEqual(pullRefresh.progress, 1)
-    XCTAssertFalse(pullRefresh.isArmed, "Bouncing past the trigger does not arm it")
+    XCTAssertNil(pullRefresh.armedAction, "Bouncing past the trigger does not arm it")
 
     pullRefresh.updatePull(distance: 90, isTracking: true)
-    XCTAssertTrue(pullRefresh.dragEnded())
+    XCTAssertEqual(pullRefresh.dragEnded(), .refresh)
 
     var refreshCount = 0
     let finished = expectation(description: "refresh finished")
@@ -646,12 +790,514 @@ final class HomeFeedBackpressureTests: XCTestCase {
     }
     pullRefresh.refresh { refreshCount += 1 }
     XCTAssertTrue(pullRefresh.isRefreshing)
-    XCTAssertFalse(pullRefresh.isArmed)
+    XCTAssertNil(pullRefresh.armedAction)
 
     await fulfillment(of: [finished], timeout: 1)
     await Task.yield()
     XCTAssertEqual(refreshCount, 1)
     XCTAssertFalse(pullRefresh.isRefreshing)
+  }
+
+  @MainActor
+  func testHomePullReleasesOnlyTheStageAtTheCurrentDistance() {
+    let pull = FeedPullRefresh()
+    pull.updatePull(distance: 42, isTracking: false, offersNextPost: true)
+    XCTAssertNil(pull.dragEnded())
+
+    pull.updatePull(distance: 64, isTracking: false, offersNextPost: true)
+    XCTAssertFalse(pull.showsRefreshHint)
+
+    pull.updatePull(distance: 42, isTracking: true, offersNextPost: true)
+    XCTAssertTrue(pull.showsNextPostHint)
+    XCTAssertEqual(pull.logoDrawProgress, 0)
+    XCTAssertEqual(pull.dragEnded(), .nextPost)
+    XCTAssertNil(pull.dragEnded())
+
+    pull.updatePull(distance: 55, isTracking: true, offersNextPost: true)
+    let partialLogo = pull.logoDrawProgress
+    XCTAssertFalse(pull.showsNextPostHint)
+    XCTAssertFalse(pull.showsRefreshHint)
+    XCTAssertGreaterThan(partialLogo, 0)
+    XCTAssertLessThan(partialLogo, 1)
+    XCTAssertEqual(pull.armedAction, .nextPost)
+    pull.updatePull(distance: 64, isTracking: true, offersNextPost: true)
+    XCTAssertGreaterThan(pull.logoDrawProgress, partialLogo)
+    XCTAssertTrue(pull.showsRefreshHint)
+    let partialHint = pull.refreshHintOpacity
+    XCTAssertGreaterThan(partialHint, 0)
+    XCTAssertLessThan(partialHint, 1)
+    pull.updatePull(distance: 60, isTracking: true, offersNextPost: true)
+    XCTAssertLessThan(pull.refreshHintOpacity, partialHint)
+
+    pull.updatePull(distance: 90, isTracking: true, offersNextPost: true)
+    XCTAssertFalse(pull.showsNextPostHint)
+    XCTAssertEqual(pull.logoDrawProgress, 1)
+    XCTAssertEqual(pull.armedAction, .refresh)
+    XCTAssertEqual(pull.refreshHintOpacity, 1)
+    pull.updatePull(distance: 42, isTracking: true, offersNextPost: true)
+    XCTAssertTrue(pull.showsNextPostHint)
+    XCTAssertFalse(pull.showsRefreshHint)
+    XCTAssertEqual(pull.logoDrawProgress, 0)
+    XCTAssertEqual(pull.refreshHintOpacity, 0)
+    XCTAssertEqual(pull.armedAction, .nextPost)
+    pull.updatePull(distance: 12, isTracking: true, offersNextPost: true)
+    XCTAssertNil(pull.dragEnded())
+
+    pull.updatePull(distance: 90, isTracking: true, offersNextPost: true)
+    XCTAssertEqual(pull.dragEnded(), .refresh)
+    XCTAssertFalse(pull.showsRefreshHint)
+
+    pull.updatePull(distance: 90, isTracking: true, offersNextPost: true, offersFullRefresh: false)
+    XCTAssertTrue(pull.showsNextPostHint)
+    XCTAssertFalse(pull.showsRefreshHint)
+    XCTAssertEqual(pull.dragEnded(), .nextPost)
+  }
+
+  @MainActor
+  func testHomePullHapticsBuildTwiceAndTickOncePerStage() {
+    var feedback = FeedPullHapticState()
+    XCTAssertEqual(feedback.update(distance: 5, action: nil).intensity, 0)
+    let firstRamp = feedback.update(distance: 12, action: nil)
+    let nearNextPost = feedback.update(distance: 29, action: nil)
+    XCTAssertGreaterThan(firstRamp.intensity, 0)
+    XCTAssertGreaterThan(nearNextPost.intensity, firstRamp.intensity)
+    XCTAssertNil(nearNextPost.tick)
+
+    let nextPost = feedback.update(distance: 30, action: .nextPost)
+    XCTAssertEqual(nextPost.tick, .nextPost)
+    XCTAssertEqual(nextPost.intensity, 0)
+    let secondRamp = feedback.update(distance: 45, action: .nextPost)
+    let nearRefresh = feedback.update(distance: 71, action: .nextPost)
+    XCTAssertNil(secondRamp.tick)
+    XCTAssertGreaterThan(nearRefresh.intensity, secondRamp.intensity)
+    XCTAssertGreaterThan(nearRefresh.intensity, nearNextPost.intensity)
+    XCTAssertLessThan(feedback.update(distance: 62, action: .nextPost).intensity, nearRefresh.intensity)
+
+    let refresh = feedback.update(distance: 72, action: .refresh)
+    XCTAssertEqual(refresh.tick, .refresh)
+    XCTAssertEqual(refresh.intensity, 0)
+    XCTAssertNil(feedback.update(distance: 42, action: .nextPost).tick)
+    XCTAssertNil(feedback.update(distance: 75, action: .refresh).tick)
+
+    feedback = FeedPullHapticState()
+    XCTAssertEqual(feedback.update(distance: 32, action: .nextPost).tick, .nextPost)
+  }
+
+  @MainActor
+  func testNextPostAppearsWhileTheRelayPageIsStillInFlight() async throws {
+    let store = try makeStore()
+    let key = String(repeating: "1", count: 64)
+    let now = Date()
+    let initial = try storedNote(by: key, content: "Initial", at: now.addingTimeInterval(-60))
+    let hidden = try storedNote(by: key, content: "Hidden", at: now.addingTimeInterval(-50))
+    let next = try storedNote(by: key, content: "Next", at: now.addingTimeInterval(-40))
+    let later = try storedNote(by: key, content: "Later", at: now.addingTimeInterval(-20))
+    try await store.insert([initial])
+    let started = expectation(description: "Latest relay page requested")
+    let (hold, release) = AsyncStream.makeStream(of: Void.self)
+    defer { release.finish() }
+    let controller = HomeFeedController(
+      store: store, ingester: RelayEventIngester(store: store),
+      loadLatestPage: { _, _, _, _, progress, _ in
+        progress(FeedPageProgress(completedSources: 0, totalSources: 2))
+        started.fulfill()
+        for await _ in hold { break }
+        return FeedPage(items: [], cursor: nil, exhausted: true)
+      }
+    )
+    controller.configure(nostrData: .shared, allowsExternalRelayReads: false)
+    await controller.restoreCachedPage()
+    let load = Task { await controller.loadNextPost { $0.id != hidden.id } }
+    await fulfillment(of: [started], timeout: 3)
+    XCTAssertTrue(controller.isLoadingNextPost)
+    XCTAssertEqual(controller.nextPostProgress?.totalSources, 2)
+
+    try await store.insert([hidden, next, later])
+    controller.receiveStoredEvents([hidden, next, later])
+    XCTAssertEqual(controller.visibleItems.map(\.id), [next.id, initial.id])
+    XCTAssertEqual(controller.nextPostInsertionID, next.id)
+    XCTAssertFalse(controller.isLoadingNextPost)
+    XCTAssertTrue(controller.isLoadingNewer)
+    XCTAssertEqual(controller.nextQueuedPost { $0.id != hidden.id }?.id, later.id)
+    XCTAssertTrue(controller.revealNextQueuedPost { $0.id != hidden.id })
+    XCTAssertEqual(controller.visibleItems.map(\.id), [later.id, next.id, initial.id])
+    XCTAssertEqual(controller.nextPostInsertionID, later.id)
+    XCTAssertTrue(controller.isLoadingNewer)
+    release.yield()
+    let outcome = await load.value
+    XCTAssertEqual(outcome, .updated(newerCount: 1))
+  }
+
+  @MainActor
+  func testPrepareNextPostFromCacheKeepsItReadyUntilPulled() async throws {
+    let store = try makeStore()
+    let key = String(repeating: "1", count: 64)
+    let now = Date()
+    let initial = try storedNote(by: key, content: "Initial", at: now.addingTimeInterval(-60))
+    let next = try storedNote(by: key, content: "Next", at: now.addingTimeInterval(-40))
+    let later = try storedNote(by: key, content: "Later", at: now.addingTimeInterval(-20))
+    let controller = HomeFeedController(
+      store: store, ingester: RelayEventIngester(store: store),
+      loadLatestPage: { _, _, _, _, _, _ in
+        XCTFail("Preparing and revealing cached posts should reuse the device's store")
+        return FeedPage(items: [], cursor: nil, exhausted: true)
+      }
+    )
+    controller.configure(nostrData: .shared, allowsExternalRelayReads: false)
+    try await store.insert([initial])
+    await controller.restoreCachedPage()
+    try await store.insert([next, later])
+    await controller.prepareNextPostFromCache { _ in true }
+    XCTAssertEqual(controller.visibleItems.map(\.id), [initial.id])
+    XCTAssertFalse(controller.isLoadingNewer)
+    XCTAssertEqual(controller.nextQueuedPost { _ in true }?.id, next.id)
+    XCTAssertTrue(controller.revealNextQueuedPost { _ in true })
+    XCTAssertEqual(controller.nextQueuedPost { _ in true }?.id, later.id)
+    let outcome = await controller.loadNextPost { _ in true }
+    XCTAssertEqual(outcome, .updated(newerCount: 1))
+    XCTAssertEqual(controller.visibleItems.map(\.id), [later.id, next.id, initial.id])
+    XCTAssertNil(controller.nextQueuedPost { _ in true })
+  }
+
+  @MainActor
+  func testPullRefreshCanFinishPresentationWithoutStartingAnotherRequest() async {
+    let pull = FeedPullRefresh()
+    let (stream, release) = AsyncStream.makeStream(of: Void.self)
+    let started = expectation(description: "refresh started")
+    let finished = expectation(description: "refresh finished")
+    pull.refresh {
+      started.fulfill()
+      for await _ in stream { break }
+      finished.fulfill()
+    }
+    await fulfillment(of: [started], timeout: 1)
+    XCTAssertTrue(pull.isRefreshing)
+    pull.finishPresentation()
+    XCTAssertFalse(pull.isRefreshing)
+    pull.refresh { XCTFail("The background refresh is still running") }
+    release.yield()
+    release.finish()
+    await fulfillment(of: [finished], timeout: 1)
+  }
+
+  @MainActor
+  func testMyVerseOlderPagesPauseAfterFilteredPagesAndRetryFromTheSameCursor() async throws {
+    let store = try makeStore()
+    let key = String(repeating: "1", count: 64)
+    let now = Date()
+    let initial = try storedNote(by: key, content: "Current #swift note", at: now)
+    let older = try storedNote(
+      by: key, content: "Earlier #swift note", at: now.addingTimeInterval(-100)
+    )
+    let olderItem = try XCTUnwrap(FeedItem(networkEvent: older))
+    try await store.insert([initial])
+    var requests: [Int64] = []
+    let controller = HomeFeedController(
+      store: store, ingester: RelayEventIngester(store: store),
+      loadOlderPage: { _, _, cursor, _, _, _ in
+        let time = cursor?.until ?? 0
+        requests.append(time)
+        switch requests.count {
+        case 1, 2:
+          // The relays covered the range, but its events were filtered out.
+          return FeedPage(items: [], cursor: FeedCursor(until: time - 20), exhausted: false)
+        case 3:
+          return FeedPage(items: [], cursor: cursor, exhausted: false, hasUnansweredSources: true)
+        case 4:
+          return FeedPage(items: [olderItem], cursor: FeedCursor(until: time - 100), exhausted: false)
+        default:
+          XCTFail("Unexpected automatic request")
+          return FeedPage(items: [], cursor: nil, exhausted: true)
+        }
+      }
+    )
+    controller.configure(nostrData: .shared, allowsExternalRelayReads: false)
+    controller.setScope(
+      .verse(authors: [initial.publicKey], hashtags: ["swift"]), owner: "test", bootstrapImmediately: false
+    )
+    await controller.restoreCachedPage()
+    XCTAssertEqual(controller.visibleItems.map(\.id), [initial.id])
+
+    func load(automatically: Bool, until state: FeedOlderPageState) async {
+      let finished = expectation(description: "Older page became \(state)")
+      var didFulfill = false
+      let observation = controller.$isLoadingOlder.dropFirst().sink { isLoading in
+        guard !isLoading else { return }
+        Task { @MainActor in
+          guard controller.olderPageState == state, !didFulfill else { return }
+          didFulfill = true
+          finished.fulfill()
+        }
+      }
+      controller.loadOlder(automatically: automatically)
+      XCTAssertEqual(controller.olderPageState, .loading)
+      await fulfillment(of: [finished], timeout: 1)
+      observation.cancel()
+    }
+
+    await load(automatically: true, until: .continueManually)
+    let first = Int64(initial.createdAt.timestamp) - 1
+    XCTAssertEqual(requests, [first, first - 20])
+    controller.loadOlder(automatically: true)
+    XCTAssertEqual(controller.olderPageState, .continueManually)
+
+    await load(automatically: false, until: .retry)
+    XCTAssertEqual(requests, [first, first - 20, first - 40])
+    controller.loadOlder(automatically: true)
+    XCTAssertEqual(controller.olderPageState, .retry)
+    XCTAssertFalse(controller.hasReachedOlderEnd)
+
+    await load(automatically: false, until: .available)
+    XCTAssertEqual(requests, [first, first - 20, first - 40, first - 40])
+    XCTAssertEqual(controller.visibleItems.map(\.id), [initial.id, older.id])
+  }
+
+  @MainActor
+  func testOlderLoadPresentsNextPostImmediatelyWhileRelayPageIsStillInFlight() async throws {
+    let store = try makeStore()
+    let key = String(repeating: "1", count: 64)
+    let now = Date()
+    let initial = try storedNote(by: key, content: "Visible tail", at: now)
+    let intermediate = try storedNote(by: key, content: "Intermediate slower", at: now.addingTimeInterval(-20))
+    let firstOlder = try storedNote(by: key, content: "First arrived older", at: now.addingTimeInterval(-40))
+    let tailOlder = try storedNote(by: key, content: "Further older", at: now.addingTimeInterval(-80))
+    let lateOlder = try storedNote(by: key, content: "Late slow relay older", at: now.addingTimeInterval(-120))
+    let intermediateItem = try XCTUnwrap(FeedItem(networkEvent: intermediate))
+    let firstItem = try XCTUnwrap(FeedItem(networkEvent: firstOlder))
+    let tailItem = try XCTUnwrap(FeedItem(networkEvent: tailOlder))
+    let lateItem = try XCTUnwrap(FeedItem(networkEvent: lateOlder))
+    try await store.insert([initial])
+
+    var emitItems: (@MainActor @Sendable ([FeedItem]) -> Void)?
+    var emitSettled: (@MainActor @Sendable () -> Void)?
+    let (hold, release) = AsyncStream.makeStream(of: FeedPage<FeedItem>.self)
+    let started = expectation(description: "Streaming older relay page requested")
+    let controller = HomeFeedController(
+      store: store,
+      ingester: RelayEventIngester(store: store),
+      streamingOlderPageLoader: { _, _, _, _, _, _, onItems, onSettled in
+        emitItems = onItems
+        emitSettled = onSettled
+        started.fulfill()
+        for await page in hold { return page }
+        return FeedPage(items: [], cursor: nil, exhausted: true)
+      }
+    )
+    controller.configure(nostrData: .shared, allowsExternalRelayReads: false)
+    controller.setScope(.profile(pubkey: initial.publicKey), bootstrapImmediately: false)
+    await controller.restoreCachedPage()
+    XCTAssertEqual(controller.visibleItems.map(\.id), [initial.id])
+
+    controller.loadOlder()
+    await fulfillment(of: [started], timeout: 1)
+    XCTAssertTrue(controller.isLoadingOlder)
+
+    emitItems?([firstItem])
+    XCTAssertEqual(controller.visibleItems.map(\.id), [initial.id, firstOlder.id])
+    XCTAssertTrue(controller.isLoadingOlder)
+
+    emitItems?([intermediateItem, tailItem])
+    XCTAssertEqual(
+      controller.visibleItems.map(\.id),
+      [initial.id, intermediate.id, firstOlder.id]
+    )
+    XCTAssertTrue(controller.isLoadingOlder)
+
+    emitSettled?()
+    XCTAssertFalse(controller.isLoadingOlder)
+    XCTAssertEqual(
+      controller.visibleItems.map(\.id),
+      [initial.id, intermediate.id, firstOlder.id, tailOlder.id]
+    )
+
+    let pageFinished = expectation(description: "Late background relay finished")
+    release.yield(
+      FeedPage(
+        items: [intermediateItem, firstItem, tailItem, lateItem],
+        cursor: FeedCursor(until: Int64(lateOlder.createdAt.timestamp) - 1),
+        exhausted: false
+      )
+    )
+    release.finish()
+    Task { @MainActor in
+      while controller.isOlderNetworkRequestInFlight {
+        await Task.yield()
+      }
+      pageFinished.fulfill()
+    }
+    await fulfillment(of: [pageFinished], timeout: 1)
+
+    controller.loadOlder()
+    XCTAssertEqual(
+      controller.visibleItems.map(\.id),
+      [initial.id, intermediate.id, firstOlder.id, tailOlder.id, lateOlder.id]
+    )
+  }
+
+  @MainActor
+  func testOlderBoundaryAdvanceDoesNotDropLoadingStateBetweenRequests() async throws {
+    let store = try makeStore()
+    let key = String(repeating: "1", count: 64)
+    let now = Date()
+    let initial = try storedNote(by: key, content: "Current #swift", at: now)
+    try await store.insert([initial])
+
+    var loadingHistory: [Bool] = []
+    var calls = 0
+    let controller = HomeFeedController(
+      store: store,
+      ingester: RelayEventIngester(store: store),
+      loadOlderPage: { _, _, cursor, _, _, _ in
+        calls += 1
+        let time = cursor?.until ?? 0
+        return FeedPage(items: [], cursor: FeedCursor(until: time - 10), exhausted: false)
+      }
+    )
+    controller.configure(nostrData: .shared, allowsExternalRelayReads: false)
+    controller.setScope(
+      .verse(authors: [initial.publicKey], hashtags: ["swift"]),
+      owner: "test",
+      bootstrapImmediately: false
+    )
+    await controller.restoreCachedPage()
+
+    let finished = expectation(description: "Boundary advance finished")
+    let observation = controller.$isLoadingOlder.dropFirst().sink { isLoading in
+      loadingHistory.append(isLoading)
+      if !isLoading { finished.fulfill() }
+    }
+    controller.loadOlder(automatically: true)
+    await fulfillment(of: [finished], timeout: 1)
+    observation.cancel()
+
+    XCTAssertEqual(calls, 2)
+    XCTAssertEqual(loadingHistory, [true, false])
+    XCTAssertEqual(controller.olderPageState, .continueManually)
+  }
+
+  @MainActor
+  func testProfileRefreshFillsMissingPostsWithinTheLoadedRange() async throws {
+    let store = try makeStore()
+    let key = String(repeating: "1", count: 64)
+    let now = Date()
+    let first = try storedNote(by: key, content: "First visible", at: now.addingTimeInterval(-20))
+    let last = try storedNote(by: key, content: "Last visible", at: now.addingTimeInterval(-60))
+    let recent = try storedNote(by: key, content: "New post", at: now)
+    let late = try storedNote(by: key, content: "Late relay delivery", at: now.addingTimeInterval(-30))
+    let cached = try storedNote(by: key, content: "Cached but not displayed", at: now.addingTimeInterval(-40))
+    let historical = try storedNote(by: key, content: "For older pagination", at: now.addingTimeInterval(-80))
+    try await store.insert([first, last])
+    let scope = FeedScope.profile(pubkey: first.publicKey)
+    let remote = try [recent, first, late, late, historical].map { try XCTUnwrap(FeedItem(networkEvent: $0)) }
+    let controller = HomeFeedController(
+      store: store, ingester: RelayEventIngester(store: store),
+      loadLatestPage: { _, requestedScope, _, _, _, _ in
+        XCTAssertEqual(requestedScope, scope)
+        return FeedPage(items: remote, cursor: nil, exhausted: false, hasUnansweredSources: true)
+      }
+    )
+    controller.configure(nostrData: .shared, allowsExternalRelayReads: false)
+    controller.setScope(scope, bootstrapImmediately: false)
+    await controller.restoreCachedPage()
+    try await store.insert([cached])
+
+    let count = await controller.refreshProfilePosts()
+    XCTAssertEqual(count, 3)
+    XCTAssertEqual(controller.visibleItems.map(\.id), [recent.id, first.id, late.id, cached.id, last.id])
+    let repeatedCount = await controller.refreshProfilePosts()
+    XCTAssertEqual(repeatedCount, 0)
+  }
+
+  @MainActor
+  func testCrewRefreshPresentsVerifiedRowsWhileAnotherSourceIsStillPending() async throws {
+    let suite = UUID().uuidString
+    let data = try makeOfflineFeedData(suiteName: suite)
+    defer {
+      withExtendedLifetime(data) {}
+      UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+    }
+    let store = try makeStore()
+    let ingester = RelayEventIngester(store: store)
+    let key = String(repeating: "1", count: 64)
+    let now = Date()
+    let initial = try storedNote(by: key, content: "Crew before the pull", at: now.addingTimeInterval(-30))
+    let cached = try storedNote(by: key, content: "Crew already cached", at: now.addingTimeInterval(-20))
+    let fast = try storedNote(by: key, content: "Crew from the fast relay", at: now.addingTimeInterval(-10))
+    let late = try storedNote(by: key, content: "Crew from the slow relay", at: now)
+    let lateItem = try XCTUnwrap(FeedItem(networkEvent: late))
+    let (pendingPages, release) = AsyncStream.makeStream(of: FeedPage<FeedItem>.self)
+    let started = expectation(description: "fetching the remote page")
+    let controller = HomeFeedController(
+      store: store, ingester: ingester,
+      loadLatestPage: { _, _, _, _, onProgress, _ in
+        onProgress(FeedPageProgress(completedSources: 1, totalSources: 2))
+        onProgress(FeedPageProgress(completedSources: 0, totalSources: 2))
+        started.fulfill()
+        for await page in pendingPages { return page }
+        return FeedPage(items: [], cursor: nil, exhausted: false)
+      }
+    )
+    controller.configure(nostrData: data, allowsExternalRelayReads: false)
+    let older = try (1..<controller.initialPageSize).map { offset in
+      try storedNote(by: key, content: "Older Crew note \(offset)", at: now.addingTimeInterval(-30 - Double(offset)))
+    }
+    let initialItems = [initial] + older
+    let initialIDs = initialItems.map(\.id)
+    try await store.insert(initialItems)
+    controller.setScope(.crew(pubkeys: [initial.publicKey]), owner: "test", bootstrapImmediately: false)
+    await controller.restoreCachedPage()
+    XCTAssertEqual(controller.visibleItems.map(\.id), initialIDs)
+    try await store.insert([cached])
+
+    var foregroundResults: [Bool] = []
+    var foregroundStep: String?
+    let refresh = Task {
+      await controller.refreshToLatest {
+        foregroundResults.append($0)
+        foregroundStep = controller.latestRefreshActivity?.step
+      }
+    }
+    await fulfillment(of: [started], timeout: 1)
+    XCTAssertEqual(controller.visibleItems.map(\.id), [cached.id] + initialIDs)
+    XCTAssertEqual(foregroundResults, [true])
+    XCTAssertEqual(foregroundStep, HomeFeedRefreshJob.Step.readingCache.rawValue)
+    XCTAssertTrue(controller.isLoadingNewer)
+    let activity = try XCTUnwrap(controller.latestRefreshActivity)
+    XCTAssertEqual(activity.step, HomeFeedRefreshJob.Step.readingSources.rawValue)
+    XCTAssertEqual(activity.done, 1)
+    XCTAssertEqual(activity.total, 2)
+    XCTAssertNil(controller.loadingProgress)
+
+    ingester.submit(fast)
+    await ingester.flushNow()
+    XCTAssertEqual(controller.visibleItems.map(\.id), [fast.id, cached.id] + initialIDs)
+    XCTAssertEqual(foregroundResults, [true])
+    XCTAssertTrue(controller.isLoadingNewer)
+
+    release.yield(FeedPage(items: [lateItem], cursor: nil, exhausted: false, hasUnansweredSources: true))
+    release.finish()
+    let outcome = await refresh.value
+    XCTAssertEqual(outcome, .updated(newerCount: 3))
+    XCTAssertEqual(controller.visibleItems.map(\.id), [late.id, fast.id, cached.id] + initialIDs)
+    XCTAssertFalse(controller.isLoadingNewer)
+    XCTAssertNil(controller.latestRefreshActivity)
+    XCTAssertEqual(activity.step, HomeFeedRefreshJob.Step.updatingFeed.rawValue)
+    XCTAssertEqual(activity.outcome, .incomplete)
+  }
+
+  func testCrewRelayCooldownIsTemporaryAndScopedToTheQueryType() throws {
+    let cooldown = CrewRelayCooldown()
+    let relay = try XCTUnwrap(URL(string: "wss://relay.example"))
+    let other = try XCTUnwrap(URL(string: "wss://relay.example/other"))
+    let now = Date(timeIntervalSince1970: 100)
+    cooldown.record(.failed, from: relay, for: .followLists, now: now)
+    XCTAssertFalse(cooldown.canQuery(relay, for: .followLists, now: now.addingTimeInterval(59)))
+    XCTAssertTrue(cooldown.canQuery(relay, for: .posts, now: now))
+    XCTAssertTrue(cooldown.canQuery(other, for: .followLists, now: now))
+    XCTAssertTrue(cooldown.canQuery(relay, for: .followLists, now: now.addingTimeInterval(60)))
+    cooldown.record(.timedOut, from: relay, for: .followLists, now: now)
+    cooldown.reset()
+    XCTAssertTrue(cooldown.canQuery(relay, for: .followLists, now: now))
   }
 
   func testFollowersAreRescannedWeeklyAndOtherwiseFetchedIncrementally() {
@@ -685,13 +1331,24 @@ final class HomeFeedBackpressureTests: XCTestCase {
       relayURLs: ["wss://one", "wss://two"]
     )
 
-    session.record(["a", "b"], from: "wss://one", isFinished: false)
-    session.record(["b", "c"], from: "wss://two", isFinished: true)
+    session.record(["a", "b"], from: "wss://one", state: .morePages)
+    session.record(["b", "c"], from: "wss://two", state: .exhausted)
     XCTAssertFalse(session.isComplete)
+    XCTAssertEqual(session.completion, .incomplete)
+    XCTAssertEqual(session.unpublishedPublicKeys, ["a", "b", "c"])
+    session.markCandidatesPublished()
 
-    session.record(["a", "b", "d"], from: "wss://one", isFinished: true)
+    var incompleteSession = session
+    incompleteSession.record([], from: "wss://one", state: .incomplete)
+    XCTAssertTrue(incompleteSession.isComplete)
+    XCTAssertEqual(incompleteSession.completion, .incomplete)
+    XCTAssertEqual(incompleteSession.publicKeys, ["a", "b", "c"])
+
+    session.record(["a", "b", "d"], from: "wss://one", state: .exhausted)
     XCTAssertTrue(session.isComplete)
+    XCTAssertEqual(session.completion, .full)
     XCTAssertEqual(session.publicKeys, ["a", "b", "c", "d"])
+    XCTAssertEqual(session.unpublishedPublicKeys, ["d"])
   }
 
   func testContactListDistinguishesUnknownFromResolvedEmptyLists() {
@@ -1012,6 +1669,33 @@ final class HomeFeedBackpressureTests: XCTestCase {
     XCTAssertFalse(item.showsTime, "A contact list's time is not when the follow happened")
   }
 
+  func testNotificationFiltersExcludeRelationshipScans() {
+    let key = String(repeating: "a", count: 64)
+    let notifications = ActivityScope(publicKey: key, kinds: ActivityKind.notificationKinds)
+    let relationships = ActivityScope(publicKey: key, kinds: [.follow])
+    let item = ActivityItem(
+      followEventID: "List", followerPublicKey: String(repeating: "b", count: 64),
+      targetPublicKey: key, createdAt: .now
+    )
+    XCTAssertFalse(notifications.matches(item))
+    XCTAssertTrue(relationships.matches(item))
+
+    XCTAssertEqual(ActivityNotificationFilter.allCases, [.all, .reactions, .zaps, .conversations])
+    for filter in ActivityNotificationFilter.allCases {
+      let scope = ActivityScope(publicKey: key, kinds: filter.activityKinds)
+      XCTAssertFalse(scope.matches(item))
+      let pageFilters = NostrRelay.activityFilters(
+        scope: scope, until: Timestamp(date: .now), limit: 20, followLimit: 10
+      )
+      XCTAssertFalse(pageFilters.flatMap { $0.eventKinds ?? [] }.contains(.custom(3)))
+    }
+
+    let liveFilters = NostrRelay.activityFilters(scope: notifications, limit: 20, followLimit: 10)
+    let followerFilters = NostrRelay.activityFilters(scope: relationships, limit: 20, followLimit: 10)
+    XCTAssertFalse(liveFilters.flatMap { $0.eventKinds ?? [] }.contains(.custom(3)))
+    XCTAssertEqual(followerFilters.flatMap { $0.eventKinds ?? [] }, [.custom(3)])
+  }
+
   func testFollowActivityCoalescesRepeatedKind3Versions() {
     let follower = String(repeating: "b", count: 64)
     let target = String(repeating: "a", count: 64)
@@ -1074,6 +1758,12 @@ final class HomeFeedBackpressureTests: XCTestCase {
     XCTAssertFalse(AccountFollowing(ownerPublicKey: "owner", publicKeys: nil).follows(followed))
   }
 
+  func testAvatarFollowMenuIsOfferedOnlyInGlobalAndMyVerse() {
+    XCTAssertTrue(HomeView.TextNotesFilter.global.showsAvatarFollowMenu)
+    XCTAssertTrue(HomeView.TextNotesFilter.verse.showsAvatarFollowMenu)
+    XCTAssertFalse(HomeView.TextNotesFilter.crew.showsAvatarFollowMenu)
+  }
+
   @MainActor
   func testUnconfirmedFollowListIsStoredWithoutBeingMarkedChecked() throws {
     let schema = Schema([RUserProfile.self, RContactList.self])
@@ -1116,11 +1806,17 @@ final class HomeFeedBackpressureTests: XCTestCase {
     let scanDate = Date(timeIntervalSince1970: 1_000)
     let laterDate = Date(timeIntervalSince1970: 2_000)
 
+    contactList.applyFollowers([], completion: .incomplete, refreshedAt: scanDate, in: context)
+    XCTAssertFalse(contactList.hasResolvedFollowers, "A failed first scan does not establish zero")
+    contactList.applyFollowers(["a"], completion: .incomplete, refreshedAt: scanDate, in: context)
+    XCTAssertEqual(contactList.visibleFollowedByCount, 1)
+    XCTAssertTrue(contactList.isFollowersCountPartial)
+    XCTAssertNil(contactList.followedByFullScanAt)
+
     contactList.applyFollowers(
       ["b", "a", "c"],
-      replacingKnownFollowers: true,
+      completion: .full,
       refreshedAt: scanDate,
-      isFullScan: true,
       in: context
     )
     XCTAssertEqual(contactList.followedByPublicKeys, ["a", "b", "c"])
@@ -1128,20 +1824,23 @@ final class HomeFeedBackpressureTests: XCTestCase {
 
     contactList.applyFollowers(
       ["d"],
-      replacingKnownFollowers: false,
+      completion: .incremental,
       refreshedAt: laterDate,
-      isFullScan: false,
       in: context
     )
     XCTAssertEqual(contactList.followedByPublicKeys, ["a", "b", "c", "d"])
     XCTAssertEqual(contactList.followedByRefreshedAt, laterDate)
     XCTAssertEqual(contactList.followedByFullScanAt, scanDate)
 
+    contactList.applyFollowers(["e"], completion: .incomplete, refreshedAt: laterDate + 60, in: context)
+    XCTAssertEqual(contactList.followedByPublicKeys, ["a", "b", "c", "d", "e"])
+    XCTAssertEqual(contactList.followedByRefreshedAt, laterDate)
+    XCTAssertEqual(contactList.followedByFullScanAt, scanDate)
+
     contactList.applyFollowers(
       ["c", "a", "e"],
-      replacingKnownFollowers: true,
+      completion: .full,
       refreshedAt: laterDate,
-      isFullScan: true,
       in: context
     )
     XCTAssertEqual(contactList.followedByPublicKeys, ["a", "c", "e"])
@@ -1924,6 +2623,23 @@ final class HomeFeedBackpressureTests: XCTestCase {
 }
 
 final class SigningActionPolicyTests: XCTestCase {
+  func testOpeningMessagesHasItsOwnOptInPolicyForEachAccount() throws {
+    let suiteName = "MessagingAccessPolicyTests.\(UUID().uuidString)"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+
+    let store = SigningActionPolicyStore(defaults: defaults)
+    let alice = String(repeating: "a", count: 64)
+    let bob = String(repeating: "b", count: 64)
+    XCTAssertFalse(store.requiresAuthentication(for: .openMessages, publicKey: alice))
+
+    store.setRequiresAuthentication(true, for: .openMessages, publicKey: alice)
+
+    XCTAssertTrue(store.requiresAuthentication(for: .openMessages, publicKey: alice))
+    XCTAssertFalse(store.requiresAuthentication(for: .newMessage, publicKey: alice))
+    XCTAssertFalse(store.requiresAuthentication(for: .openMessages, publicKey: bob))
+  }
+
   func testPoliciesAreStoredPerActionAndPublicKey() throws {
     let suiteName = "SigningActionPolicyTests.\(UUID().uuidString)"
     let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
@@ -1987,15 +2703,38 @@ final class FeedCollectionScrollingTests: XCTestCase {
   private final class Model: ObservableObject {
     @Published var rows: [Row]
     @Published var scrollToTopRequest = 0
+    @Published var isLoadingNextPost = false
     var nearEndCount = 0
+    var releasedPullCount = 0
 
     init(rows: [Row]) {
       self.rows = rows
     }
   }
 
+  private struct PullLayoutHarness: View {
+    @ObservedObject var model: Model
+    @ObservedObject var pullRefresh: FeedPullRefresh
+
+    var body: some View {
+      FeedRefreshContainer(
+        pullRefresh: pullRefresh,
+        refreshStatus: Text("Reading sources…"),
+        nextPostStatus: model.isLoadingNextPost ? Text("Loading next post…") : nil
+      ) {
+        Harness(
+          model: model,
+          onPull: { distance, _ in pullRefresh.recordPullDistance(distance) },
+          onDragEnded: { model.releasedPullCount += 1 }
+        )
+      }
+    }
+  }
+
   private struct Harness: View {
     @ObservedObject var model: Model
+    var onPull: (CGFloat, Bool) -> Void = { _, _ in }
+    var onDragEnded: () -> Void = {}
 
     var body: some View {
       FeedCollectionView(
@@ -2006,7 +2745,9 @@ final class FeedCollectionScrollingTests: XCTestCase {
         contentInsets: NSDirectionalEdgeInsets(top: 16, leading: 0, bottom: 16, trailing: 0),
         rowContent: { row in Color.blue.frame(height: row.height) },
         footerContent: { _ in Color.clear.frame(height: 44) },
-        onNearEnd: { model.nearEndCount += 1 }
+        onNearEnd: { model.nearEndCount += 1 },
+        onPull: onPull,
+        onDragEnded: onDragEnded
       )
     }
   }
@@ -2029,6 +2770,138 @@ final class FeedCollectionScrollingTests: XCTestCase {
       collectionView.layoutAttributesForItem(at: IndexPath(item: index, section: 0))?.frame
     )
     return frame.minY - collectionView.contentOffset.y
+  }
+
+  func testPullIndicatorsKeepTheFirstRowAtTheDraggedPosition() async throws {
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+    let window = UIWindow(windowScene: scene)
+    defer { window.isHidden = true }
+
+    for (section, rowCount) in [("Global", 16), ("Crew", 12), ("My Verse", 5)] {
+      let model = Model(rows: Self.rows(section, count: rowCount))
+      let pullRefresh = FeedPullRefresh()
+      let host = UIHostingController(rootView: PullLayoutHarness(model: model, pullRefresh: pullRefresh))
+      window.rootViewController = host
+      window.makeKeyAndVisible()
+      try await settle()
+      let list = try XCTUnwrap(host.view.firstFeedSubview(ofType: UICollectionView.self))
+      let item = IndexPath(item: 0, section: 0)
+
+      func firstRowY() throws -> CGFloat {
+        let frame = try XCTUnwrap(list.layoutAttributesForItem(at: item)?.frame)
+        return list.convert(frame.origin, to: window).y
+      }
+
+      func setPull(_ distance: CGFloat, tracking: Bool = true) {
+        list.contentOffset.y = -list.adjustedContentInset.top - distance
+        if tracking {
+          let actualDistance = max(0, -list.contentOffset.y - list.adjustedContentInset.top)
+          pullRefresh.updatePull(distance: actualDistance, isTracking: true, offersNextPost: true)
+        }
+      }
+
+      func verifyRepeatPullWhileLoading() async throws {
+        let top = -list.adjustedContentInset.top
+        let loadingY = try firstRowY()
+        list.delegate?.scrollViewWillBeginDragging?(list)
+        setPull(40, tracking: false)
+        try await settle()
+        XCTAssertEqual(list.contentOffset.y, top, accuracy: 0.5, section)
+        XCTAssertEqual(try firstRowY(), loadingY, accuracy: 0.5, section)
+
+        list.contentOffset.y = top + 36
+        try await settle()
+        XCTAssertEqual(try firstRowY(), loadingY - 36, accuracy: 0.5, section)
+        setPull(40, tracking: false)
+        try await settle()
+        XCTAssertEqual(try firstRowY(), loadingY, accuracy: 0.5, section)
+
+        var target = CGPoint(x: 0, y: top - 40)
+        list.delegate?.scrollViewWillEndDragging?(list, withVelocity: .zero, targetContentOffset: &target)
+        XCTAssertEqual(target.y, top, accuracy: 0.5, section)
+        XCTAssertEqual(model.releasedPullCount, 0, section)
+        list.delegate?.scrollViewDidEndDragging?(list, willDecelerate: false)
+      }
+
+      let restingY = try firstRowY()
+      let itemCount = list.numberOfItems(inSection: 0)
+      setPull(40)
+      try await settle()
+      let shortReleaseY = try firstRowY()
+      XCTAssertEqual(shortReleaseY, restingY + 40, accuracy: 0.5, section)
+      XCTAssertEqual(pullRefresh.dragEnded(), .nextPost, section)
+      pullRefresh.clearGesturePreview()
+      model.isLoadingNextPost = true
+      try await settle()
+      XCTAssertEqual(try firstRowY(), shortReleaseY, accuracy: 0.5, section)
+      XCTAssertEqual(list.numberOfItems(inSection: 0), itemCount, section)
+      setPull(18, tracking: false)
+      try await settle()
+      let shortLoadingY = try firstRowY()
+      setPull(0, tracking: false)
+      try await settle()
+      XCTAssertEqual(try firstRowY(), shortLoadingY, accuracy: 0.5, section)
+      try await verifyRepeatPullWhileLoading()
+      model.isLoadingNextPost = false
+      try await settle()
+      XCTAssertEqual(try firstRowY(), restingY, accuracy: 0.5, section)
+
+      for distance: CGFloat in [55, 64, 90] {
+        setPull(distance)
+        try await settle()
+        XCTAssertEqual(try firstRowY(), restingY + distance, accuracy: 0.5, section)
+      }
+      let longReleaseY = try firstRowY()
+      XCTAssertEqual(pullRefresh.dragEnded(), .refresh, section)
+      let (hold, finish) = AsyncStream<Void>.makeStream()
+      pullRefresh.refresh { for await _ in hold { break } }
+      try await settle()
+      XCTAssertEqual(try firstRowY(), longReleaseY, accuracy: 0.5, section)
+      setPull(38, tracking: false)
+      try await settle()
+      let longLoadingY = try firstRowY()
+      setPull(0, tracking: false)
+      try await settle()
+      XCTAssertEqual(try firstRowY(), longLoadingY, accuracy: 0.5, section)
+      XCTAssertEqual(list.numberOfItems(inSection: 0), itemCount, section)
+      try await verifyRepeatPullWhileLoading()
+      finish.finish()
+      try await settle()
+      XCTAssertEqual(try firstRowY(), restingY, accuracy: 0.5, section)
+    }
+  }
+
+  func testEmptyFeedAcceptsAnotherPullWhenTheRefreshStatusDisappears() async throws {
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+    let window = UIWindow(windowScene: scene)
+    defer { window.isHidden = true }
+
+    let model = Model(rows: [])
+    let pullRefresh = FeedPullRefresh()
+    let host = UIHostingController(rootView: PullLayoutHarness(model: model, pullRefresh: pullRefresh))
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    try await settle()
+    let list = try XCTUnwrap(host.view.firstFeedSubview(ofType: UICollectionView.self))
+
+    let (hold, finish) = AsyncStream<Void>.makeStream()
+    defer { finish.finish() }
+    pullRefresh.refresh { for await _ in hold { break } }
+    try await settle()
+    list.delegate?.scrollViewWillBeginDragging?(list)
+    let top = -list.adjustedContentInset.top
+    list.contentOffset.y = top - 80
+    XCTAssertEqual(list.contentOffset.y, top, accuracy: 0.5)
+
+    finish.finish()
+    try await settle()
+    XCTAssertFalse(pullRefresh.isRefreshing)
+
+    list.contentOffset.y = top - 80
+    var target = CGPoint(x: 0, y: top)
+    list.delegate?.scrollViewWillEndDragging?(list, withVelocity: .zero, targetContentOffset: &target)
+    XCTAssertEqual(pullRefresh.pullDistance, 80, accuracy: 0.5)
+    XCTAssertEqual(model.releasedPullCount, 1)
   }
 
   func testTrustedAccountsUsesSavedRankingAndEmptiesOnAccountChange() async throws {
@@ -2181,6 +3054,12 @@ final class FeedCollectionScrollingTests: XCTestCase {
   }
 
   func testCrewRefreshPreservesDeepReadingRowAndSkipsRemovedAnchor() async throws {
+    let suite = UUID().uuidString
+    let data = try makeOfflineFeedData(suiteName: suite)
+    defer {
+      withExtendedLifetime(data) {}
+      UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+    }
     let store = try makeStore()
     let now = Date()
     let keys = (0..<50).map { String(format: "%064x", $0 + 1) }
@@ -2191,10 +3070,16 @@ final class FeedCollectionScrollingTests: XCTestCase {
     try await store.insert(rows)
 
     let controller = HomeFeedController(store: store, ingester: RelayEventIngester(store: store))
-    controller.configure(nostrData: .shared, allowsExternalRelayReads: false)
+    controller.configure(nostrData: data, allowsExternalRelayReads: false)
     var crew = Set(authors.dropFirst())
-    controller.setScope(.crew(pubkeys: crew), owner: "alice")
+    controller.setScope(.crew(pubkeys: crew), owner: "alice", bootstrapImmediately: false)
+    await controller.restoreCachedPage()
+    let olderLoaded = expectation(description: "Older Crew rows loaded")
+    let observer = controller.$isLoadingOlder.dropFirst().filter { !$0 }.first()
+      .sink { _ in olderLoaded.fulfill() }
     controller.loadOlder()
+    await fulfillment(of: [olderLoaded], timeout: 3)
+    withExtendedLifetime(observer) {}
     XCTAssertGreaterThan(controller.visibleItems.count, 24)
     let identity = controller.listIdentity
     let host = UIHostingController(rootView: CrewHarness(controller: controller))
@@ -2229,8 +3114,13 @@ final class FeedCollectionScrollingTests: XCTestCase {
     XCTAssertFalse(controller.visibleItems.contains { $0.id == removed.id })
     XCTAssertEqual(try position(retained.id), originalY, accuracy: 0.5)
 
+    let newMemberLoaded = expectation(description: "Cached post from the added Crew member arrives")
+    let newMemberObserver = controller.$visibleItems.filter { $0.first?.id == rows[0].id }.first()
+      .sink { _ in newMemberLoaded.fulfill() }
     crew.insert(authors[0])
     controller.setScope(.crew(pubkeys: crew), owner: "alice")
+    await fulfillment(of: [newMemberLoaded], timeout: 3)
+    withExtendedLifetime(newMemberObserver) {}
     try await settle()
     XCTAssertEqual(controller.visibleItems.first?.id, rows[0].id)
     XCTAssertEqual(try position(retained.id), originalY, accuracy: 0.5)

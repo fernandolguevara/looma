@@ -42,6 +42,7 @@ class StoredRelays: ObservableObject {
     "storedRelays.adoptedPublishedRelayOwners.v1"
 
   private let modelContext: ModelContext
+  private let defaults: UserDefaults
   @Published var relayItems: [RelayItem] = []
   @Published private(set) var activeOwnerPublicKey: String?
   @Published private(set) var isResolvingActiveOwner = false
@@ -90,15 +91,16 @@ class StoredRelays: ObservableObject {
     }
   }
 
-  init(modelContainer: ModelContainer) {
+  init(modelContainer: ModelContainer, defaults: UserDefaults = .standard) {
     self.modelContext = ModelContext(modelContainer)
-    let storedOwner = UserDefaults.standard
+    self.defaults = defaults
+    let storedOwner = defaults
       .string(forKey: Self.activeOwnerPublicKeyKey)?
       .trimmingCharacters(in: .whitespacesAndNewlines)
       .lowercased()
     self.activeOwnerPublicKey = storedOwner?.isEmpty == false ? storedOwner : nil
     if let activeOwnerPublicKey {
-      isResolvingActiveOwner = UserDefaults.standard.object(
+      isResolvingActiveOwner = defaults.object(
         forKey: Self.scopedPersistedRelayItemsKeyPrefix + activeOwnerPublicKey
       ) == nil
     }
@@ -122,13 +124,13 @@ class StoredRelays: ObservableObject {
 
     var hasScopedSnapshot = hasPersistedRelaySnapshot(for: owner)
     if let owner, !hasScopedSnapshot,
-      UserDefaults.standard.string(forKey: Self.legacyRelayItemsOwnerKey) == nil
+      defaults.string(forKey: Self.legacyRelayItemsOwnerKey) == nil
     {
       if let legacyItems = loadPersistedRelayItems(for: nil) {
         savePersistedRelayItems(legacyItems, for: owner)
         hasScopedSnapshot = true
       }
-      UserDefaults.standard.set(owner, forKey: Self.legacyRelayItemsOwnerKey)
+      defaults.set(owner, forKey: Self.legacyRelayItemsOwnerKey)
     }
 
     if let owner, !hasScopedSnapshot {
@@ -139,9 +141,9 @@ class StoredRelays: ObservableObject {
 
     activeOwnerPublicKey = owner
     if let owner {
-      UserDefaults.standard.set(owner, forKey: Self.activeOwnerPublicKeyKey)
+      defaults.set(owner, forKey: Self.activeOwnerPublicKeyKey)
     } else {
-      UserDefaults.standard.removeObject(forKey: Self.activeOwnerPublicKeyKey)
+      defaults.removeObject(forKey: Self.activeOwnerPublicKeyKey)
     }
     isResolvingActiveOwner = owner != nil && !hasScopedSnapshot
     loadData()
@@ -564,7 +566,6 @@ class StoredRelays: ObservableObject {
       try? modelContext.save()
     }
 
-    let defaults = UserDefaults.standard
     for key in defaults.dictionaryRepresentation().keys
       where key.hasPrefix(Self.scopedPersistedRelayItemsKeyPrefix)
     {
@@ -647,11 +648,11 @@ class StoredRelays: ObservableObject {
 
   private func loadPersistedRelayItems(for ownerPublicKey: String?) -> [PersistedRelayItem]? {
     let key = persistedRelayItemsKey(for: ownerPublicKey)
-    guard UserDefaults.standard.object(forKey: key) != nil else {
+    guard defaults.object(forKey: key) != nil else {
       return nil
     }
 
-    guard let data = UserDefaults.standard.data(forKey: key) else {
+    guard let data = defaults.data(forKey: key) else {
       return []
     }
 
@@ -663,18 +664,18 @@ class StoredRelays: ObservableObject {
   }
 
   private func hasPersistedRelaySnapshot(for ownerPublicKey: String?) -> Bool {
-    UserDefaults.standard.object(forKey: persistedRelayItemsKey(for: ownerPublicKey)) != nil
+    defaults.object(forKey: persistedRelayItemsKey(for: ownerPublicKey)) != nil
   }
 
   private var adoptedPublishedRelayOwners: Set<String> {
     get {
       Set(
-        UserDefaults.standard
+        defaults
           .stringArray(forKey: Self.adoptedPublishedRelayOwnersKey) ?? []
       )
     }
     set {
-      UserDefaults.standard.set(
+      defaults.set(
         newValue.sorted(),
         forKey: Self.adoptedPublishedRelayOwnersKey
       )
@@ -694,7 +695,7 @@ class StoredRelays: ObservableObject {
       return
     }
 
-    UserDefaults.standard.set(data, forKey: persistedRelayItemsKey(for: ownerPublicKey))
+    defaults.set(data, forKey: persistedRelayItemsKey(for: ownerPublicKey))
   }
 
   private func persistedRelayItemsKey(for ownerPublicKey: String?) -> String {

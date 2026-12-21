@@ -17,9 +17,6 @@ struct SettingsView: View {
   @EnvironmentObject private var moderation: ModerationStore
   @EnvironmentObject private var keyManager: KeyManager
 
-  @State private var playNotificationSounds = false
-
-  @State private var sendReadReceipts = false
   @State private var isClearingImageCache = false
   @State private var isWipingLocalData = false
   @State private var showWipeDataConfirmation = false
@@ -30,8 +27,18 @@ struct SettingsView: View {
 
       Section {
         SelectedSettingsAccountRow()
+
+        if keyManager.selectedPublicKeyHex != nil {
+          NavigationLink(value: AppNavigation.Route.accountSettings) {
+            Label("Account Settings", systemImage: "person.crop.circle")
+          }
+        }
       } header: {
         Text("Account")
+      } footer: {
+        if keyManager.selectedPublicKeyHex != nil {
+          Text("Accent color, notifications, media safety, content warnings, safety, and advanced security are saved per account.")
+        }
       }
 
       // Accessibility selection
@@ -66,95 +73,23 @@ struct SettingsView: View {
           Text("Dark").tag(2)
         }
         .pickerStyle(SegmentedPickerStyle())
-
-        accentColorSelector
-      }
-
-      // Notifications section
-      Section(header: Text("Notifications")) {
-
-        settingsMenu(
-          title: "Notify Me About",
-          selectedTitle: notifyMeAboutTitle,
-          options: [
-            (0, "Messages"),
-            (1, "Mentions"),
-            (2, "Anything"),
-          ],
-          selection: notifyMeAboutBinding
-        )
-
-        Toggle("Play notification sounds", isOn: $playNotificationSounds)
-
-        Toggle("Send read receipts", isOn: $sendReadReceipts)
-
-      }
-
-      Section(header: Text("Safety")) {
-        if moderation.client.configuration.isConfigured {
-          NavigationLink(value: AppNavigation.Route.moderationAccount) {
-            Label("Safety & Appeals", systemImage: "checkmark.shield")
-          }
-          if moderation.role != nil {
-            NavigationLink(value: AppNavigation.Route.moderation) {
-              Label("Moderation", systemImage: "person.badge.shield.checkmark")
-            }
-          }
-        }
-        if let reportURL = AppSafetyContact.reportURL() {
-          Link(destination: reportURL) {
-            Label("Contact Safety Support", systemImage: "envelope")
-          }
-        }
-
-        NavigationLink(value: AppNavigation.Route.safety) {
-          Label("Blocked & Hidden", systemImage: "hand.raised")
-        }
-      }
-
-      if keyManager.selectedPublicKeyHex != nil {
-        Section {
-          NavigationLink(value: AppNavigation.Route.signingActionSettings) {
-            Label("Advanced", systemImage: "gearshape.2")
-          }
-        } footer: {
-          Text("Advanced settings apply only to the selected account.")
-        }
-      }
-
-      Section(header: Text("About")) {
-        NavigationLink(value: AppNavigation.Route.aboutAndLegal) {
-          Label("About & Legal", systemImage: "info.circle")
-        }
       }
 
       Section(
-        header: Text("Sensitive Content"),
-        footer: Text("Hide posts marked with general warnings, such as spoilers, strong language, non-graphic violence, or distressing themes. NSFW content and unrecognized warnings remain hidden regardless of this setting. Nudity, explicit sexual content, and graphic violence are not permitted in a.")
-      ) {
-        Toggle("Hide posts with general content warnings", isOn: $coordinator.hideGeneralContentWarnings)
-      }
-
-      // Storage section
-      Section(
-        header: Text("Media Safety"),
-        footer: Text("Ask First keeps attachments from downloading until you load them. Hidden sensitive content is never downloaded. Autoplay starts videos muted. Only one video plays at a time.")
-      ) {
-        settingsMenu(
-          title: "Load Attachments",
-          selectedTitle: coordinator.attachmentLoadingModeTitle,
-          options: [
-            (Coordinator.AttachmentLoadingMode.askFirst.rawValue, Coordinator.AttachmentLoadingMode.askFirst.title),
-            (
-              Coordinator.AttachmentLoadingMode.automatically.rawValue,
-              Coordinator.AttachmentLoadingMode.automatically.title
-            ),
-          ],
-          selection: attachmentLoadingModeBinding
+        header: Text("Media"),
+        footer: Text(
+          "Attachments are uploaded directly from this device to the service you choose."
         )
-
-        Toggle("Always blur loaded media", isOn: $coordinator.blurredImages)
-        Toggle("Autoplay videos", isOn: autoplayVideosBinding)
+      ) {
+        NavigationLink(value: AppNavigation.Route.mediaUpload) {
+          HStack {
+            Label("Media Upload", systemImage: "arrow.up.doc")
+            Spacer()
+            Text(fileCloudProviders.selectedProviderTitle)
+              .foregroundStyle(.secondary)
+              .lineLimit(1)
+          }
+        }
       }
 
       Section(
@@ -189,19 +124,14 @@ struct SettingsView: View {
         .disabled(isWipingLocalData)
       }
 
-      Section(
-        header: Text("Media"),
-        footer: Text(
-          "Attachments are uploaded directly from this device to the service you choose."
-        )
-      ) {
-        NavigationLink(value: AppNavigation.Route.mediaUpload) {
-          HStack {
-            Label("Media Upload", systemImage: "arrow.up.doc")
-            Spacer()
-            Text(fileCloudProviders.selectedProviderTitle)
-              .foregroundStyle(.secondary)
-              .lineLimit(1)
+      Section(header: Text("About")) {
+        NavigationLink(value: AppNavigation.Route.aboutAndLegal) {
+          Label("About & Legal", systemImage: "info.circle")
+        }
+
+        if let reportURL = AppSafetyContact.reportURL() {
+          Link(destination: reportURL) {
+            Label("Contact Safety Support", systemImage: "envelope")
           }
         }
       }
@@ -242,37 +172,6 @@ struct SettingsView: View {
     )
   }
 
-  private var accentColorBinding: Binding<Int> {
-    Binding(
-      get: { coordinator.accentColor },
-      set: { coordinator.setAccentColor($0) }
-    )
-  }
-
-  private var notifyMeAboutBinding: Binding<Int> {
-    Binding(
-      get: { coordinator.notifyMeAbout },
-      set: { coordinator.setNotifyMeAbout($0) }
-    )
-  }
-
-  private var autoplayVideosBinding: Binding<Bool> {
-    Binding(
-      get: { coordinator.autoplayVideos },
-      set: { isEnabled in
-        coordinator.autoplayVideos = isEnabled
-        EventVideoPlaybackCenter.shared.setAutoplay(isEnabled)
-      }
-    )
-  }
-
-  private var attachmentLoadingModeBinding: Binding<Int> {
-    Binding(
-      get: { coordinator.attachmentLoadingMode },
-      set: { coordinator.setAttachmentLoadingMode($0) }
-    )
-  }
-
   private var saturationBinding: Binding<Double> {
     Binding(
       get: { coordinator.saturationColor },
@@ -285,109 +184,6 @@ struct SettingsView: View {
       get: { coordinator.selectedFontSizeValue },
       set: { coordinator.selectedFontSizeValue = $0 }
     )
-  }
-
-  private var notifyMeAboutTitle: String {
-    switch coordinator.notifyMeAbout {
-    case 1: return "Mentions"
-    case 2: return "Anything"
-    default: return "Messages"
-    }
-  }
-
-  private var accentColorSelector: some View {
-    VStack(alignment: .leading, spacing: 12) {
-      HStack {
-        Label("Accent Color", systemImage: "circle.fill")
-          .symbolRenderingMode(.palette)
-          .foregroundStyle(coordinator.accentColorSwitcher, .secondary)
-
-        Spacer()
-
-        Text(coordinator.accentColorTitle)
-          .foregroundColor(.secondary)
-      }
-
-      LazyVGrid(
-        columns: [GridItem(.adaptive(minimum: 34), spacing: 12)],
-        alignment: .leading,
-        spacing: 12
-      ) {
-        ForEach(Coordinator.AccentColorOption.allCases) { option in
-          accentColorSwatch(option)
-        }
-      }
-      .padding(.vertical, 2)
-    }
-  }
-
-  private func accentColorSwatch(_ option: Coordinator.AccentColorOption) -> some View {
-    Button {
-      accentColorBinding.wrappedValue = option.rawValue
-    } label: {
-      ZStack {
-        Circle()
-          .fill(option.color)
-          .frame(width: 28, height: 28)
-
-        if coordinator.selectedAccentColor == option {
-          Image(systemName: "checkmark")
-            .font(.system(size: 12, weight: .bold))
-            .foregroundColor(.white)
-        }
-      }
-      .padding(3)
-      .overlay {
-        Circle()
-          .stroke(
-            coordinator.selectedAccentColor == option
-              ? option.color
-              : Color.secondary.opacity(0.22),
-            lineWidth: coordinator.selectedAccentColor == option ? 2 : 1
-          )
-      }
-    }
-    .buttonStyle(.plain)
-    .accessibilityLabel(option.title)
-    .accessibilityValue(coordinator.selectedAccentColor == option ? "Selected" : "")
-  }
-
-  private func settingsMenu(
-    title: String,
-    selectedTitle: String,
-    options: [(Int, String)],
-    selection: Binding<Int>
-  ) -> some View {
-    Menu {
-      ForEach(options.indices, id: \.self) { index in
-        let option = options[index]
-        Button {
-          selection.wrappedValue = option.0
-        } label: {
-          if selection.wrappedValue == option.0 {
-            Label(option.1, systemImage: "checkmark")
-          } else {
-            Text(option.1)
-          }
-        }
-      }
-    } label: {
-      HStack {
-        Text(title)
-          .foregroundColor(.primary)
-
-        Spacer()
-
-        Text(selectedTitle)
-          .foregroundColor(coordinator.accentColorSwitcher)
-
-        Image(systemName: "chevron.up.chevron.down")
-          .font(.caption2.weight(.semibold))
-          .foregroundColor(coordinator.accentColorSwitcher.opacity(0.85))
-      }
-      .contentShape(Rectangle())
-    }
-    .buttonStyle(.plain)
   }
 
   private func wipeLocalData() {
@@ -425,6 +221,213 @@ struct SettingsView: View {
     group.notify(queue: .main) {
       completion()
     }
+  }
+}
+
+/// Per-account settings for the selected identity (`publicKey`): accent color,
+/// in-app notifications, media safety, content warnings, safety, and Face ID-gated
+/// security controls (`Advanced`).
+struct AccountSettingsView: View {
+  @EnvironmentObject private var coordinator: Coordinator
+  @EnvironmentObject private var keyManager: KeyManager
+  @EnvironmentObject private var moderation: ModerationStore
+
+  var body: some View {
+    Group {
+      if keyManager.selectedPublicKeyHex != nil {
+        List {
+          Section {
+            SelectedSettingsAccountRow()
+          } header: {
+            Text("Selected Account")
+          }
+
+          Section {
+            AccountAccentColorSelector()
+          } footer: {
+            Text("Use a distinct accent color to tell your stored accounts apart.")
+          }
+
+          Section {
+            SettingsMenuRow(
+              title: "Notify Me About",
+              selectedTitle: coordinator.notificationScopeTitle,
+              options: Coordinator.NotificationScope.allCases.map { ($0.rawValue, $0.title) },
+              selection: $coordinator.notifyMeAbout
+            )
+
+            Toggle("Play notification sounds", isOn: $coordinator.playNotificationSounds)
+          } header: {
+            Text("Notifications")
+          } footer: {
+            Text("Controls in-app activity banners and notification sounds for this account.")
+          }
+
+          Section {
+            SettingsMenuRow(
+              title: "Load Attachments",
+              selectedTitle: coordinator.attachmentLoadingModeTitle,
+              options: Coordinator.AttachmentLoadingMode.allCases.map { ($0.rawValue, $0.title) },
+              selection: $coordinator.attachmentLoadingMode
+            )
+
+            Toggle("Always blur loaded media", isOn: $coordinator.blurredImages)
+            Toggle("Autoplay videos", isOn: $coordinator.autoplayVideos)
+          } header: {
+            Text("Media Safety")
+          } footer: {
+            Text("Ask First keeps attachments from downloading until you load them. Hidden sensitive content is never downloaded. Autoplay starts videos muted. Only one video plays at a time.")
+          }
+
+          Section {
+            Toggle("Hide posts with general content warnings", isOn: $coordinator.hideGeneralContentWarnings)
+          } header: {
+            Text("Sensitive Content")
+          } footer: {
+            Text("Hide posts marked with general warnings, such as spoilers, strong language, non-graphic violence, or distressing themes. NSFW content and unrecognized warnings remain hidden regardless of this setting. Nudity, explicit sexual content, and graphic violence are not permitted in a.")
+          }
+
+          Section(header: Text("Safety")) {
+            if moderation.client.configuration.isConfigured {
+              NavigationLink(value: AppNavigation.Route.moderationAccount) {
+                Label("Safety & Appeals", systemImage: "checkmark.shield")
+              }
+              if moderation.role != nil {
+                NavigationLink(value: AppNavigation.Route.moderation) {
+                  Label("Moderation", systemImage: "person.badge.shield.checkmark")
+                }
+              }
+            }
+
+            NavigationLink(value: AppNavigation.Route.safety) {
+              Label("Blocked & Hidden", systemImage: "hand.raised")
+            }
+          }
+
+          Section {
+            NavigationLink(value: AppNavigation.Route.signingActionSettings) {
+              Label("Advanced", systemImage: "gearshape.2")
+            }
+          } header: {
+            Text("Advanced")
+          } footer: {
+            Text("Action authentication and external relay privacy are protected with device authentication.")
+          }
+        }
+        .tint(coordinator.accentColorSwitcher)
+        .accentColor(coordinator.accentColorSwitcher)
+      } else {
+        ContentUnavailableView(
+          "No Account Selected",
+          systemImage: "person.crop.circle.badge.questionmark",
+          description: Text("Add or select an account to change its settings.")
+        )
+      }
+    }
+    .navigationTitle("Account Settings")
+    .navigationBarTitleDisplayMode(.inline)
+  }
+}
+
+private struct AccountAccentColorSelector: View {
+  @EnvironmentObject private var coordinator: Coordinator
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      HStack {
+        Label("Accent Color", systemImage: "circle.fill")
+          .symbolRenderingMode(.palette)
+          .foregroundStyle(coordinator.accentColorSwitcher, .secondary)
+
+        Spacer()
+
+        Text(coordinator.accentColorTitle)
+          .foregroundColor(.secondary)
+      }
+
+      LazyVGrid(
+        columns: [GridItem(.adaptive(minimum: 34), spacing: 12)],
+        alignment: .leading,
+        spacing: 12
+      ) {
+        ForEach(Coordinator.AccentColorOption.allCases) { option in
+          Button {
+            coordinator.setAccentColor(option.rawValue)
+          } label: {
+            ZStack {
+              Circle()
+                .fill(option.color)
+                .frame(width: 28, height: 28)
+
+              if coordinator.selectedAccentColor == option {
+                Image(systemName: "checkmark")
+                  .font(.system(size: 12, weight: .bold))
+                  .foregroundColor(.white)
+              }
+            }
+            .padding(3)
+            .overlay {
+              Circle()
+                .stroke(
+                  coordinator.selectedAccentColor == option
+                    ? option.color
+                    : Color.secondary.opacity(0.22),
+                  lineWidth: coordinator.selectedAccentColor == option ? 2 : 1
+                )
+            }
+          }
+          .buttonStyle(.plain)
+          .accessibilityLabel(option.title)
+          .accessibilityValue(coordinator.selectedAccentColor == option ? "Selected" : "")
+        }
+      }
+      .padding(.vertical, 2)
+    }
+  }
+}
+
+private struct SettingsMenuRow: View {
+  @EnvironmentObject private var coordinator: Coordinator
+
+  let title: String
+  let selectedTitle: String
+  let options: [(Int, String)]
+  @Binding var selection: Int
+
+  var body: some View {
+    Menu {
+      ForEach(options.indices, id: \.self) { index in
+        let option = options[index]
+        Button {
+          selection = option.0
+        } label: {
+          if selection == option.0 {
+            Label(option.1, systemImage: "checkmark")
+          } else {
+            Text(option.1)
+          }
+        }
+      }
+    } label: {
+      HStack {
+        Text(title)
+          .foregroundColor(.primary)
+
+        Spacer()
+
+        HStack(spacing: 4) {
+          Text(selectedTitle)
+            .foregroundColor(coordinator.accentColorSwitcher)
+
+          Image(systemName: "chevron.up.chevron.down")
+            .font(.caption2.weight(.semibold))
+            .foregroundColor(coordinator.accentColorSwitcher.opacity(0.85))
+            .accessibilityHidden(true)
+        }
+      }
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
   }
 }
 
@@ -482,7 +485,7 @@ private struct SigningActionSettingsView: View {
         } footer: {
           Text(
             KeyAccessAuthenticator.isAvailable
-              ? "When enabled, Face ID, Touch ID, or the device passcode is required before this account signs the action. These choices are stored separately for each keypair."
+              ? "Use Face ID, Touch ID, or the device passcode for the actions you enable. Open Messages controls access to chats. New Message controls sending. These choices are saved for this account."
               : "Set a device passcode to configure action authentication."
           )
         }
@@ -490,7 +493,7 @@ private struct SigningActionSettingsView: View {
 
       Section {
         Toggle(
-          "External Relay Reads",
+          "Ask Before Contacting External Relays",
           isOn: Binding(
             get: { keyManager.requiresAuthenticationForExternalRelayReads },
             set: { keyManager.setRequiresAuthenticationForExternalRelayReads($0) }
@@ -501,7 +504,7 @@ private struct SigningActionSettingsView: View {
         Text("Relay Privacy")
       } footer: {
         Text(
-          "When enabled, an event or profile that is unavailable on this account's configured relays waits for Face ID, Touch ID, or the device passcode before contacting a relay named by the link or the author's relay list. That relay can see your IP address and what you request. Missing names and pictures in feeds and lists are not looked up on authors' own relays."
+          "When on, a missing post can use this device and your configured relays first. Authenticate once to also search external relays, including public caches. When off, those searches happen automatically. External relays can see your IP address and what you request."
         )
       }
     }

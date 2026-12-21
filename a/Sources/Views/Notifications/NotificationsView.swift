@@ -6,6 +6,9 @@ import SwiftUI
 // MARK: - Notifications View
 
 struct NotificationsView: View {
+  var onMenuTap: (() -> Void)? = nil
+  var onNewPostTap: (() -> Void)? = nil
+
   @EnvironmentObject var nostrData: NostrData
   @EnvironmentObject var keyManager: KeyManager
   @EnvironmentObject private var contentSafety: ContentSafetyStore
@@ -23,6 +26,7 @@ struct NotificationsView: View {
     }
     .navigationTitle("Activity")
     .navigationBarTitleDisplayMode(.large)
+    .primaryRootChromeToolbar(onMenuTap: onMenuTap, onNewPostTap: onNewPostTap)
     .task(id: activityTaskID) {
       guard let activePublicKey else { return }
       activityController.configure(modelContainer: nostrData.modelContainer, nostrData: nostrData)
@@ -99,11 +103,14 @@ struct NotificationsView: View {
               activityController.loadOlder()
             }
         } else {
-          Text("No earlier activity")
-            .font(.footnote)
-            .foregroundStyle(.secondary)
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 8)
+          Section {
+            Text("No earlier activity")
+              .font(.footnote)
+              .foregroundStyle(.secondary)
+              .frame(maxWidth: .infinity)
+              .padding(.vertical, 12)
+          }
+          .listRowBackground(Color.clear)
         }
       }
     }
@@ -267,7 +274,7 @@ private final class ActivityController: ObservableObject {
     guard let scope else { return }
 
     let ownEventIDs = fetchOwnEventIDs()
-    let matchingItems = ActivityItem.coalescingFollowRelationships(items)
+    let matchingItems = items
       .filter { scope.matches($0, ownEventIDs: ownEventIDs) }
       .filter { $0.actorPublicKey != scope.publicKey }
 
@@ -408,30 +415,6 @@ private final class ActivityController: ObservableObject {
       items.append(contentsOf: receipts.map { ActivityItem(zapReceipt: $0) })
     }
 
-    if scope.includesFollows {
-      let publicKey = scope.publicKey
-      var descriptor = FetchDescriptor<RFollowNotification>(
-        predicate: #Predicate {
-          $0.createdAt <= cutoff && $0.targetPublicKey == publicKey
-        },
-        sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
-      )
-      descriptor.fetchLimit = fetchLimit
-      let notifications = (try? context.fetch(descriptor)) ?? []
-      let followerState = currentFollowerState(in: context, publicKey: publicKey)
-      let currentNotifications = notifications.filter { notification in
-        guard let followerState else { return true }
-        return followerState.publicKeys.contains(notification.followerPublicKey)
-          || notification.createdAt > followerState.scannedAt
-      }
-
-      items.append(
-        contentsOf: currentNotifications.map {
-          ActivityItem(followNotification: $0)
-        }
-      )
-    }
-
     if scope.includesThreadActivity {
       // Replies and mentions are kept by the event store, which receives the
       // activity subscription's notes and comments tagged with the key.
@@ -453,30 +436,13 @@ private final class ActivityController: ObservableObject {
       )
     }
 
-    return ActivityItem.coalescingFollowRelationships(items)
+    return items
       .filter { !visibleIDs.contains($0.id) }
       .filter { $0.actorPublicKey != scope.publicKey }
       .filter { scope.matches($0, ownEventIDs: ownEventIDs) }
       .sorted(by: Self.sortNewestFirst)
       .prefix(limit)
       .map { $0 }
-  }
-
-  private func currentFollowerState(
-    in context: ModelContext,
-    publicKey: String
-  ) -> (publicKeys: Set<String>, scannedAt: Date)? {
-    let ownerPublicKey = publicKey
-    var descriptor = FetchDescriptor<RContactList>(
-      predicate: #Predicate { $0.publicKey == ownerPublicKey }
-    )
-    descriptor.fetchLimit = 1
-    guard let contactList = try? context.fetch(descriptor).first,
-      let scannedAt = contactList.followedByFullScanAt
-    else {
-      return nil
-    }
-    return (Set(contactList.effectiveFollowedByPublicKeys), scannedAt)
   }
 
   private func fetchOwnEventIDs() -> Set<String> {
@@ -521,12 +487,11 @@ private final class ActivityController: ObservableObject {
   }
 }
 
-private enum ActivityNotificationFilter: String, CaseIterable, Identifiable {
+enum ActivityNotificationFilter: String, CaseIterable, Identifiable {
   case all
   case reactions
   case zaps
   case conversations
-  case follows
 
   var id: String { rawValue }
 
@@ -536,17 +501,15 @@ private enum ActivityNotificationFilter: String, CaseIterable, Identifiable {
     case .reactions: return "Likes"
     case .zaps: return "Zaps"
     case .conversations: return "Replies"
-    case .follows: return "Follows"
     }
   }
 
   var activityKinds: Set<ActivityKind> {
     switch self {
-    case .all: return [.reaction, .zap, .follow, .reply, .mention]
+    case .all: return ActivityKind.notificationKinds
     case .reactions: return [.reaction]
     case .zaps: return [.zap]
     case .conversations: return [.reply, .mention]
-    case .follows: return [.follow]
     }
   }
 }
@@ -557,30 +520,16 @@ private struct ActivityTimeSection: Identifiable {
   let items: [ActivityItem]
 
   static func sections(for items: [ActivityItem]) -> [ActivityTimeSection] {
-    let coalesced = ActivityItem.coalescingFollowRelationships(items)
-    let follows = coalesced
-      .filter { $0.kind == .follow }
-      .sorted {
-        let lhsLabel = $0.actorName.isEmpty ? $0.actorPublicKey : $0.actorName
-        let rhsLabel = $1.actorName.isEmpty ? $1.actorPublicKey : $1.actorName
-        let comparison = lhsLabel.localizedCaseInsensitiveCompare(rhsLabel)
-        if comparison == .orderedSame {
-          return $0.id < $1.id
-        }
-        return comparison == .orderedAscending
-      }
-    let timedItems = coalesced.filter { $0.kind != .follow }
     let now = Date()
     let calendar = Calendar.current
     let last7Days = calendar.date(byAdding: .day, value: -7, to: now) ?? now
     let last30Days = calendar.date(byAdding: .day, value: -30, to: now) ?? now
 
-    let recent = timedItems.filter { $0.createdAt >= last7Days }
-    let monthly = timedItems.filter { $0.createdAt < last7Days && $0.createdAt >= last30Days }
-    let earlier = timedItems.filter { $0.createdAt < last30Days }
+    let recent = items.filter { $0.createdAt >= last7Days }
+    let monthly = items.filter { $0.createdAt < last7Days && $0.createdAt >= last30Days }
+    let earlier = items.filter { $0.createdAt < last30Days }
 
     return [
-      ActivityTimeSection(id: "follows", title: "Follows You", items: follows),
       ActivityTimeSection(id: "7", title: "Last 7 Days", items: recent),
       ActivityTimeSection(id: "30", title: "Last 30 Days", items: monthly),
       ActivityTimeSection(id: "earlier", title: "Earlier", items: earlier),
@@ -617,7 +566,6 @@ private struct ActivityEmptyState: View {
     case .reactions: return "heart"
     case .zaps: return "bolt"
     case .conversations: return "bubble.left.and.bubble.right"
-    case .follows: return "person.2"
     }
   }
 
@@ -627,22 +575,19 @@ private struct ActivityEmptyState: View {
     case .reactions: return "No Likes"
     case .zaps: return "No Zaps"
     case .conversations: return "No Replies to You"
-    case .follows: return "No Follows"
     }
   }
 
   private var message: String {
     switch filter {
     case .all:
-      return "Likes, zaps, replies, mentions, and follows for the active key will appear here."
+      return "Likes, zaps, replies, and mentions for the active key will appear here."
     case .reactions:
       return "Likes on your posts will appear here."
     case .zaps:
       return "Zaps received by the active key will appear here."
     case .conversations:
       return "Replies to you and mentions of the active key will appear here. Your own replies live on your profile."
-    case .follows:
-      return "Accounts that currently follow the active key will appear here."
     }
   }
 }

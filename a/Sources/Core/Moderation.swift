@@ -33,6 +33,19 @@ struct ModerationSession: Decodable {
   let role: ModerationRole?
 }
 
+enum ModerationEvidenceLookup {
+  @MainActor
+  static func fetch(_ reference: NostrEventReference, from relays: [URL]) async -> Event? {
+    guard !Task.isCancelled, let filter = EmbeddedEventLookup.filterJSON(["ids": [reference.id], "limit": 1])
+    else { return nil }
+    let page = await EmbeddedEventLookup.query(
+      filterJSON: filter, relays: relays, stopsAtFirstEvent: true,
+      accepting: { EmbeddedEventLookup.matches($0, reference) }
+    )
+    return page.events.first
+  }
+}
+
 struct ModerationPolicy: Codable, Equatable {
   let schemaVersion: Int
   let revision: Int64

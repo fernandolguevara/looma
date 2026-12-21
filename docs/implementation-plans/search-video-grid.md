@@ -157,9 +157,12 @@ again for a while.
 - The last four reels are kept for the session (`VideoFeedStore`), so going
   back to one from a post finds it where it was.
 - Vertical paging (`ScrollView` with `.scrollTargetBehavior(.paging)`), one
-  video per page. The next bounded load starts as the end comes near and goes
-  on while loads add videos; the last video is simply the last page, with no
-  loader or end message after it.
+  video per page. The next bounded load starts as the end comes near. After the
+  last available video there is one full-size page shared by the loading and
+  end states. It shows a skeleton during a load and a short message when the
+  load ends without another video. If a new video arrives while that page is
+  visible, the reel selects the first arriving video. The skeleton and video
+  share the same avatar size, caption area and safe-area insets.
 - The next page's video is prepared while the current one plays
   (`EventVideoSessionStore.prepare`): one paused, muted player that buffers the
   first `preparedBufferDuration` seconds (4 s) and prerolls, so the swipe starts

@@ -15,6 +15,8 @@ enum SourceOutcome: String, Sendable, Codable, Equatable {
   case failed
   /// It had not finished when the watchdog fired.
   case timedOut
+  /// A recent failure put this route on a short retry pause.
+  case deferred
   /// Nobody needed the answer any more, so the request was stopped.
   case cancelled
 }

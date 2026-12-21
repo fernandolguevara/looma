@@ -2,6 +2,7 @@
 
 import SwiftData
 import SwiftUI
+import UIKit
 
 enum AppAccessState: Equatable {
   case onboarding(needsRelay: Bool, needsIdentity: Bool)
@@ -73,7 +74,12 @@ struct RootView: View {
   // MARK: - Properties
 
   @State private var regularSelection: SelectedView? = .home
+  @State private var selectedTab: PrimaryTab = .home
   @StateObject var navigation = AppNavigation()
+  @StateObject private var activityNavigation = AppNavigation()
+  @StateObject private var messagesNavigation = AppNavigation()
+  @StateObject private var profileNavigation = AppNavigation()
+  @StateObject private var searchNavigation = AppNavigation()
   @StateObject var coordinator: Coordinator = Coordinator()
   @StateObject var keyManager: KeyManager = KeyManager()
   @StateObject private var contentSafety: ContentSafetyStore
@@ -94,6 +100,8 @@ struct RootView: View {
   @State private var columnVisibility: NavigationSplitViewVisibility = .detailOnly
   @State private var isSidebarSheetPresented = false
   @StateObject private var compactSidebarNavigation = AppNavigation()
+  @State private var isNewPostSheetPresented = false
+  @State private var isComposerKeySetupPresented = false
   @State private var isLaunchCurtainPresented = true
   @State private var canStartInitialHomeLoad = false
   @State private var isInitialHomeContentReady = false
@@ -130,6 +138,11 @@ struct RootView: View {
     guard keyManager.selectedPrivateKeyHex != nil,
       moderation.publicKey == keyManager.selectedPublicKeyHex else { return nil }
     return moderation.accountNotice
+  }
+
+  private var postDeletionRetryAuthor: String? {
+    guard scenePhase == .active, networkPathMonitor.isConnected, nostrData.isNetworkEnabled else { return nil }
+    return keyManager.selectedPublicKeyHex
   }
 
   var body: some View {
@@ -197,6 +210,9 @@ struct RootView: View {
     .environmentObject(directMessageOutbox)
     .onAppear {
       keyManager.loadKeys()
+      profileNavigation.rootProfilePublicKey = keyManager.selectedPublicKeyHex
+      coordinator.activate(publicKey: keyManager.selectedPublicKeyHex)
+      EventVideoPlaybackCenter.shared.setAutoplay(coordinator.autoplayVideos)
       activateSelectedIdentityRelays()
       directMessageOutbox.recoverInterruptedSends()
       moderation.restorePolicy(into: contentSafety)
@@ -241,6 +257,9 @@ struct RootView: View {
       if !isPresented { openPendingExternalRoute() }
     }
     .onChange(of: keyManager.selectedKey) { _, _ in
+      profileNavigation.rootProfilePublicKey = keyManager.selectedPublicKeyHex
+      coordinator.activate(publicKey: keyManager.selectedPublicKeyHex)
+      EventVideoPlaybackCenter.shared.setAutoplay(coordinator.autoplayVideos)
       activateSelectedIdentityRelays()
       moderation.activate(publicKey: keyManager.selectedPublicKeyHex)
       activateContentSafety()
@@ -292,6 +311,10 @@ struct RootView: View {
         await nostrData.backfillOwnReactionsIfNeeded(publicKeys: keyManager.storedPublicKeyHexes)
       }
     }
+    .task(id: postDeletionRetryAuthor) {
+      guard let author = postDeletionRetryAuthor else { return }
+      await PostDeletionPublisher.sendPending(author: author)
+    }
     .onChange(of: storedRelays.activeRelayAddresses) { _, _ in
       activateMessagingInbox(forceRefresh: true)
     }
@@ -308,6 +331,7 @@ struct RootView: View {
         activateForegroundActivityNotifications()
         activateMessagingInbox()
       case .background:
+        keyManager.clearAuthorizedAccess(for: .openMessages)
         messagingInboxCoordinator.suspend()
         ProfileAccessTracker.shared.persist()
         let identityPublicKeys = Set(
@@ -320,6 +344,16 @@ struct RootView: View {
         break
       @unknown default:
         break
+      }
+    }
+    .onChange(of: selectedTab) { previousTab, newTab in
+      if !appAccessState.allowsPrimaryChrome, newTab != .home {
+        selectedTab = .home
+        return
+      }
+      if previousTab == .messages, newTab != .messages {
+        keyManager.clearAuthorizedAccess(for: .openMessages)
+        messagesNavigation.resetMessagingAccessScope()
       }
     }
     .sheet(isPresented: $isSidebarSheetPresented) {
@@ -346,9 +380,30 @@ struct RootView: View {
       .environmentObject(messagingInboxCoordinator)
       .environmentObject(directMessageOutbox)
       .preferredColorScheme(coordinator.preferredColorScheme)
+      .tint(coordinator.accentColorSwitcher)
       .overlay {
         EphemeralNotificationView()
       }
+    }
+    .sheet(isPresented: $isNewPostSheetPresented) {
+      NewEventView(focusesOnOpen: true)
+        .environmentObject(coordinator)
+        .environmentObject(keyManager)
+        .environmentObject(nostrData)
+        .environmentObject(contentSafety)
+        .preferredColorScheme(coordinator.preferredColorScheme)
+        .tint(coordinator.accentColorSwitcher)
+        .overlay {
+          EphemeralNotificationView()
+        }
+    }
+    .sheet(isPresented: $isComposerKeySetupPresented) {
+      NavigationStack {
+        KeyGen(initialMode: keyManager.keyCreationModeForSigning)
+          .environmentObject(keyManager)
+      }
+      .preferredColorScheme(coordinator.preferredColorScheme)
+      .tint(coordinator.accentColorSwitcher)
     }
     .fullScreenCover(item: $mediaPresenter.item) { mediaItem in
       EventFullscreenMediaViewer(
@@ -358,6 +413,12 @@ struct RootView: View {
     }
     .environmentObject(mediaPresenter)
     .environmentObject(moderation)
+    .modifier(
+      AccountPreferencesSyncModifier(
+        coordinator: coordinator,
+        foregroundActivityNotifications: foregroundActivityNotifications
+      )
+    )
     .preferredColorScheme(coordinator.preferredColorScheme)
     .tint(coordinator.accentColorSwitcher)/// Sets the tint or accent color of the entire app
     .accentColor(coordinator.accentColorSwitcher)
@@ -368,17 +429,28 @@ struct RootView: View {
 }
 
 enum SelectedView: String, Codable, Hashable {
-  case home, notifications, keyManager, relays, settings
+  case home, notifications, messages, profile, search, keyManager, relays, settings
   var title: String {
-    rawValue.capitalized
+    switch self {
+    case .notifications:
+      return "Activity"
+    case .keyManager:
+      return "Keys"
+    default:
+      return rawValue.capitalized
+    }
   }
 
   var compactRoute: AppNavigation.Route? {
     switch self {
-    case .home:
+    case .home, .profile:
       return nil
     case .notifications:
       return .notifications
+    case .messages:
+      return .messages
+    case .search:
+      return .search
     case .keyManager:
       return .keyManager
     case .relays:
@@ -394,7 +466,7 @@ extension RootView {
   @ViewBuilder
   var appShell: some View {
     if usesCompactSidebarSheet {
-      homeNavigationContent
+      compactTabShell
     } else {
       NavigationSplitView(columnVisibility: $columnVisibility) {
         sidebarContent
@@ -403,6 +475,75 @@ extension RootView {
         detailContent
       }
     }
+  }
+
+  private var compactTabShell: some View {
+    TabView(selection: $selectedTab) {
+      Tab(value: PrimaryTab.home) {
+        AppNavigationContainer(navigation: navigation) {
+          homeScreen
+        }
+      } label: {
+        tabLabel("Home", systemImage: "house", tab: .home)
+      }
+
+      Tab(value: PrimaryTab.notifications) {
+        AppNavigationContainer(navigation: activityNavigation) {
+          NotificationsView(
+            onMenuTap: showSidebar,
+            onNewPostTap: openNewPost
+          )
+        }
+      } label: {
+        tabLabel("Activity", systemImage: "heart", tab: .notifications)
+      }
+
+      Tab(value: PrimaryTab.messages) {
+        AppNavigationContainer(navigation: messagesNavigation) {
+          SigningActionAccessGate(
+            action: .openMessages,
+            scope: messagesNavigation.messagingAccessScope,
+            isActive: selectedTab == .messages,
+            title: "Unlock Messages",
+            message: "Authenticate to open messages for this account.",
+            navigationTitle: "Messages"
+          ) {
+            MessagesView(onMenuTap: showSidebar)
+          }
+        }
+      } label: {
+        tabLabel("Messages", systemImage: "message", tab: .messages)
+      }
+
+      Tab(value: PrimaryTab.profile) {
+        AppNavigationContainer(navigation: profileNavigation) {
+          profileTabRoot
+        }
+      } label: {
+        tabLabel("Profile", systemImage: "person", tab: .profile)
+      }
+
+      Tab(value: PrimaryTab.search, role: .search) {
+        AppNavigationContainer(navigation: searchNavigation) {
+          SearchView(
+            onMenuTap: showSidebar,
+            onNewPostTap: openNewPost
+          )
+        }
+      } label: {
+        tabLabel("Search", systemImage: "magnifyingglass", tab: .search)
+      }
+    }
+    .tint(.primary)
+    .tabBarMinimizeBehavior(.onScrollDown)
+  }
+
+  private func tabLabel(_ title: String, systemImage: String, tab: PrimaryTab) -> some View {
+    PrimaryTabLabel(
+      title: title,
+      systemImage: systemImage,
+      isSelected: selectedTab == tab
+    )
   }
 
   var sidebarContent: some View {
@@ -427,6 +568,9 @@ extension RootView {
       Section(header: Text("Access")) {
         navigationLink(to: .home)
         navigationLink(to: .notifications)
+        navigationLink(to: .messages)
+        navigationLink(to: .profile)
+        navigationLink(to: .search)
         navigationLink(to: .relays)
       }
       Section(header: Text("More")) {
@@ -458,8 +602,6 @@ extension RootView {
       }
 
       Section(header: Text("Access")) {
-        sheetButton(to: .home)
-        sheetButton(to: .notifications)
         sheetButton(to: .relays)
       }
       Section(header: Text("More")) {
@@ -505,8 +647,8 @@ extension RootView {
         }
 
         keyManager.selectKey(key)
-        navigation.popToRoot(reason: "sidebar-key-selected")
-        compactSidebarNavigation.popToRoot(reason: "sidebar-key-selected")
+        popAllNavigationStacks(reason: "sidebar-key-selected")
+        selectedTab = .home
         regularSelection = .home
         closeSidebar()
       }
@@ -557,7 +699,13 @@ extension RootView {
     case .home:
       return ("Home", Image(systemName: "house"))
     case .notifications:
-      return ("Notifications", Image(systemName: "bell"))
+      return ("Activity", Image(systemName: "heart"))
+    case .messages:
+      return ("Messages", Image(systemName: "message"))
+    case .profile:
+      return ("Profile", Image(systemName: "person"))
+    case .search:
+      return ("Search", Image(systemName: "magnifyingglass"))
     case .keyManager:
       return ("Keys", Image(systemName: "key"))
     case .relays:
@@ -716,7 +864,41 @@ extension RootView {
       homeNavigationContent
     case .notifications:
       appNavigationStack {
-        NotificationsView()
+        NotificationsView(onNewPostTap: openNewPost)
+      }
+    case .messages:
+      appNavigationStack {
+        SigningActionAccessGate(
+          action: .openMessages,
+          scope: navigation.messagingAccessScope,
+          isActive: regularSelection == .messages,
+          title: "Unlock Messages",
+          message: "Authenticate to open messages for this account.",
+          navigationTitle: "Messages"
+        ) {
+          MessagesView()
+        }
+      }
+    case .profile:
+      appNavigationStack {
+        if let publicKey = keyManager.selectedPublicKeyHex {
+          ProfileDetailView(
+            publicKey: publicKey,
+            isTabRoot: true,
+            onNewPostTap: openNewPost
+          )
+          .id(publicKey)
+        } else {
+          ContentUnavailableView(
+            "Select a Key",
+            systemImage: "person.crop.circle",
+            description: Text("Select or create an identity to view your profile.")
+          )
+        }
+      }
+    case .search:
+      appNavigationStack {
+        SearchView(onNewPostTap: openNewPost)
       }
     case .keyManager:
       appNavigationStack {
@@ -737,20 +919,64 @@ extension RootView {
 
   var homeNavigationContent: some View {
     appNavigationStack {
-      HomeView(
-        accessState: appAccessState,
-        isLaunchComplete: !isLaunchCurtainPresented,
-        canStartInitialLoad: canStartInitialHomeLoad,
-        onInitialContentReady: {
-          isInitialHomeContentReady = true
-        },
-        onMenuTap: showSidebar,
-        onMessagesTap: { navigation.push(.messages) },
-        onNotificationsTap: { navigation.push(.notifications) },
-        onRelaysTap: { navigation.push(.relays) },
-        onWelcomeCompleted: returnHomeAfterWelcome
-      )
+      homeScreen
     }
+  }
+
+  private var homeScreen: some View {
+    HomeView(
+      accessState: appAccessState,
+      isLaunchComplete: !isLaunchCurtainPresented,
+      canStartInitialLoad: canStartInitialHomeLoad,
+      isSelectedTab: !usesCompactSidebarSheet || selectedTab == .home,
+      onInitialContentReady: {
+        isInitialHomeContentReady = true
+      },
+      onMenuTap: usesCompactSidebarSheet ? showSidebar : nil,
+      onNewPostTap: openNewPost,
+      onSearchTap: {
+        if usesCompactSidebarSheet {
+          selectedTab = .search
+        } else {
+          regularSelection = .search
+        }
+      },
+      onRelaysTap: { activeTabNavigation.push(.relays) },
+      onWelcomeCompleted: returnHomeAfterWelcome
+    )
+  }
+
+  @ViewBuilder
+  private var profileTabRoot: some View {
+    if let publicKey = keyManager.selectedPublicKeyHex {
+      ProfileDetailView(
+        publicKey: publicKey,
+        isTabRoot: true,
+        onMenuTap: showSidebar,
+        onNewPostTap: openNewPost
+      )
+      .id(publicKey)
+    } else {
+      ContentUnavailableView(
+        "Select a Key",
+        systemImage: "person.crop.circle",
+        description: Text("Select or create an identity to view your profile.")
+      )
+      .primaryRootChromeToolbar(onMenuTap: showSidebar, onNewPostTap: nil)
+    }
+  }
+
+  private func openNewPost() {
+    guard appAccessState.allowsPrimaryChrome else { return }
+
+    guard keyManager.selectedPrivateKeyHex != nil else {
+      keyManager.requestSigningKey {
+        isComposerKeySetupPresented = true
+      }
+      return
+    }
+
+    isNewPostSheetPresented = true
   }
 
   func showSidebar() {
@@ -767,8 +993,8 @@ extension RootView {
   }
 
   private func returnHomeAfterWelcome() {
-    navigation.popToRoot(reason: "welcome-completed")
-    compactSidebarNavigation.popToRoot(reason: "welcome-completed")
+    popAllNavigationStacks(reason: "welcome-completed")
+    selectedTab = .home
     regularSelection = .home
     closeSidebar()
   }
@@ -779,8 +1005,16 @@ extension RootView {
   }
 
   func activateForegroundActivityNotifications() {
+    syncForegroundNotificationPreferences()
     foregroundActivityNotifications.activate(
       publicKey: keyManager.publicKeyHex(for: keyManager.selectedKey)
+    )
+  }
+
+  func syncForegroundNotificationPreferences() {
+    foregroundActivityNotifications.setPreferences(
+      allowedKinds: coordinator.selectedNotificationScope.allowedActivityKinds,
+      playsSound: coordinator.playNotificationSounds
     )
   }
 
@@ -904,7 +1138,7 @@ extension RootView {
     }
 
     if usesCompactSidebarSheet {
-      navigation.push(route)
+      activeTabNavigation.push(route)
       closeSidebar()
       return
     }
@@ -924,7 +1158,10 @@ extension RootView {
       let route = pendingExternalRoute else { return }
     pendingExternalRoute = nil
     pendingActivityRoute = nil
-    if regularSelection != .home {
+    if usesCompactSidebarSheet {
+      selectedTab = .home
+      navigation.path = [route]
+    } else if regularSelection != .home {
       pendingActivityRoute = route
       regularSelection = .home
     } else {
@@ -937,7 +1174,32 @@ extension RootView {
     guard moderation.publicKey == keyManager.selectedPublicKeyHex,
       moderation.accountStatus?.restrictions.contains(where: { $0.notificationID == notice.id }) == true else { return }
     moderation.acknowledgeNotice(notice.id)
-    navigation.push(notice.route)
+    activeTabNavigation.push(notice.route)
+  }
+
+  private var activeTabNavigation: AppNavigation {
+    guard usesCompactSidebarSheet else { return navigation }
+    switch selectedTab {
+    case .home:
+      return navigation
+    case .notifications:
+      return activityNavigation
+    case .messages:
+      return messagesNavigation
+    case .profile:
+      return profileNavigation
+    case .search:
+      return searchNavigation
+    }
+  }
+
+  private func popAllNavigationStacks(reason: String) {
+    navigation.popToRoot(reason: reason)
+    activityNavigation.popToRoot(reason: reason)
+    messagesNavigation.popToRoot(reason: reason)
+    profileNavigation.popToRoot(reason: reason)
+    searchNavigation.popToRoot(reason: reason)
+    compactSidebarNavigation.popToRoot(reason: reason)
   }
 
   private var usesCompactSidebarSheet: Bool {
@@ -965,8 +1227,8 @@ extension RootView {
       print("[Access] return-to-setup reason=\(reason) state=\(appAccessState.debugName)")
     #endif
 
-    navigation.popToRoot(reason: reason)
-    compactSidebarNavigation.popToRoot(reason: reason)
+    popAllNavigationStacks(reason: reason)
+    selectedTab = .home
     if regularSelection != .home {
       regularSelection = .home
     }
@@ -976,12 +1238,70 @@ extension RootView {
   func appNavigationStack<Content: View>(
     @ViewBuilder content: () -> Content
   ) -> some View {
+    AppNavigationContainer(navigation: navigation, content: content)
+  }
+}
+
+private struct AppNavigationContainer<Content: View>: View {
+  @EnvironmentObject private var coordinator: Coordinator
+  @ObservedObject var navigation: AppNavigation
+  let content: Content
+
+  init(
+    navigation: AppNavigation,
+    @ViewBuilder content: () -> Content
+  ) {
+    self.navigation = navigation
+    self.content = content()
+  }
+
+  var body: some View {
     NavigationStack(path: $navigation.path) {
-      content()
+      content
         .navigationDestination(for: AppNavigation.Route.self) { route in
           AppRouteDestination(route: route)
         }
     }
+    .tint(coordinator.accentColorSwitcher)
+    .environmentObject(navigation)
+  }
+}
+
+/// Renders filled tab bar icons using `.primary` when selected and `.secondary` when unselected.
+/// UIKit `.alwaysOriginal` tinting is isolated here for unselected items because iOS 26's
+/// Liquid Glass tab bar overrides template `.foregroundStyle` and `unselectedItemTintColor`.
+struct PrimaryTabLabel: View {
+  @Environment(\.colorScheme) private var colorScheme
+  let title: String
+  let systemImage: String
+  let isSelected: Bool
+
+  static func unselectedSymbolImage(systemImage: String, colorScheme: ColorScheme) -> UIImage? {
+    let base = UIImage(systemName: "\(systemImage).fill") ?? UIImage(systemName: systemImage)
+    guard let base else { return nil }
+    let traits = UITraitCollection(userInterfaceStyle: colorScheme == .dark ? .dark : .light)
+    let color = UIColor.secondaryLabel.resolvedColor(with: traits)
+    return base.withTintColor(color, renderingMode: .alwaysOriginal)
+  }
+
+  var body: some View {
+    Label {
+      Text(title)
+    } icon: {
+      if isSelected {
+        Image(systemName: systemImage)
+          .environment(\.symbolVariants, .fill)
+      } else if let unselectedImage = Self.unselectedSymbolImage(
+        systemImage: systemImage,
+        colorScheme: colorScheme
+      ) {
+        Image(uiImage: unselectedImage)
+      } else {
+        Image(systemName: systemImage)
+          .environment(\.symbolVariants, .fill)
+      }
+    }
+    .labelStyle(.iconOnly)
   }
 }
 
@@ -989,6 +1309,7 @@ extension RootView {
 struct AppRouteDestination: View {
   @EnvironmentObject private var keyManager: KeyManager
   @EnvironmentObject private var moderation: ModerationStore
+  @EnvironmentObject private var navigation: AppNavigation
   let route: AppNavigation.Route
 
   var body: some View {
@@ -1015,14 +1336,28 @@ struct AppRouteDestination: View {
           description: Text("This account is read-only and cannot edit its profile.")
         )
       }
-    case .chat(let publicKey):
-      ChatView(publicKey: publicKey)
+    case .messages, .newChat, .chat:
+      SigningActionAccessGate(
+        action: .openMessages,
+        scope: navigation.messagingAccessScope,
+        title: "Unlock Messages",
+        message: "Authenticate to open messages for this account.",
+        navigationTitle: "Messages"
+      ) {
+        switch route {
+        case .chat(let publicKey): ChatView(publicKey: publicKey)
+        case .newChat: NewChat()
+        default: MessagesView()
+        }
+      }
     case .event(let reference):
-      ThreadView(target: reference.threadTarget)
+      if reference.isRepost {
+        RepostDetailView(reference: reference)
+      } else {
+        ThreadView(target: reference.threadTarget)
+      }
     case .thread(let target):
       ThreadView(target: target)
-    case .messages:
-      MessagesView()
     case .notifications:
       NotificationsView()
     case .keyManager:
@@ -1041,6 +1376,8 @@ struct AppRouteDestination: View {
       }
     case .settings:
       SettingsView()
+    case .accountSettings:
+      AccountSettingsView()
     case .signingActionSettings:
       SigningActionSettingsGate()
     case .mediaUpload:
@@ -1076,6 +1413,31 @@ struct AppRouteDestination: View {
     case .legal(let document):
       LegalDocumentView(document: document)
     }
+  }
+}
+
+private struct AccountPreferencesSyncModifier: ViewModifier {
+  @ObservedObject var coordinator: Coordinator
+  let foregroundActivityNotifications: ForegroundActivityNotificationCenter
+
+  func body(content: Content) -> some View {
+    content
+      .onChange(of: coordinator.autoplayVideos) { _, isEnabled in
+        EventVideoPlaybackCenter.shared.setAutoplay(isEnabled)
+      }
+      .onChange(of: coordinator.notifyMeAbout) { _, _ in
+        syncNotifications()
+      }
+      .onChange(of: coordinator.playNotificationSounds) { _, _ in
+        syncNotifications()
+      }
+  }
+
+  private func syncNotifications() {
+    foregroundActivityNotifications.setPreferences(
+      allowedKinds: coordinator.selectedNotificationScope.allowedActivityKinds,
+      playsSound: coordinator.playNotificationSounds
+    )
   }
 }
 

@@ -333,6 +333,22 @@ test("mismatched evidence and unavailable policy signer cannot produce sanctions
   assert.equal(f.database.sql.prepare("SELECT count(*) AS n FROM moderation_decisions").get().n, 0);
 });
 
+test("the owner can resolve a post-only restriction without signed evidence", async () => {
+  const f = fixture();
+  await f.request("reports", f.reporter, "POST", { report: f.report });
+  const path = `admin/reports/${f.report.id}`;
+  const before = await (await f.request(path)).json();
+  assert.equal(before.canRestrictAuthor, false);
+  assert.equal((await f.request(`${path}/decision`, f.owner, "POST", {
+    action: "block", scope: "target", reason: "Violation confirmed", reportVersion: before.report.moderation_version,
+  })).status, 200);
+  const after = await (await f.request(path)).json();
+  assert.equal(after.report.status, "resolved");
+  const policy = JSON.parse((await (await f.request("policy")).json()).content);
+  assert.deepEqual(policy.hiddenEventIDs, [f.evidence.id]);
+  assert.deepEqual(policy.blockedPublicKeys, []);
+});
+
 test("combined event and author sanctions require verified evidence and lift together", async () => {
   const f = fixture();
   await f.request("reports", f.reporter, "POST", { report: f.report });

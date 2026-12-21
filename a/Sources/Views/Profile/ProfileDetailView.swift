@@ -19,6 +19,9 @@ struct ProfileDetailView: View {
 
   // SWIFT DATA OBJECTS
   let publicKey: String
+  var isTabRoot: Bool = false
+  var onMenuTap: (() -> Void)? = nil
+  var onNewPostTap: (() -> Void)? = nil
   @Query var userProfiles: [RUserProfile]
   /// The viewed profile's own follow list only, never every stored list.
   @Query private var profileContactLists: [RContactList]
@@ -50,13 +53,24 @@ struct ProfileDetailView: View {
   @State private var pendingFollowedByProfile: String?
   @State private var followedByRefreshToken = 0
   @State private var profileObserverID: UUID?
+  @State private var loadedBanner: (url: URL, image: UIImage)?
+  @State private var avatarRetry = 0
+  @State private var bannerRetry = 0
   @StateObject private var profileFeedController = HomeFeedController()
   @StateObject private var supplementStore = FeedEventSupplementStore()
   @StateObject private var eventPresenter = FeedEventPresenter()
   @StateObject private var pullRefresh = FeedPullRefresh()
 
-  init(publicKey: String) {
+  init(
+    publicKey: String,
+    isTabRoot: Bool = false,
+    onMenuTap: (() -> Void)? = nil,
+    onNewPostTap: (() -> Void)? = nil
+  ) {
     self.publicKey = publicKey
+    self.isTabRoot = isTabRoot
+    self.onMenuTap = onMenuTap
+    self.onNewPostTap = onNewPostTap
 
     let profilePublicKey = publicKey
     var profileDescriptor = FetchDescriptor<RUserProfile>(
@@ -106,6 +120,24 @@ struct ProfileDetailView: View {
     currentUserPublicKey == publicKey
   }
 
+  private var showsPrincipalAvatar: Bool {
+    Self.showsPrincipalAvatar(
+      isTabRoot: isTabRoot,
+      hasMenuAction: onMenuTap != nil,
+      isCurrentUser: isCurrentUserProfile
+    )
+  }
+
+  /// Avoids duplicating the leading account avatar when the Profile tab
+  /// already shows it in `.topBarLeading`.
+  static func showsPrincipalAvatar(
+    isTabRoot: Bool,
+    hasMenuAction: Bool,
+    isCurrentUser: Bool
+  ) -> Bool {
+    !(isTabRoot && hasMenuAction && isCurrentUser)
+  }
+
   var isFollowing: Bool {
     if let followStateOverride {
       return followStateOverride
@@ -123,12 +155,7 @@ struct ProfileDetailView: View {
   // EVENTS OF USER
   var textNotes: [FeedItem] {
     profileFeedController.visibleItems.filter { item in
-      selectedFeedFilter.matches(item)
-        && !contentSafety.shouldHide(
-          eventID: item.eventId,
-          authorPublicKey: item.pubkey,
-          actorPublicKey: item.repost?.publicKey
-        )
+      selectedFeedFilter.matches(item) && !contentSafety.shouldHide(feedItem: item)
     }
   }
 
@@ -148,6 +175,7 @@ struct ProfileDetailView: View {
     let avatarUrl = userProfile.avatarUrl
     let username = profileDisplayTitle
     let pubkey = publicKey
+    let bannerURL = isProfileBlocked ? nil : userProfile.bannerUrl
 
     Group {
       if isProfileBlocked {
@@ -157,6 +185,12 @@ struct ProfileDetailView: View {
       }
     }
     .feedEventPresentations(eventPresenter)
+    .task(id: ProfileBannerRequest(url: bannerURL, retry: bannerRetry)) {
+      guard let bannerURL, let image = await ProfileBannerImage.load(for: bannerURL),
+        !Task.isCancelled
+      else { return }
+      loadedBanner = (bannerURL, image)
+    }
 
     .observingFollowing(of: currentUserPublicKey, into: $viewerFollowing)
 
@@ -168,6 +202,9 @@ struct ProfileDetailView: View {
       )
       profileFeedController.setViewportActive(true)
       supplementStore.configure(modelContainer: nostrData.modelContainer, nostrData: nostrData)
+      profileFeedController.setDisplayedItemFilter { [contentSafety] item in
+        selectedFeedFilter.matches(item) && !contentSafety.shouldHide(feedItem: item)
+      }
       profileFeedController.setScope(
         .profile(pubkey: publicKey),
         bootstrapImmediately: false
@@ -197,7 +234,10 @@ struct ProfileDetailView: View {
     .onChange(of: currentUserPublicKey) { _, publicKey in
       supplementStore.updateSelectionPublicKey(publicKey)
     }
-    .onChange(of: selectedFeedFilter) { _, _ in
+    .onChange(of: selectedFeedFilter) { _, newFilter in
+      profileFeedController.setDisplayedItemFilter { [contentSafety] item in
+        newFilter.matches(item) && !contentSafety.shouldHide(feedItem: item)
+      }
       if textNotes.isEmpty {
         loadOlderProfilePosts()
       }
@@ -214,6 +254,13 @@ struct ProfileDetailView: View {
       if profileObserverID == nil {
         profileObserverID = nostrData.observePersistedProfiles {
           Task { @MainActor in
+            let needsPreviewMetadata =
+              (followedBySummary?.people.count ?? 0)
+              < min(followedByKeys.count, ProfileFollowedBySummary.maxPreviewAvatars)
+              || followedBySummary?.people.contains(where: {
+                !$0.hasDisplayMetadata || $0.avatarURL == nil
+              }) == true
+            guard needsPreviewMetadata else { return }
             followedByRefreshToken += 1
           }
         }
@@ -306,11 +353,20 @@ struct ProfileDetailView: View {
     .toolbar {
       //UserProfileNavigationTitle(userProfile: userProfile)
 
+      if isTabRoot, let onMenuTap {
+        ToolbarItem(placement: .topBarLeading) {
+          AccountMenuToolbarButton(action: onMenuTap)
+        }
+        .sharedBackgroundVisibility(.hidden)
+      }
+
       ToolbarItem(placement: .principal) {
         HStack {
-          // AVATAR
-          AvatarView(publicKey: pubkey, url: avatarUrl, size: 32)
-          VStack(alignment: .leading) {
+          if showsPrincipalAvatar {
+            // AVATAR
+            AvatarView(publicKey: pubkey, url: avatarUrl, size: 32)
+          }
+          VStack(alignment: showsPrincipalAvatar ? .leading : .center) {
             // USERNAME
             HStack(spacing: 2) {
               Text(username)
@@ -396,6 +452,12 @@ struct ProfileDetailView: View {
         .disabled(isPublishingModeration)
         .accessibilityLabel("More")
       }
+
+      if isTabRoot, let onNewPostTap {
+        ToolbarItem(placement: .topBarTrailing) {
+          NewPostToolbarButton(action: onNewPostTap)
+        }
+      }
     }
   }
 
@@ -408,7 +470,7 @@ struct ProfileDetailView: View {
       Button("Unblock") {
         unblockProfile()
       }
-      .buttonStyle(.borderedProminent)
+      .buttonStyle(.inlineAction)
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
   }
@@ -431,14 +493,15 @@ struct ProfileDetailView: View {
         filter: selectedFeedFilter,
         isEmpty: textNotes.isEmpty
       ),
-      rowSpacing: 20,
+      rowSpacing: 16,
       contentInsets: NSDirectionalEdgeInsets(top: 0, leading: 0, bottom: 16, trailing: 0),
       headerContent: { state in
         VStack(spacing: 0) {
           profileHeader(
             username: state.username,
             avatarUrl: state.avatarURL,
-            bannerUrl: state.bannerURL,
+            avatarRetry: state.avatarRetry,
+            bannerImage: state.bannerImage,
             followedBy: state.followedBy,
             publicKey: publicKey
           )
@@ -451,7 +514,7 @@ struct ProfileDetailView: View {
         .feedCellEnvironment(cellEnvironment)
       },
       rowContent: { row in
-        VStack(spacing: 20) {
+        VStack(spacing: 16) {
           FeedEventView(feedItem: row.item, supplement: row.supplement)
             .equatable()
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -464,13 +527,13 @@ struct ProfileDetailView: View {
         olderProfileFeedLoader(state)
           .feedCellEnvironment(cellEnvironment)
       },
-      onNearEnd: loadOlderProfilePosts,
+      onNearEnd: { loadOlderProfilePosts(automatically: true) },
       onScrollOffsetChange: { offset in
         updatePrincipalOpacity(offset: -offset)
       },
       onPull: pullRefresh.updatePull,
       onDragEnded: {
-        if pullRefresh.dragEnded() {
+        if pullRefresh.dragEnded() == .refresh {
           refreshProfile()
         }
       },
@@ -548,7 +611,7 @@ struct ProfileDetailView: View {
       externalRelayApprovalPublicKey = keyManager.selectedPublicKeyHex
       externalRelayAccess = .allowed
       profileFeedController.setAllowsExternalRelayReads(true)
-      await profileFeedController.refreshScopedLatest()
+      await profileFeedController.refreshProfilePosts()
       refreshFeedSupplements()
       await ProfileMetadataHydrator.shared.hydrate(
         publicKeys: [publicKey],
@@ -563,24 +626,37 @@ struct ProfileDetailView: View {
   /// waiting for the weekly scan.
   private func refreshProfile() {
     pullRefresh.refresh {
+      if userProfile.avatarUrl != nil { avatarRetry += 1 }
+      if let bannerURL = userProfile.bannerUrl {
+        ProfileBannerImage.clearFailure(for: bannerURL)
+        bannerRetry += 1
+      }
       refreshDisplayedProfileMetadata()
+      async let refreshedPosts = profileFeedController.refreshProfilePosts()
+      nostrData.fetchContactList(forPublicKey: publicKey, force: true, rescanFollowers: true)
       await ProfileMetadataHydrator.shared.hydrate(
         publicKeys: [publicKey],
         nostrData: nostrData,
         force: true,
         asksAuthorWriteRelays: externalRelayReadsAllowed || isCurrentUserProfile
       )
-      nostrData.fetchContactList(forPublicKey: publicKey, force: true, rescanFollowers: true)
-      await profileFeedController.refreshScopedLatest()
+      _ = await refreshedPosts
       refreshFeedSupplements()
     }
+  }
+
+  private var displayedBanner: UIImage? {
+    guard let url = userProfile.bannerUrl else { return nil }
+    if let loadedBanner, loadedBanner.url == url { return loadedBanner.image }
+    return ProfileBannerImage.memoryCachedImage(for: url)
   }
 
   private var profileHeaderState: ProfileHeaderState {
     ProfileHeaderState(
       username: profileDisplayTitle,
       avatarURL: userProfile.avatarUrl,
-      bannerURL: userProfile.bannerUrl,
+      avatarRetry: avatarRetry,
+      bannerImage: displayedBanner,
       about: userProfile.about,
       nip05: userProfile.nip05,
       nip05VerificationStatus: userProfile.nip05VerificationStatusRaw,
@@ -635,14 +711,21 @@ struct ProfileDetailView: View {
         Button("Search Earlier") {
           loadOlderProfilePosts()
         }
-        .buttonStyle(.bordered)
+        .buttonStyle(.inlineAction)
       }
       .frame(maxWidth: .infinity)
       .padding(.vertical, 18)
-    case .available, .loading:
-      ProfileEventSkeletonBatch(count: 1)
-        .opacity(state.pageState == .loading ? 0.9 : 0.55)
-        .accessibilityHidden(state.pageState != .loading)
+    case .loading:
+      EventCardSkeleton(accessibilityLabel: "Loading older posts", fadesBottom: true)
+        .padding(.horizontal)
+        .opacity(0.9)
+    case .available, .continueManually, .retry:
+      Button(state.pageState == .retry ? "Retry Loading Earlier Posts" : "Search Earlier") {
+        loadOlderProfilePosts()
+      }
+      .buttonStyle(.inlineAction)
+      .frame(maxWidth: .infinity)
+      .padding(.vertical, 4)
     case .reachedEnd:
       Text(state.isEmpty ? state.filter.emptyMessage : state.filter.endMessage)
         .font(.footnote)
@@ -654,7 +737,7 @@ struct ProfileDetailView: View {
     }
   }
 
-  private func loadOlderProfilePosts() {
+  private func loadOlderProfilePosts(automatically: Bool = false) {
     guard isProfileVisible,
       profileFeedController.canLoadOlder,
       !profileFeedController.isLoadingOlder
@@ -662,7 +745,10 @@ struct ProfileDetailView: View {
       return
     }
 
-    profileFeedController.loadOlder(trigger: "profile-near-end")
+    profileFeedController.loadOlder(
+      trigger: automatically ? "profile-near-end" : "profile-footer",
+      automatically: automatically
+    )
   }
 
   @ViewBuilder
@@ -707,27 +793,26 @@ struct ProfileDetailView: View {
     )
   }
 
-  /// The banner runs edge to edge above the padded details. Only a profile
-  /// that published one gets it; the rest of the header is unchanged.
+  /// A decoded banner runs edge to edge above the padded details.
   @ViewBuilder
   private func profileHeader(
     username: String,
     avatarUrl: URL?,
-    bannerUrl: URL?,
+    avatarRetry: Int,
+    bannerImage: UIImage?,
     followedBy: ProfileFollowedBySummary?,
     publicKey: String
   ) -> some View {
     VStack(alignment: .leading, spacing: 0) {
-      if let bannerUrl {
-        // A new address is a new picture: start from its own state.
-        ProfileBannerView(url: bannerUrl)
-          .id(bannerUrl)
+      if let bannerImage {
+        ProfileBannerView(image: bannerImage)
       }
 
       profileHeaderDetails(
         username: username,
         avatarUrl: avatarUrl,
-        hasBanner: bannerUrl != nil,
+        avatarRetry: avatarRetry,
+        hasBanner: bannerImage != nil,
         followedBy: followedBy,
         publicKey: publicKey
       )
@@ -738,6 +823,7 @@ struct ProfileDetailView: View {
   private func profileHeaderDetails(
     username: String,
     avatarUrl: URL?,
+    avatarRetry: Int,
     hasBanner: Bool,
     followedBy: ProfileFollowedBySummary?,
     publicKey: String
@@ -756,6 +842,7 @@ struct ProfileDetailView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
 
         AvatarView(publicKey: publicKey, url: avatarUrl, size: 88)
+          .id(avatarRetry)
           .padding(.top, 2)
       }
 
@@ -818,8 +905,8 @@ struct ProfileDetailView: View {
     let isFollowersCountPartial = contactList?.isFollowersCountPartial ?? false
     // "N+" shimmers while the scan that is still finding followers runs; a
     // lower bound left without a scan (no network) stays still.
-    let isCountingFollowers = isFollowersCountPartial
-      && nostrData.followerScanActivity.isScanning(publicKey)
+    let isScanningFollowers = nostrData.followerScanActivity.isScanning(publicKey)
+    let isCountingFollowers = isFollowersCountPartial && isScanningFollowers
 
     HStack(spacing: 6) {
       Button {
@@ -828,10 +915,9 @@ struct ProfileDetailView: View {
         }
       } label: {
         if isFollowersLoading {
-          // The word shimmers while the count loads, in place of a spinner.
           Text("followers")
-            .skeletonShimmer()
-            .accessibilityLabel("Loading followers")
+            .skeletonShimmer(isActive: isScanningFollowers)
+            .accessibilityLabel(isScanningFollowers ? "Loading followers" : "Followers count unavailable")
         } else {
           // A scan still in progress only proves a lower bound, so the count
           // reads "87+" until it completes instead of looking final.
@@ -881,8 +967,9 @@ struct ProfileDetailView: View {
   private var followedByTaskID: String {
     let viewer = currentUserPublicKey ?? ""
     let followingCount = currentViewerFollowing?.publicKeySet.count ?? 0
-    let followerCount = contactList?.effectiveFollowedByPublicKeys.count ?? 0
-    return "\(publicKey)|\(viewer)|\(followingCount)|\(followerCount)|\(nostrData.localDataEpoch)|\(followedByRefreshToken)"
+    let isScanning = nostrData.followerScanActivity.isScanning(publicKey)
+    let followerSignature = isScanning ? -1 : (contactList?.effectiveFollowedByPublicKeys.count ?? 0)
+    return "\(publicKey)|\(viewer)|\(followingCount)|\(followerSignature)|\(nostrData.localDataEpoch)|\(followedByRefreshToken)"
   }
 
   @MainActor
@@ -1207,7 +1294,8 @@ struct ProfileDetailView: View {
 private struct ProfileHeaderState: Equatable {
   let username: String
   let avatarURL: URL?
-  let bannerURL: URL?
+  let avatarRetry: Int
+  let bannerImage: UIImage?
   let about: String
   let nip05: String
   let nip05VerificationStatus: String
@@ -1745,7 +1833,7 @@ private struct ProfilePublishedRelaysView: View {
         Button("Try Again") {
           Task { await refreshRelayList() }
         }
-        .buttonStyle(.borderedProminent)
+        .buttonStyle(.inlineAction)
       }
     } else {
       ContentUnavailableView {
@@ -1756,7 +1844,7 @@ private struct ProfilePublishedRelaysView: View {
         Button("Try Again") {
           Task { await refreshRelayList() }
         }
-        .buttonStyle(.borderedProminent)
+        .buttonStyle(.inlineAction)
       }
     }
   }
@@ -1859,60 +1947,14 @@ private struct ProfileActionButtonStyle: ButtonStyle {
   }
 }
 
-private struct ProfileEventSkeletonView: View {
-  var body: some View {
-    HStack(alignment: .top, spacing: 12) {
-      Circle()
-        .fill(SkeletonTone.strong)
-        .frame(width: 44, height: 44)
-
-      VStack(alignment: .leading, spacing: 10) {
-        HStack {
-          Capsule()
-            .fill(SkeletonTone.strong)
-            .frame(width: 132, height: 14)
-
-          Capsule()
-            .fill(SkeletonTone.soft)
-            .frame(width: 36, height: 12)
-
-          Spacer()
-        }
-
-        Capsule()
-          .fill(SkeletonTone.medium)
-          .frame(maxWidth: .infinity, minHeight: 13, maxHeight: 13)
-
-        Capsule()
-          .fill(SkeletonTone.soft)
-          .frame(maxWidth: 260, minHeight: 13, maxHeight: 13)
-      }
-    }
-    .skeletonShimmer()
-    .accessibilityElement(children: .ignore)
-    .accessibilityLabel("Loading")
-    .padding(.vertical, 2)
-  }
+private struct ProfileBannerRequest: Equatable {
+  let url: URL?
+  let retry: Int
 }
 
-private struct ProfileEventSkeletonBatch: View {
-  let count: Int
-
-  var body: some View {
-    ForEach(0..<count, id: \.self) { _ in
-      ProfileEventSkeletonView()
-        .padding(.horizontal)
-      Divider()
-        .frame(maxWidth: .infinity)
-    }
-  }
-}
-
-/// Sizing and decoding shared by every profile banner.
+/// Loading and sizing shared by profile banners.
 enum ProfileBannerImage {
-  /// A banner is a wide strip. Its frame is always 3:1, as on the large
-  /// networks, so the header has its final height before the file arrives and
-  /// the picture is cropped to fit instead of leaving bars.
+  /// The decoded picture is cropped to a 3:1 strip.
   static let aspectRatio: CGFloat = 3
 
   /// The banner spans the whole screen, so it is decoded for a full-width,
@@ -1926,51 +1968,78 @@ enum ProfileBannerImage {
       options: [.processor(processor)]
     )
   }
+
+  @MainActor
+  private final class Download {
+    var task: DownloadTask?
+  }
+
+  @MainActor
+  static func load(for url: URL, using manager: KingfisherManager = .shared) async -> UIImage? {
+    guard !hasFailedLoading(for: url) else { return nil }
+    let download = Download()
+    let result: Result<UIImage, KingfisherError>? = await withTaskCancellationHandler {
+      await withCheckedContinuation { continuation in
+        guard !Task.isCancelled else {
+          continuation.resume(returning: nil)
+          return
+        }
+        download.task = manager.retrieveImage(with: url, options: [.processor(processor)]) { result in
+          continuation.resume(returning: result.map(\.image))
+        }
+      }
+    } onCancel: {
+      Task { @MainActor in download.task?.cancel() }
+    }
+    guard !Task.isCancelled, let result else { return nil }
+    switch result {
+    case .success(let image):
+      clearFailure(for: url)
+      return image
+    case .failure(let error):
+      if !error.isTaskCancelled { markFailed(url) }
+      return nil
+    }
+  }
+
+  private static let failedURLsLock = NSLock()
+  private static var failedURLs = Set<URL>()
+
+  static func hasFailedLoading(for url: URL) -> Bool {
+    failedURLsLock.lock()
+    defer { failedURLsLock.unlock() }
+    return failedURLs.contains(url)
+  }
+
+  static func markFailed(_ url: URL) {
+    failedURLsLock.lock()
+    defer { failedURLsLock.unlock() }
+    if failedURLs.count >= 500 {
+      failedURLs.removeAll()
+    }
+    failedURLs.insert(url)
+  }
+
+  static func clearFailure(for url: URL) {
+    failedURLsLock.lock()
+    defer { failedURLsLock.unlock() }
+    failedURLs.remove(url)
+  }
 }
 
-/// The banner a profile publishes (kind 0 `banner`, NIP-24), shown above the
-/// header and clear of the avatar. Decorative, so VoiceOver skips it. The
-/// caller gives it an identity per address (`.id`), because its state belongs to
-/// one picture.
+/// The decoded kind 0 banner is decorative, so VoiceOver skips it.
 private struct ProfileBannerView: View {
-  let url: URL
-
-  // Chosen once per view identity, so leaving a profile and coming back draws a
-  // banner that is already in memory on the first frame instead of an empty one.
-  @State private var memoryImage: UIImage?
-  @State private var didLoad = false
-  @State private var didFail = false
-
-  init(url: URL) {
-    self.url = url
-    _memoryImage = State(initialValue: ProfileBannerImage.memoryCachedImage(for: url))
-  }
+  let image: UIImage
 
   var body: some View {
-    Rectangle()
-      .fill(SkeletonTone.soft)
-      .skeletonShimmer(isActive: memoryImage == nil && !didLoad && !didFail)
+    Color.clear
       .aspectRatio(ProfileBannerImage.aspectRatio, contentMode: .fit)
-      .overlay { banner }
+      .overlay {
+        Image(uiImage: image)
+          .resizable()
+          .scaledToFill()
+      }
       .clipped()
       .accessibilityHidden(true)
-  }
-
-  @ViewBuilder
-  private var banner: some View {
-    if let memoryImage {
-      Image(uiImage: memoryImage)
-        .resizable()
-        .coveringMediaFrame()
-    } else {
-      KFImage(url)
-        .setProcessor(ProfileBannerImage.processor)
-        .onSuccess { _ in didLoad = true }
-        .onFailure { _ in didFail = true }
-        .resizable()
-        .cancelOnDisappear(true)
-        .transition(.fade(duration: 0.16))
-        .coveringMediaFrame()
-    }
   }
 }

@@ -7,36 +7,132 @@ import UIKit
 
 class Coordinator: ObservableObject {
 
-  // MARK: - Properties
+  // MARK: - Account-Scoped Properties
 
-  @AppStorage("blurredImages") var blurredImages: Bool = true  //  TODO: Load images only when unblurred
-  @AppStorage("autoplayVideos") var autoplayVideos: Bool = true
-  @Published var hideGeneralContentWarnings: Bool {
+  @Published private(set) var activePublicKey: String?
+
+  @Published var blurredImages: Bool = true {
+    didSet { persist(blurredImages, forKey: Self.blurredImagesPreferenceKey) }
+  }
+  @Published var autoplayVideos: Bool = true {
+    didSet { persist(autoplayVideos, forKey: Self.autoplayVideosPreferenceKey) }
+  }
+  @Published var hideGeneralContentWarnings: Bool = true {
+    didSet { persist(hideGeneralContentWarnings, forKey: Self.contentWarningPreferenceKey) }
+  }
+  @Published var attachmentLoadingMode: Int = AttachmentLoadingMode.automatically.rawValue {
+    didSet { persist(attachmentLoadingMode, forKey: Self.attachmentLoadingModePreferenceKey) }
+  }
+  @Published var accentColor: Int = AccentColorOption.blue.rawValue {
     didSet {
-      defaults.set(hideGeneralContentWarnings, forKey: Self.contentWarningPreferenceKey)
+      persist(accentColor, forKey: Self.accentColorPreferenceKey)
+      guard !isReloadingAccountPreferences else { return }
+      applyAlertAccentColor()
     }
   }
-  @AppStorage("attachmentLoadingMode") var attachmentLoadingMode: Int = AttachmentLoadingMode.automatically.rawValue
+  /// Notification filter for in-app activity banners (`NotificationScope`).
+  @Published var notifyMeAbout: Int = NotificationScope.all.rawValue {
+    didSet { persist(notifyMeAbout, forKey: Self.notifyMeAboutPreferenceKey) }
+  }
+  @Published var playNotificationSounds: Bool = false {
+    didSet { persist(playNotificationSounds, forKey: Self.playNotificationSoundsPreferenceKey) }
+  }
+
+  // MARK: - Global Device Properties
+
   @AppStorage("themeMode") var themeMode: Int = 0
-  @AppStorage("systemTintColor") var accentColor: Int = AccentColorOption.blue.rawValue
   @AppStorage("saturationColor") var saturationColor: Double = 0.99
-  /// Works on main app saturation, focus mode should work on independent mode
-  @AppStorage("notifyMeAbout") var notifyMeAbout: Int = 0
   @AppStorage("selectedFontSize") var selectedFontSize: FontSize = .medium
 
+  private static let blurredImagesPreferenceKey = "blurredImages"
+  private static let autoplayVideosPreferenceKey = "autoplayVideos"
   private static let contentWarningPreferenceKey = "hideGeneralContentWarnings"
+  private static let attachmentLoadingModePreferenceKey = "attachmentLoadingMode"
+  private static let accentColorPreferenceKey = "systemTintColor"
+  private static let notifyMeAboutPreferenceKey = "notifyMeAbout"
+  private static let playNotificationSoundsPreferenceKey = "playNotificationSounds"
+  private static let accountSettingsPrefix = "account-settings.v1"
+
   private let defaults: UserDefaults
+  private var isReloadingAccountPreferences = false
 
   // MARK: - Coordinator Initializer
 
   init(defaults: UserDefaults = .standard) {
     self.defaults = defaults
-    self.hideGeneralContentWarnings = defaults.object(forKey: Self.contentWarningPreferenceKey) as? Bool ?? true
+    reloadAccountPreferences()
     /// Override UI Theme mode
     UIView.appearance(whenContainedInInstancesOf: [UIAlertController.self])
       .overrideUserInterfaceStyle = (themeModeSwitcherUI)
 
-    /// Override UI Accent Color
+    applyAlertAccentColor()
+  }
+
+  /// Switches the active account whose per-key preferences (`accentColor`,
+  /// `Media Safety`, `Sensitive Content`, `Notifications`) are exposed.
+  func activate(publicKey: String?) {
+    let normalized = Self.normalizedAccountKey(publicKey)
+    guard activePublicKey != normalized else { return }
+    activePublicKey = normalized
+    reloadAccountPreferences()
+    applyAlertAccentColor()
+  }
+
+  private func reloadAccountPreferences() {
+    isReloadingAccountPreferences = true
+    defer { isReloadingAccountPreferences = false }
+    blurredImages = readBool(Self.blurredImagesPreferenceKey, default: true)
+    autoplayVideos = readBool(Self.autoplayVideosPreferenceKey, default: true)
+    hideGeneralContentWarnings = readBool(Self.contentWarningPreferenceKey, default: true)
+    attachmentLoadingMode = readInt(
+      Self.attachmentLoadingModePreferenceKey,
+      default: AttachmentLoadingMode.automatically.rawValue
+    )
+    accentColor = readInt(Self.accentColorPreferenceKey, default: AccentColorOption.blue.rawValue)
+    notifyMeAbout = readInt(Self.notifyMeAboutPreferenceKey, default: NotificationScope.all.rawValue)
+    playNotificationSounds = readBool(Self.playNotificationSoundsPreferenceKey, default: false)
+  }
+
+  private static func normalizedAccountKey(_ publicKey: String?) -> String? {
+    guard let trimmed = publicKey?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+      !trimmed.isEmpty
+    else {
+      return nil
+    }
+    return trimmed
+  }
+
+  private func storageKey(_ key: String, for publicKey: String?) -> String {
+    guard let publicKey else { return key }
+    return "\(Self.accountSettingsPrefix).\(publicKey).\(key)"
+  }
+
+  private func readBool(_ key: String, default defaultValue: Bool) -> Bool {
+    if let object = defaults.object(forKey: storageKey(key, for: activePublicKey)) as? Bool {
+      return object
+    }
+    if activePublicKey != nil, let fallback = defaults.object(forKey: key) as? Bool {
+      return fallback
+    }
+    return defaultValue
+  }
+
+  private func readInt(_ key: String, default defaultValue: Int) -> Int {
+    if let object = defaults.object(forKey: storageKey(key, for: activePublicKey)) as? NSNumber {
+      return object.intValue
+    }
+    if activePublicKey != nil, let fallback = defaults.object(forKey: key) as? NSNumber {
+      return fallback.intValue
+    }
+    return defaultValue
+  }
+
+  private func persist(_ value: Any, forKey key: String) {
+    guard !isReloadingAccountPreferences else { return }
+    defaults.set(value, forKey: storageKey(key, for: activePublicKey))
+  }
+
+  private func applyAlertAccentColor() {
     UIView.appearance(whenContainedInInstancesOf: [UIAlertController.self]).tintColor = UIColor(
       accentColorSwitcher)
   }
@@ -93,9 +189,6 @@ class Coordinator: ObservableObject {
   /// Tint Color Setter
   func setAccentColor(_ value: Int) {
     accentColor = value
-    UIView.appearance(whenContainedInInstancesOf: [UIAlertController.self]).tintColor = UIColor(
-      accentColorSwitcher)
-
   }
 
   /// Get actual system font size
@@ -110,6 +203,14 @@ class Coordinator: ObservableObject {
   /// Saturation Color Setter
   func setSaturationColor(_ value: Double) {
     saturationColor = value
+  }
+
+  var selectedNotificationScope: NotificationScope {
+    NotificationScope(rawValue: notifyMeAbout) ?? .all
+  }
+
+  var notificationScopeTitle: String {
+    selectedNotificationScope.title
   }
 
   /// Notification filter
@@ -215,6 +316,30 @@ class Coordinator: ObservableObject {
       case .yellow: return Color(uiColor: .systemYellow)
       case .green: return Color(uiColor: .systemGreen)
       case .graphite: return Color(uiColor: .systemGray)
+      }
+    }
+  }
+
+  enum NotificationScope: Int, CaseIterable, Identifiable {
+    case all = 0
+    case conversations = 1
+    case off = 2
+
+    var id: Int { rawValue }
+
+    var title: String {
+      switch self {
+      case .all: return "All Activity"
+      case .conversations: return "Replies & Mentions"
+      case .off: return "Off"
+      }
+    }
+
+    var allowedActivityKinds: Set<ActivityKind> {
+      switch self {
+      case .all: return ActivityKind.notificationKinds
+      case .conversations: return [.reply, .mention]
+      case .off: return []
       }
     }
   }

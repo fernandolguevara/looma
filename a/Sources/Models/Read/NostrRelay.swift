@@ -451,11 +451,176 @@ struct RelayReconnectBackoff: Equatable {
   }
 }
 
+/// Coordinates `followedBy` contact-list scans across relays that share one
+/// `refreshID` so scanning a large profile never opens 11 simultaneous
+/// multi-page kind-3 firehoses or keeps fetching once enough unique followers
+/// have been collected.
+private final class FollowedByScanCoordinator: @unchecked Sendable {
+  static let shared = FollowedByScanCoordinator()
+
+  static let maxConcurrentRelaysPerRefresh = 3
+  static let maxCollectedFollowersPerRefresh = 10_000
+  private static let maxTrackedRefreshes = 24
+
+  enum AcquireDecision {
+    case sendNow
+    case queued
+    case globalCapReached
+  }
+
+  struct QueuedRelay {
+    weak var relay: NostrRelay?
+    let relayID: ObjectIdentifier
+    let subscriptionID: String
+  }
+
+  enum DrainAction {
+    case resume(QueuedRelay)
+    case complete(QueuedRelay)
+  }
+
+  private final class WeakRelayBox {
+    weak var relay: NostrRelay?
+    init(_ relay: NostrRelay) { self.relay = relay }
+  }
+
+  private struct RefreshState {
+    var collectedFollowers = Set<String>()
+    var reachedGlobalCap = false
+    var activeRelays: [ObjectIdentifier: WeakRelayBox] = [:]
+    var queuedRelays: [QueuedRelay] = []
+  }
+
+  private let lock = NSLock()
+  private var states: [UUID: RefreshState] = [:]
+  private var refreshOrder: [UUID] = []
+
+  func hasReachedGlobalCap(refreshID: UUID) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return states[refreshID]?.reachedGlobalCap == true
+  }
+
+  func recordFollower(_ publicKey: String, refreshID: UUID) {
+    lock.lock()
+    defer { lock.unlock() }
+    var state = ensureStateLocked(for: refreshID)
+    guard !state.reachedGlobalCap else { return }
+    state.collectedFollowers.insert(publicKey)
+    if state.collectedFollowers.count >= Self.maxCollectedFollowersPerRefresh {
+      state.reachedGlobalCap = true
+      // Keep only the cap flag once reached so thousands of keys don't stay
+      // pinned across relays.
+      state.collectedFollowers.removeAll(keepingCapacity: false)
+    }
+    states[refreshID] = state
+  }
+
+  func acquireOrQueue(
+    relay: NostrRelay,
+    subscriptionID: String,
+    refreshID: UUID
+  ) -> AcquireDecision {
+    lock.lock()
+    defer { lock.unlock() }
+    var state = ensureStateLocked(for: refreshID)
+    pruneDeadRelaysLocked(&state)
+
+    if state.reachedGlobalCap {
+      states[refreshID] = state
+      return .globalCapReached
+    }
+
+    let relayID = ObjectIdentifier(relay)
+    if state.activeRelays[relayID]?.relay === relay {
+      states[refreshID] = state
+      return .sendNow
+    }
+
+    if state.activeRelays.count < Self.maxConcurrentRelaysPerRefresh {
+      state.queuedRelays.removeAll { $0.relayID == relayID }
+      state.activeRelays[relayID] = WeakRelayBox(relay)
+      states[refreshID] = state
+      return .sendNow
+    }
+
+    if !state.queuedRelays.contains(where: { $0.relayID == relayID }) {
+      state.queuedRelays.append(
+        QueuedRelay(relay: relay, relayID: relayID, subscriptionID: subscriptionID)
+      )
+      states[refreshID] = state
+    }
+    return .queued
+  }
+
+  func releaseAndDrain(relay: NostrRelay, refreshID: UUID) -> [DrainAction] {
+    lock.lock()
+    guard var state = states[refreshID] else {
+      lock.unlock()
+      return []
+    }
+
+    let relayID = ObjectIdentifier(relay)
+    state.activeRelays.removeValue(forKey: relayID)
+    state.queuedRelays.removeAll { $0.relayID == relayID }
+    pruneDeadRelaysLocked(&state)
+
+    var actions: [DrainAction] = []
+    if state.reachedGlobalCap {
+      actions = state.queuedRelays.map { .complete($0) }
+      state.queuedRelays.removeAll()
+    } else {
+      while state.activeRelays.count < Self.maxConcurrentRelaysPerRefresh,
+        let nextIndex = state.queuedRelays.firstIndex(where: { $0.relay?.connected == true })
+      {
+        let next = state.queuedRelays.remove(at: nextIndex)
+        if let queuedRelay = next.relay {
+          state.activeRelays[next.relayID] = WeakRelayBox(queuedRelay)
+          actions.append(.resume(next))
+        }
+      }
+    }
+
+    if state.activeRelays.isEmpty && state.queuedRelays.isEmpty {
+      state.collectedFollowers.removeAll(keepingCapacity: false)
+    }
+    states[refreshID] = state
+    lock.unlock()
+    return actions
+  }
+
+  func reset() {
+    lock.lock()
+    defer { lock.unlock() }
+    states.removeAll()
+    refreshOrder.removeAll()
+  }
+
+  private func ensureStateLocked(for refreshID: UUID) -> RefreshState {
+    if let existing = states[refreshID] {
+      return existing
+    }
+    let state = RefreshState()
+    states[refreshID] = state
+    refreshOrder.append(refreshID)
+    while refreshOrder.count > Self.maxTrackedRefreshes {
+      let oldest = refreshOrder.removeFirst()
+      states.removeValue(forKey: oldest)
+    }
+    return state
+  }
+
+  private func pruneDeadRelaysLocked(_ state: inout RefreshState) {
+    state.activeRelays = state.activeRelays.filter { $0.value.relay != nil }
+    state.queuedRelays.removeAll { $0.relay == nil }
+  }
+}
+
 final class NostrRelay: NSObject, @unchecked Sendable {
 
   private static let textNoteSubscriptionLimit = 80
-  private static let feedEventKinds: [EventKind] = [.textNote, .custom(6)]
-  private static let rawFeedEventKinds = [1, 6]
+  private static let feedEventKinds = TextNoteFeedPolicy.homeEventKinds
+  private static let rawFeedEventKinds = TextNoteFeedPolicy.homeRawEventKinds
   private static let reactionHistoryWindow: TimeInterval = -6 * 60 * 60
   private static let reactionSubscriptionLimit = 500
   private static let maxBufferedProfiles = 180
@@ -498,10 +663,9 @@ final class NostrRelay: NSObject, @unchecked Sendable {
   private let homeLiveAdmission: (String, Int64, FeedItem?) -> HomeLiveAdmissionResult
   var onActivityItemsPersisted: (([ActivityItem]) -> Void)?
   var onProfilesPersisted: (() -> Void)?
-  /// Reports every followers page with all followers found so far in the
-  /// refresh; `isFinished` marks this relay's last page.
+  /// Reports all followers found so far and whether the relay exhausted its pages.
   var onFollowersPage:
-    ((_ ownerPublicKey: String, _ refreshID: UUID, _ publicKeys: Set<String>, _ isFinished: Bool) -> Void)?
+    ((_ ownerPublicKey: String, _ refreshID: UUID, _ publicKeys: Set<String>, _ state: FollowerRelayPageState) -> Void)?
 
   /// The socket this relay owns. Events from any other socket, such as one
   /// retired by a reconnect, are ignored.
@@ -590,6 +754,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
 
   static func resetIngestionGate() {
     NostrEventIngestionGate.shared.reset()
+    FollowedByScanCoordinator.shared.reset()
   }
 
   func setTextNoteFeedScope(_ scope: TextNoteFeedScope) {
@@ -651,18 +816,21 @@ final class NostrRelay: NSObject, @unchecked Sendable {
       DispatchQueue.main.sync { self.handleSocketEvent(event, from: socket) }
       return
     }
-    var message: RelayMessage?
-    if case .text(let text) = frame {
-      message = try? RelayMessage(text: text)
-    }
-    if case .event(_, let nostrEvent)? = message {
-      if !NostrEventVerifier.shared.isValid(nostrEvent) {
-        message = nil
-      } else if nostrEvent.kind.integerValue == 6 {
-        // A repost's embedded note is verified here as well, so the main
-        // thread finds its signature already checked.
-        _ = NIP18.embeddedTextNoteEvent(from: nostrEvent)
+    let message: RelayMessage? = autoreleasepool {
+      var decoded: RelayMessage?
+      if case .text(let text) = frame {
+        decoded = try? RelayMessage(text: text)
       }
+      if case .event(_, let nostrEvent)? = decoded {
+        if !NostrEventVerifier.shared.isValid(nostrEvent) {
+          decoded = nil
+        } else if NIP18.repostKinds.contains(nostrEvent.kind.integerValue) {
+          // A repost's embedded note is verified here as well, so the main
+          // thread finds its signature already checked.
+          _ = NIP18.embeddedRepostEvent(from: nostrEvent)
+        }
+      }
+      return decoded
     }
     DispatchQueue.main.sync { self.handleDecodedFrame(message, from: socket) }
   }
@@ -790,6 +958,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     limit: Int,
     scope: TextNoteFeedScope = .global,
     includeReplies: Bool = false,
+    onItem: (@Sendable (FeedItem) -> Void)? = nil,
     completion: @escaping (FeedPage<FeedItem>) -> Void
   ) {
     let until = Timestamp(date: date)
@@ -798,7 +967,8 @@ final class NostrRelay: NSObject, @unchecked Sendable {
       scope: scope,
       since: nil,
       until: until,
-      limit: limit
+      limit: limit,
+      includeReplies: includeReplies
     )
     let rawFilters =
       standardFilters == nil
@@ -819,6 +989,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
       includeReplies: includeReplies,
       purpose: .older,
       receivedEvents: [],
+      onItem: onItem,
       completion: completion
     )
     textNotePageSubs.append(pageSub)
@@ -833,14 +1004,15 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     limit: Int,
     scope: TextNoteFeedScope = .global,
     includeReplies: Bool = false,
+    subscriptionID: String = UUID().uuidString,
     completion: @escaping (FeedPage<FeedItem>) -> Void
   ) {
-    let subscriptionID = UUID().uuidString
     let standardFilters = standardTextNoteFilters(
       scope: scope,
       since: nil,
       until: nil,
-      limit: limit
+      limit: limit,
+      includeReplies: includeReplies
     )
     let rawFilters =
       standardFilters == nil
@@ -860,6 +1032,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
       includeReplies: includeReplies,
       purpose: .latest,
       receivedEvents: [],
+      onItem: nil,
       completion: completion
     )
     textNotePageSubs.append(pageSub)
@@ -868,6 +1041,10 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     )
     sendTextNotePageSubscribe(pageSub)
     scheduleOlderTextNotePageTimeout(subscriptionID: subscription.id)
+  }
+
+  func cancelLatestFeedPage(subscriptionID: String) {
+    completeOlderTextNotePage(withId: subscriptionID, reason: "cancelled")
   }
 
   private func scheduleOlderTextNotePageTimeout(subscriptionID: String) {
@@ -908,7 +1085,8 @@ final class NostrRelay: NSObject, @unchecked Sendable {
       FeedPage(
         items: feedItems,
         cursor: cursor,
-        exhausted: reason == "eose" && sortedEvents.isEmpty
+        exhausted: reason == "eose" && sortedEvents.isEmpty,
+        hasUnansweredSources: reason != "eose"
       )
     )
   }
@@ -919,13 +1097,13 @@ final class NostrRelay: NSObject, @unchecked Sendable {
 
     for sub in subs {
       unsubscribe(subscriptionID: sub.subscription.id)
-      sub.completion(FeedPage(items: [], cursor: nil, exhausted: false))
+      sub.completion(FeedPage(items: [], cursor: nil, exhausted: false, hasUnansweredSources: true))
     }
   }
 
   struct ActivitySub {
     let subscription: Subscription
-    var publicKey: String
+    let scope: ActivityScope
   }
 
   private struct ActivityPageSub {
@@ -939,33 +1117,18 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     let completion: ([ActivityItem]) -> Void
   }
 
-  func subscribeActivity(forPublicKey publicKey: String) {
+  func subscribeActivity(scope: ActivityScope) {
     unsubscribeActivityForAll()
 
-    let subscription = Subscription(filters: [
-      .init(
-        eventKinds: [.custom(7)],
-        pubKeyTags: [publicKey],
-        limit: Self.activitySubscriptionLimit
-      ),
-      .init(
-        eventKinds: [.custom(9735)],
-        pubKeyTags: [publicKey],
-        limit: Self.activitySubscriptionLimit
-      ),
-      .init(
-        eventKinds: [.custom(3)],
-        pubKeyTags: [publicKey],
-        limit: Self.activityFollowSubscriptionLimit
-      ),
-      .init(
-        eventKinds: [.textNote, .custom(1111)],
-        pubKeyTags: [publicKey],
-        limit: Self.activitySubscriptionLimit
-      ),
-    ])
+    let filters = Self.activityFilters(
+      scope: scope,
+      limit: Self.activitySubscriptionLimit,
+      followLimit: Self.activityFollowSubscriptionLimit
+    )
+    guard !filters.isEmpty else { return }
+    let subscription = Subscription(filters: filters)
 
-    let activitySub = ActivitySub(subscription: subscription, publicKey: publicKey)
+    let activitySub = ActivitySub(subscription: subscription, scope: scope)
     activitySubs.append(activitySub)
 
     while activitySubs.count > Self.maxActivitySubscriptions {
@@ -976,13 +1139,12 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     sendSubscribe(subscription)
   }
 
-  func subscribeOlderActivityItems(
+  static func activityFilters(
     scope: ActivityScope,
-    until date: Date,
+    until: Timestamp? = nil,
     limit: Int,
-    completion: @escaping ([ActivityItem]) -> Void
-  ) {
-    let until = Timestamp(date: date)
+    followLimit: Int
+  ) -> [EventFilter] {
     var filters: [EventFilter] = []
 
     if scope.includesReactions {
@@ -1002,7 +1164,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
           eventKinds: [.custom(3)],
           pubKeyTags: [scope.publicKey],
           until: until,
-          limit: min(limit, Self.activityFollowPageLimit)
+          limit: followLimit
         )
       )
     }
@@ -1029,6 +1191,21 @@ final class NostrRelay: NSObject, @unchecked Sendable {
       )
     }
 
+    return filters
+  }
+
+  func subscribeOlderActivityItems(
+    scope: ActivityScope,
+    until date: Date,
+    limit: Int,
+    completion: @escaping ([ActivityItem]) -> Void
+  ) {
+    let filters = Self.activityFilters(
+      scope: scope,
+      until: Timestamp(date: date),
+      limit: limit,
+      followLimit: min(limit, Self.activityFollowPageLimit)
+    )
     guard !filters.isEmpty else {
       completion([])
       return
@@ -1102,17 +1279,15 @@ final class NostrRelay: NSObject, @unchecked Sendable {
       return nil
     }
 
-    if event.kind == .custom(3) {
-      return activitySub.publicKey
-    }
-
+    let scope = activitySub.scope
+    guard event.kind != .custom(3) || scope.includesFollows else { return nil }
     guard event.tags.contains(where: {
-      $0.id == "p" && $0.otherInformation.first == activitySub.publicKey
+      $0.id == "p" && $0.otherInformation.first == scope.publicKey
     }) else {
       return nil
     }
 
-    return activitySub.publicKey
+    return scope.publicKey
   }
 
   private func activityPageTargetPublicKey(for subscriptionID: String, event: Event) -> String? {
@@ -1120,10 +1295,6 @@ final class NostrRelay: NSObject, @unchecked Sendable {
       let activityPageSub = activityPageSubs.first(where: { $0.subscription.id == subscriptionID })
     else {
       return nil
-    }
-
-    if event.kind == .custom(3) {
-      return activityPageSub.scope.publicKey
     }
 
     guard event.tags.contains(where: {
@@ -1182,7 +1353,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
   }
 
   private struct RawThreadFilter: Encodable {
-    let kind: Int
+    let kinds: [Int]
     let indexedTag: String
     let indexedValue: String
     let until: Int64?
@@ -1207,7 +1378,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
 
     func encode(to encoder: Encoder) throws {
       var container = encoder.container(keyedBy: DynamicCodingKey.self)
-      try container.encode([kind], forKey: DynamicCodingKey("kinds"))
+      try container.encode(kinds, forKey: DynamicCodingKey("kinds"))
       try container.encode(
         [indexedValue],
         forKey: DynamicCodingKey("#\(indexedTag)")
@@ -1243,6 +1414,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     let includeReplies: Bool
     let purpose: TextNotePagePurpose
     var receivedEvents: [Event]
+    let onItem: (@Sendable (FeedItem) -> Void)?
     let completion: (FeedPage<FeedItem>) -> Void
   }
 
@@ -1553,10 +1725,11 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     var receivedEvents: [Event]
   }
 
-  /// Asks this relay for one note by id. The page says how the relay ended:
-  /// EOSE, the watchdog, or a dropped connection.
+  /// Asks this relay for one note or NIP-22 comment by id. The page says how the
+  /// relay ended: EOSE, the watchdog, or a dropped connection.
   func subscribeTextNoteEvent(
     eventID: String,
+    eventKinds: [EventKind] = [.textNote],
     subscriptionID: String = UUID().uuidString,
     completion: @escaping (RelayEventLookupPage) -> Void
   ) {
@@ -1564,7 +1737,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
       filters: [
         .init(
           ids: [eventID],
-          eventKinds: [.textNote],
+          eventKinds: eventKinds.isEmpty ? nil : eventKinds,
           limit: 1
         )
       ],
@@ -1613,13 +1786,13 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     )
   }
 
-  /// The note asked for by id. A lookup names one event, so it is returned
-  /// whether or not it is a reply: hiding replies is a feed rule, and applying
-  /// it here made every quoted or answered reply read as "not found".
+  /// The note or NIP-22 comment asked for by id. A lookup names one event, so
+  /// it is returned whether or not it is a reply: hiding replies is a feed rule,
+  /// and applying it here made every quoted or answered reply read as "not found".
   static func lookedUpItems(_ events: [Event], eventID: String) -> [FeedItem] {
     events
       .filter { $0.id == eventID && !$0.content.isEmpty }
-      .compactMap { FeedItem(networkEvent: $0, includeReplies: true) }
+      .compactMap { FeedItem(networkEvent: $0, includeReplies: true) ?? FeedItem(commentEvent: $0) }
   }
 
   private func unsubscribeEventLookupsForAll() {
@@ -1675,7 +1848,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
       filters: [
         .init(
           ids: [targetEventID],
-          eventKinds: [.textNote],
+          eventKinds: TextNoteFeedPolicy.originalPostKinds.map { $0 == 1 ? .textNote : .custom($0) },
           limit: 1
         )
       ],
@@ -1736,7 +1909,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     let subscription = Subscription(filters: [
       .init(
         authors: [publicKey],
-        eventKinds: [.textNote],
+        eventKinds: TextNoteFeedPolicy.eventKinds,
         limit: Self.profileTextNoteSubscriptionLimit
       )
     ])
@@ -1797,11 +1970,84 @@ final class NostrRelay: NSObject, @unchecked Sendable {
   }
 
   private func sendSubscribe(_ subscription: Subscription) {
+    if let contactSub = contactListSubs.first(where: {
+      $0.subscription.id == subscription.id && $0.subType == "followedBy"
+    }) {
+      guard connected else { return }
+      switch FollowedByScanCoordinator.shared.acquireOrQueue(
+        relay: self,
+        subscriptionID: subscription.id,
+        refreshID: contactSub.refreshID
+      ) {
+      case .sendNow:
+        sendSubscribeNow(subscription)
+      case .queued:
+        return
+      case .globalCapReached:
+        completeIncompleteFollowersScan(subscriptionID: subscription.id)
+      }
+      return
+    }
+
+    sendSubscribeNow(subscription)
+  }
+
+  private func sendSubscribeNow(_ subscription: Subscription) {
     guard connected, let cm = try? ClientMessage.subscribe(subscription).string() else {
       return
     }
 
     send(cm)
+  }
+
+  private func resumeDeferredFollowersScan(subscriptionID: String) {
+    guard connected,
+      let sub = contactListSubs.first(where: {
+        $0.subscription.id == subscriptionID && $0.subType == "followedBy"
+      })
+    else {
+      completeIncompleteFollowersScan(subscriptionID: subscriptionID)
+      return
+    }
+
+    sendSubscribeNow(sub.subscription)
+  }
+
+  private func completeIncompleteFollowersScan(subscriptionID: String) {
+    guard let index = contactListSubs.firstIndex(where: {
+      $0.subscription.id == subscriptionID && $0.subType == "followedBy"
+    }) else {
+      return
+    }
+    let contactSub = contactListSubs.remove(at: index)
+    onFollowersPage?(
+      contactSub.publicKey,
+      contactSub.refreshID,
+      contactSub.publicKeys,
+      .incomplete
+    )
+    drainFollowersCoordinator(refreshID: contactSub.refreshID)
+  }
+
+  private func drainFollowersCoordinator(refreshID: UUID) {
+    let actions = FollowedByScanCoordinator.shared.releaseAndDrain(relay: self, refreshID: refreshID)
+    guard !actions.isEmpty else { return }
+
+    let apply = {
+      for action in actions {
+        switch action {
+        case .resume(let queued):
+          queued.relay?.resumeDeferredFollowersScan(subscriptionID: queued.subscriptionID)
+        case .complete(let queued):
+          queued.relay?.completeIncompleteFollowersScan(subscriptionID: queued.subscriptionID)
+        }
+      }
+    }
+    if Thread.isMainThread {
+      apply()
+    } else {
+      DispatchQueue.main.async(execute: apply)
+    }
   }
 
   private func sendTextNotePageSubscribe(_ pageSub: TextNotePageSub) {
@@ -1814,7 +2060,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
 
   private func sendThreadPageSubscribe(_ sub: ThreadPageSub) {
     let filter = RawThreadFilter(
-      kind: sub.query.eventKind,
+      kinds: sub.query.eventKinds,
       indexedTag: sub.query.indexedTag,
       indexedValue: sub.query.indexedValue,
       until: sub.query.until,
@@ -1862,12 +2108,14 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     scope: TextNoteFeedScope,
     since: Timestamp?,
     until: Timestamp?,
-    limit: Int
+    limit: Int,
+    includeReplies: Bool = false
   ) -> [EventFilter]? {
+    let kinds = includeReplies ? TextNoteFeedPolicy.eventKinds : Self.feedEventKinds
     switch scope {
     case .global:
       return [
-        .init(eventKinds: Self.feedEventKinds, since: since, until: until, limit: limit)
+        .init(eventKinds: kinds, since: since, until: until, limit: limit)
       ]
     case .authors(let authors):
       guard !authors.isEmpty else { return [] }
@@ -1876,7 +2124,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
       return chunks.map { relayAuthors in
         .init(
           authors: relayAuthors,
-          eventKinds: Self.feedEventKinds,
+          eventKinds: kinds,
           since: since,
           until: until,
           limit: perFilterLimit
@@ -2122,6 +2370,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     guard contactSub.subType == "followedBy",
       contactSub.newPublicKeysInPage > 0,
       contactSub.publicKeys.count < Self.maxFollowedByScan,
+      !FollowedByScanCoordinator.shared.hasReachedGlobalCap(refreshID: contactSub.refreshID),
       let oldest = contactSub.oldestEventTimestamp,
       let index = contactListSubs.firstIndex(where: { $0.subscription.id == contactSub.subscription.id })
     else {
@@ -2159,18 +2408,25 @@ final class NostrRelay: NSObject, @unchecked Sendable {
         }
       }
       self.contactListSubs.remove(at: indexOf)
+      if sub.subType == "followedBy" {
+        drainFollowersCoordinator(refreshID: sub.refreshID)
+      }
     }
   }
 
   func unsubscribeContactListForAll() {
+    let previousSubs = self.contactListSubs
     if connected {
-      for sub in self.contactListSubs {
+      for sub in previousSubs {
         if let cm = try? ClientMessage.unsubscribe(sub.subscription.id).string() {
           send(cm)
         }
       }
     }
     self.contactListSubs.removeAll()
+    for sub in previousSubs where sub.subType == "followedBy" {
+      drainFollowersCoordinator(refreshID: sub.refreshID)
+    }
   }
 
   func subscribe() {
@@ -2236,6 +2492,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
   }
 
   private func finishPendingRequestsForDisconnect() {
+    let pendingContactSubs = contactListSubs
     let pendingTextNotePages = textNotePageSubs
     let pendingActivityPages = activityPageSubs
     let pendingEventLookups = eventLookupSubs
@@ -2244,6 +2501,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     let pendingProfileSearches = profileSearchSubs
     let pendingMuteLists = muteListSubs
 
+    contactListSubs.removeAll()
     textNotePageSubs.removeAll()
     activityPageSubs.removeAll()
     eventLookupSubs.removeAll()
@@ -2252,8 +2510,12 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     profileSearchSubs.removeAll()
     muteListSubs.removeAll()
 
+    for sub in pendingContactSubs where sub.subType == "followedBy" {
+      onFollowersPage?(sub.publicKey, sub.refreshID, sub.publicKeys, .incomplete)
+      drainFollowersCoordinator(refreshID: sub.refreshID)
+    }
     pendingTextNotePages.forEach {
-      $0.completion(FeedPage(items: [], cursor: nil, exhausted: false))
+      $0.completion(FeedPage(items: [], cursor: nil, exhausted: false, hasUnansweredSources: true))
     }
     pendingActivityPages.forEach { $0.completion([]) }
     pendingEventLookups.forEach {
@@ -2288,7 +2550,11 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     textNoteSub = nil
     reactionSub = nil
     zapReceiptSub = nil
+    let discontinuedContactSubs = contactListSubs
     contactListSubs.removeAll()
+    for sub in discontinuedContactSubs where sub.subType == "followedBy" {
+      drainFollowersCoordinator(refreshID: sub.refreshID)
+    }
     activitySubs.removeAll()
     profileTextNoteSubs.removeAll()
     finishPendingRequestsForDisconnect()
@@ -2733,6 +2999,29 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     }
   }
 
+  private func handleTypedFeedPost(subscriptionID id: String, event: Event) {
+    let timestamp = Int64(event.createdAt.timestamp)
+    guard TextNoteFeedPolicy.accepts(createdAt: Date(timeIntervalSince1970: TimeInterval(timestamp))),
+      let item = FeedItem(networkEvent: event, includeReplies: true)
+    else { return }
+
+    if let index = textNotePageSubs.firstIndex(where: { $0.subscription.id == id && $0.scope.matches(item) }) {
+      textNotePageSubs[index].receivedEvents.append(event)
+      if let onItem = textNotePageSubs[index].onItem,
+        let feedItem = FeedItem(networkEvent: event, includeReplies: textNotePageSubs[index].includeReplies)
+      {
+        onItem(feedItem)
+      }
+    }
+    guard textNoteSub?.id == id, item.isEligibleForFeed, textNoteFeedScope.matches(item) else { return }
+    advanceHomeLiveCursor(to: timestamp)
+    guard !NostrEventIngestionGate.shared.hasClaimed(event.id) else { return }
+    if bootstrapedTextNotes {
+      _ = homeLiveAdmission(event.id, timestamp, item)
+    }
+    _ = NostrEventIngestionGate.shared.claim(event.id)
+  }
+
   private func handleRepostEvent(subscriptionID id: String, event: Event) {
     let eventDate = Date(timeIntervalSince1970: Double(event.createdAt.timestamp))
     guard TextNoteFeedPolicy.accepts(createdAt: eventDate) else { return }
@@ -2750,6 +3039,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
       textNotePageSubs[pageIndex].scope.matches(feedItem)
     {
       textNotePageSubs[pageIndex].receivedEvents.append(event)
+      textNotePageSubs[pageIndex].onItem?(feedItem)
     }
 
     let isFeedRequestEvent =
@@ -2789,9 +3079,11 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     // that names its note without the author's key cannot become a reference
     // row, so its note is looked up on this relay, unless the store has it;
     // the store is asked off the main thread.
-    guard feedItem == nil, let targetEventID = NIP18.repostTargetEventID(from: event) else { return }
+    guard feedItem == nil, let originalKind = NIP18.originalKind(of: event),
+      let targetEventID = NIP18.repostTargetEventID(from: event)
+    else { return }
     Task { @MainActor [weak self] in
-      guard await NostrEventStore.shared.hasEvent(id: targetEventID, kind: 1) == false else { return }
+      guard await NostrEventStore.shared.hasEvent(id: targetEventID, kind: originalKind) == false else { return }
       self?.enqueueRepostOriginalLookup(repostEvent: event, targetEventID: targetEventID)
     }
   }
@@ -2799,9 +3091,12 @@ final class NostrRelay: NSObject, @unchecked Sendable {
   func parse(_ message: RelayMessage) {
     switch message {
     case .event(let id, let event):
-      // Every event also goes to the device's event store, written in
-      // batches off the main thread. Events reach `parse` already verified.
-      eventIngester.submit(event)
+      // Every event except kind 3 follow lists goes to the device's event
+      // store, written in batches off the main thread. Follow lists carry large
+      // tag arrays and are managed by `RContactList` / `CrewGraph`.
+      if event.kind.integerValue != 3 {
+        eventIngester.submit(event, from: URL(string: urlString))
+      }
       if event.kind == .textNote,
         !TextNoteFeedPolicy.accepts(content: event.content)
       {
@@ -2836,7 +3131,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
       }
 
       if let pageIndex = threadPageSubs.firstIndex(where: {
-        $0.subscriptionID == id && $0.query.eventKind == event.kind.integerValue
+        $0.subscriptionID == id && $0.query.eventKinds.contains(event.kind.integerValue)
       }) {
         threadPageSubs[pageIndex].receivedEvents.append(event)
       }
@@ -2902,6 +3197,14 @@ final class NostrRelay: NSObject, @unchecked Sendable {
           textNotePageSubs[pageIndex].scope.matches(event)
         {
           textNotePageSubs[pageIndex].receivedEvents.append(event)
+          if let onItem = textNotePageSubs[pageIndex].onItem,
+            let feedItem = FeedItem(
+              networkEvent: event,
+              includeReplies: textNotePageSubs[pageIndex].includeReplies
+            )
+          {
+            onItem(feedItem)
+          }
         }
 
         let isFeedRequestEvent =
@@ -2943,8 +3246,10 @@ final class NostrRelay: NSObject, @unchecked Sendable {
       case .recommentServer:
         ()
       case .custom(let kind):
-        if kind == 6 {
+        if NIP18.repostKinds.contains(kind) {
           handleRepostEvent(subscriptionID: id, event: event)
+        } else if TextNoteFeedPolicy.typedPostKinds.contains(kind) {
+          handleTypedFeedPost(subscriptionID: id, event: event)
         } else if kind == 3 {  // Contact list
           if let contactSub = self.contactListSubs.first(where: { $0.subscription.id == id }) {
             if let indexOf = self.contactListSubs.firstIndex(where: { $0.subscription.id == id }) {
@@ -2966,11 +3271,14 @@ final class NostrRelay: NSObject, @unchecked Sendable {
 	                if self.contactListSubs[indexOf].publicKeys.insert(event.publicKey).inserted {
 	                  self.contactListSubs[indexOf].newPublicKeysInPage += 1
 	                }
+	                FollowedByScanCoordinator.shared.recordFollower(
+	                  event.publicKey,
+	                  refreshID: contactSub.refreshID
+	                )
 	                let oldest = self.contactListSubs[indexOf].oldestEventTimestamp?.timestamp ?? .max
 	                if event.createdAt.timestamp < oldest {
 	                  self.contactListSubs[indexOf].oldestEventTimestamp = event.createdAt
 	                }
-	                self.enqueueFollowNotificationEvent(event, targetPublicKey: contactSub.publicKey)
 	              }
 	            }
 	          }
@@ -3018,6 +3326,15 @@ final class NostrRelay: NSObject, @unchecked Sendable {
           }
           validateZapReceiptEvent(event)
         } else if kind == 1111 {
+          let eventDate = Date(timeIntervalSince1970: Double(event.createdAt.timestamp))
+          if TextNoteFeedPolicy.accepts(createdAt: eventDate),
+            let lookupIndex = eventLookupSubs.firstIndex(where: {
+              $0.subscription.id == id && $0.eventID == event.id
+            }),
+            !event.content.isEmpty
+          {
+            eventLookupSubs[lookupIndex].receivedEvents.append(event)
+          }
           if let targetPublicKey = activityTargetPublicKey(for: id, event: event) {
             enqueueThreadActivityEvent(event, targetPublicKey: targetPublicKey)
           }
@@ -3047,7 +3364,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
                 contactSub.publicKey,
                 contactSub.refreshID,
                 contactSub.publicKeys,
-                false
+                .incomplete
               )
             }
             self.unsubscribeContactList(withId: subscriptionId)
@@ -3086,16 +3403,21 @@ final class NostrRelay: NSObject, @unchecked Sendable {
               "PAGE-END purpose=contact-list subtype=\(contactSub.subType) sub=\(subscriptionId) owner=\(contactSub.publicKey.prefix(8)) received=\(contactSub.publicKeys.count) hasEvent=\(contactSub.hasReceivedEvent)"
             )
             if contactSub.subType == "followedBy" {
+              let hitScanLimit = contactSub.publicKeys.count >= Self.maxFollowedByScan
+                || FollowedByScanCoordinator.shared.hasReachedGlobalCap(refreshID: contactSub.refreshID)
               let requestedNextPage = self.requestNextFollowedByPage(after: contactSub)
               if !requestedNextPage {
                 self.unsubscribeContactList(withId: subscriptionId)
               }
-              self.onFollowersPage?(
-                contactSub.publicKey,
-                contactSub.refreshID,
-                contactSub.publicKeys,
-                !requestedNextPage
-              )
+              let state: FollowerRelayPageState
+              if requestedNextPage {
+                state = .morePages
+              } else if hitScanLimit {
+                state = .incomplete
+              } else {
+                state = .exhausted
+              }
+              self.onFollowersPage?(contactSub.publicKey, contactSub.refreshID, contactSub.publicKeys, state)
             } else {
               if contactSub.hasReceivedEvent {
                 self.persistContactList(contactSub)

@@ -214,6 +214,12 @@ final class ContentSafetyStore: ObservableObject {
       || actorPublicKey.map { isBlocked($0) } == true
   }
 
+  func shouldHide(feedItem item: FeedItem) -> Bool {
+    NIP40.hasExpired(item.expiresAt)
+      || shouldHide(eventID: item.eventId, authorPublicKey: item.pubkey, actorPublicKey: item.repost?.publicKey)
+      || item.repost.map { isEventHidden($0.eventId) } == true
+  }
+
   @discardableResult
   func block(_ publicKey: String) -> Bool {
     guard let publicKey = Self.normalized(publicKey) else { return false }

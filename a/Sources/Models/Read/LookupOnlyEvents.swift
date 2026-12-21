@@ -3,11 +3,8 @@
 import Foundation
 import NostrKit
 
-/// Kinds the app resolves by id only, to render an embed inside another post.
-///
-/// They are not requested by feeds, profiles or threads, are never persisted
-/// and cannot be a thread's focus: a quote of one is a card, not a destination.
-/// The explicit role is "lookup-only" in `docs/architecture/event-content.md`.
+/// Typed post kinds resolved by the reference lookup, also used by the feed
+/// and thread parsers.
 enum LookupOnlyEventKind {
   /// NIP-88 poll.
   static let poll = 1068
@@ -33,14 +30,26 @@ enum LookupOnlyEventKind {
   }
 }
 
-/// A lookup-only event, parsed and ready to render. Parsing validates every
-/// tag the renderer needs; an event that fails it is "unsupported", never a
-/// differently-typed note.
+/// A typed event resolved by id, with its full post model when supported.
 struct LookupOnlyEvent: Hashable, Sendable, Identifiable {
   enum Content: Hashable, Sendable {
     case poll(NostrPoll)
     case voiceMessage(NostrVoiceMessage)
     case picture(NostrPicturePost)
+
+    var eventKind: Int {
+      switch self {
+      case .poll: return LookupOnlyEventKind.poll
+      case .voiceMessage(let voice):
+        return voice.isReply ? LookupOnlyEventKind.voiceReply : LookupOnlyEventKind.voiceMessage
+      case .picture: return LookupOnlyEventKind.picture
+      }
+    }
+
+    var poll: NostrPoll? {
+      guard case .poll(let poll) = self else { return nil }
+      return poll
+    }
   }
 
   let id: String
@@ -49,6 +58,9 @@ struct LookupOnlyEvent: Hashable, Sendable, Identifiable {
   let createdAt: Date
   let tags: [NostrTag]
   let content: Content
+  let post: FeedItem?
+
+  var expiresAt: Date? { NIP40.expiration(in: tags) }
 
   /// Same content-warning rules as notes, so a quote cannot bypass them.
   var contentWarning: (isSensitive: Bool, reason: String) {
@@ -61,7 +73,8 @@ struct LookupOnlyEvent: Hashable, Sendable, Identifiable {
     publicKey: String,
     createdAt: Date,
     tags: [NostrTag] = [],
-    content: Content
+    content: Content,
+    post: FeedItem? = nil
   ) {
     self.id = id
     self.kind = kind
@@ -69,37 +82,35 @@ struct LookupOnlyEvent: Hashable, Sendable, Identifiable {
     self.createdAt = createdAt
     self.tags = tags
     self.content = content
+    self.post = post
   }
 
   init?(event: Event) {
+    guard !NIP40.hasExpired(NIP40.expiration(of: event)) else { return nil }
     let kind = event.kind.integerValue
-    let tags = event.tags.map(NostrTag.init(eventTag:))
-    let id = event.id
-    let publicKey = event.publicKey.lowercased()
+    guard let content = Self.parseContent(event) else { return nil }
+    self.init(
+      id: event.id,
+      kind: kind,
+      publicKey: event.publicKey.lowercased(),
+      createdAt: Date(timeIntervalSince1970: TimeInterval(event.createdAt.timestamp)),
+      tags: event.tags.map(NostrTag.init(eventTag:)),
+      content: content,
+      post: FeedItem(networkEvent: event, includeReplies: true)
+    )
+  }
 
-    let content: Content
-    switch kind {
+  static func parseContent(_ event: Event) -> Content? {
+    switch event.kind.integerValue {
     case LookupOnlyEventKind.poll:
-      guard let poll = NostrPoll(event: event) else { return nil }
-      content = .poll(poll)
+      return NostrPoll(event: event).map(Content.poll)
     case LookupOnlyEventKind.voiceMessage, LookupOnlyEventKind.voiceReply:
-      guard let message = NostrVoiceMessage(event: event) else { return nil }
-      content = .voiceMessage(message)
+      return NostrVoiceMessage(event: event).map(Content.voiceMessage)
     case LookupOnlyEventKind.picture:
-      guard let post = NostrPicturePost(event: event) else { return nil }
-      content = .picture(post)
+      return NostrPicturePost(event: event).map(Content.picture)
     default:
       return nil
     }
-
-    self.init(
-      id: id,
-      kind: kind,
-      publicKey: publicKey,
-      createdAt: Date(timeIntervalSince1970: TimeInterval(event.createdAt.timestamp)),
-      tags: tags,
-      content: content
-    )
   }
 }
 
@@ -148,29 +159,35 @@ struct NostrPoll: Hashable, Sendable {
   /// `nil` unless this is a kind 1068 event with at least two usable options.
   init?(event: Event) {
     guard event.kind.integerValue == Self.kind else { return nil }
+    self.init(id: event.id, publicKey: event.publicKey, question: event.content, tags: event.tags.map(NostrTag.init(eventTag:)))
+  }
 
+  init?(id: String, publicKey: String, question: String, tags: [NostrTag]) {
+    let question = question.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !question.isEmpty else { return nil }
     var seen = Set<String>()
-    let options = event.tags.compactMap { tag -> Option? in
-      guard tag.id == "option", tag.otherInformation.count >= 2 else { return nil }
-      let optionID = tag.otherInformation[0]
-      let label = tag.otherInformation[1].trimmingCharacters(in: .whitespacesAndNewlines)
-      guard !optionID.isEmpty, !label.isEmpty, seen.insert(optionID).inserted else { return nil }
-      return Option(id: optionID, label: label)
+    var options: [Option] = []
+    for tag in tags where tag.id == "option" && tag.values.count >= 2 {
+      let optionID = tag.values[0]
+      let label = tag.values[1].trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !optionID.isEmpty, !label.isEmpty, seen.insert(optionID).inserted else { continue }
+      options.append(Option(id: optionID, label: label))
+      if options.count == Self.maximumOptions { break }
     }
     guard options.count >= 2 else { return nil }
 
     func value(_ name: String) -> String? {
-      event.tags.first { $0.id == name }?.otherInformation.first
+      tags.first { $0.id == name }?.values.first
     }
 
     self.init(
-      id: event.id,
-      publicKey: event.publicKey.lowercased(),
-      question: event.content.trimmingCharacters(in: .whitespacesAndNewlines),
-      options: Array(options.prefix(Self.maximumOptions)),
+      id: id,
+      publicKey: publicKey.lowercased(),
+      question: question,
+      options: options,
       isMultipleChoice: value("polltype") == "multiplechoice",
-      endsAt: value("endsAt").flatMap(TimeInterval.init).map(Date.init(timeIntervalSince1970:)),
-      relayHints: event.tags.filter { $0.id == "relay" }.compactMap { $0.otherInformation.first }
+      endsAt: value("endsAt").flatMap(Int64.init).map { Date(timeIntervalSince1970: TimeInterval($0)) },
+      relayHints: tags.filter { $0.id == "relay" }.compactMap { $0.values.first }
     )
   }
 

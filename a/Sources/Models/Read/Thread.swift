@@ -211,6 +211,10 @@ struct ThreadItem: Identifiable, Hashable, Sendable {
   let sensitiveContentReason: String
   let rawEventJSON: String?
 
+  let typedContent: LookupOnlyEvent.Content?
+
+  var poll: NostrPoll? { typedContent?.poll }
+
   var target: ThreadTarget {
     ThreadTarget(item: self)
   }
@@ -250,7 +254,9 @@ struct ThreadItem: Identifiable, Hashable, Sendable {
     participantPublicKeys: Set<String>,
     isSensitiveContent: Bool,
     sensitiveContentReason: String,
-    rawEventJSON: String?
+    rawEventJSON: String?,
+    poll: NostrPoll? = nil,
+    typedContent: LookupOnlyEvent.Content? = nil
   ) {
     self.id = id
     self.reference = reference
@@ -269,9 +275,11 @@ struct ThreadItem: Identifiable, Hashable, Sendable {
       )
     self.sensitiveContentReason = sensitiveContentReason
     self.rawEventJSON = rawEventJSON
+    self.typedContent = typedContent ?? poll.map(LookupOnlyEvent.Content.poll)
   }
 
   init?(event: Event) {
+    guard !NIP40.hasExpired(NIP40.expiration(of: event)) else { return nil }
     guard let parsed = ThreadProtocolStrategies.parse(event) else { return nil }
     self = parsed
   }
@@ -304,13 +312,21 @@ struct ThreadReplyContext: Hashable, Sendable {
   /// For a feed row. Rows read from the cache keep only the ids of the note
   /// they answer and of its root, not the `e` tags, so those ids stand in:
   /// the answered note is still found by id, only its author and relay hints
-  /// are unknown until it loads. A repost is never a reply.
+  /// are unknown until it loads. For a resolved repost, the context belongs
+  /// to the original. It does not change the wrapper's role in the feed.
   init?(feedItem: FeedItem) {
+    guard feedItem.unresolvedRepostReference == nil else { return nil }
+    if let context = feedItem.nativeReplyContext {
+      self = context
+      return
+    }
+    if feedItem.typedContent != nil {
+      return nil
+    }
     if let context = ThreadReplyContext(tags: feedItem.tags) {
       self = context
       return
     }
-    guard feedItem.repost == nil else { return nil }
 
     let rootID = Self.normalizedEventID(feedItem.rootEventId)
     guard let parentID = Self.normalizedEventID(feedItem.replyTo) ?? rootID else { return nil }
@@ -326,6 +342,12 @@ struct ThreadReplyContext: Hashable, Sendable {
       target = ThreadTarget(focused: parent)
     }
     parentAuthorPublicKey = nil
+  }
+
+  init?(threadItem: ThreadItem) {
+    guard let target = threadItem.parentTarget else { return nil }
+    self.target = target
+    parentAuthorPublicKey = Self.normalizedPublicKey(target.focused.publicKey)
   }
 
   private static func normalizedEventID(_ value: String?) -> String? {
@@ -422,6 +444,10 @@ struct ThreadRelayQuery: Hashable, Sendable {
   let indexedValue: String
   let until: Int64?
   let limit: Int
+
+  var eventKinds: [Int] {
+    eventKind == 1111 ? [eventKind, LookupOnlyEventKind.voiceReply] : [eventKind]
+  }
 }
 
 enum ThreadProtocolValidationError: LocalizedError {
@@ -472,7 +498,7 @@ enum ThreadProtocolStrategies {
     switch event.kind.integerValue {
     case 1:
       return nip10.parse(event: event)
-    case 1111:
+    case 1111, LookupOnlyEventKind.voiceReply:
       return nip22.parse(event: event)
     default:
       return rootItem(event: event)
@@ -481,13 +507,15 @@ enum ThreadProtocolStrategies {
 
   private static func rootItem(event: Event) -> ThreadItem? {
     let kind = event.kind.integerValue
+    let tags = event.tags.map(NostrTag.init(eventTag:))
+    let typedContent = LookupOnlyEvent.parseContent(event)
+    guard !LookupOnlyEventKind.contains(kind) || typedContent != nil else { return nil }
     let reference = ThreadReference.event(
       id: event.id,
       kind: kind,
       publicKey: event.publicKey,
-      relayHints: []
+      relayHints: typedContent?.poll?.relayHints ?? []
     )
-    let tags = event.tags.map(NostrTag.init(eventTag:))
     let warning = contentWarning(from: tags)
 
     return ThreadItem(
@@ -504,7 +532,8 @@ enum ThreadProtocolStrategies {
       participantPublicKeys: participantPublicKeys(in: tags),
       isSensitiveContent: warning.isSensitive,
       sensitiveContentReason: warning.reason,
-      rawEventJSON: encodedEvent(event)
+      rawEventJSON: encodedEvent(event),
+      typedContent: typedContent
     )
   }
 
@@ -656,7 +685,10 @@ struct NIP22ThreadStrategy: ThreadProtocolStrategy {
   let publishedEventKind = 1111
 
   func parse(event: Event) -> ThreadItem? {
-    guard event.kind.integerValue == 1111 else { return nil }
+    let kind = event.kind.integerValue
+    guard kind == 1111 || kind == LookupOnlyEventKind.voiceReply else { return nil }
+    let typedContent = kind == LookupOnlyEventKind.voiceReply ? LookupOnlyEvent.parseContent(event) : nil
+    guard kind == 1111 || typedContent != nil else { return nil }
 
     let tags = event.tags.map(NostrTag.init(eventTag:))
     guard let rootKind = tags.first(where: { $0.id == "K" })?.values.first,
@@ -669,7 +701,7 @@ struct NIP22ThreadStrategy: ThreadProtocolStrategy {
 
     let reference = ThreadReference.event(
       id: event.id,
-      kind: 1111,
+      kind: kind,
       publicKey: event.publicKey,
       relayHints: []
     )
@@ -682,14 +714,15 @@ struct NIP22ThreadStrategy: ThreadProtocolStrategy {
       parent: parent,
       commentProtocol: .nip22,
       publicKey: event.publicKey,
-      kind: 1111,
+      kind: kind,
       createdAt: Date(timeIntervalSince1970: TimeInterval(event.createdAt.timestamp)),
       content: event.content,
       tags: tags,
       participantPublicKeys: ThreadProtocolStrategies.participantPublicKeys(in: tags),
       isSensitiveContent: warning.isSensitive,
       sensitiveContentReason: warning.reason,
-      rawEventJSON: ThreadProtocolStrategies.encodedEvent(event)
+      rawEventJSON: ThreadProtocolStrategies.encodedEvent(event),
+      typedContent: typedContent
     )
   }
 
@@ -924,7 +957,7 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
       return []
     }
     let stored = NostrEventStore.shared.eventsNow(matching: StoreFilter(
-      kinds: [query.eventKind],
+      kinds: query.eventKinds,
       tags: [query.indexedTag: [query.indexedValue]],
       limit: query.limit
     ))
@@ -946,7 +979,7 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
     guard !parentIDs.isEmpty else { return [:] }
 
     let events = NostrEventStore.shared.eventsNow(matching: StoreFilter(
-      kinds: [1, 1111],
+      kinds: [1, 1111, LookupOnlyEventKind.voiceReply],
       tags: ["e": parentIDs],
       limit: Self.maximumSummarizedReplies
     ))
@@ -1000,7 +1033,8 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
     }
 
     let kind = target.focused.nostrKind
-    return aggregateRelayEvents(
+    var fallbackTask: Task<Void, Never>?
+    let directRequest = aggregateRelayEvents(
       subscribe: { relay, relayCompletion in
         relay.subscribeThreadEvent(
           eventID: eventID,
@@ -1018,32 +1052,62 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
         completion(.success(item))
         return
       }
-      let hintRelayURLs = target.focused.relayHints.compactMap(PublishedRelayListPolicy.normalizedRelayURL)
-      guard target.focused.publicKey != nil || !hintRelayURLs.isEmpty else {
-        completion(.success(nil))
-        return
-      }
-      Task { @MainActor [weak self] in
+      fallbackTask = Task { @MainActor [weak self] in
         guard let self else { return }
-        guard self.allowsExternalRelayReads else {
-          completion(.success(nil))
-          return
-        }
-        let event = await AuthorOutboxLookup.fetchEvent(
-          id: eventID,
-          authorPublicKey: target.focused.publicKey,
-          hintRelayURLs: hintRelayURLs,
-          discoveryRelayURLs: self.nostrData.storedRelays.activeRelayAddresses.compactMap(URL.init(string:)),
-          excludingRelayURLs: self.nostrData.storedRelays.activeRelayAddresses.compactMap(URL.init(string:)),
-          modelContainer: self.nostrData.modelContainer
-        )
-        let outboxItem = event.flatMap(ThreadItem.init(event:))
-        if let outboxItem {
-          self.persist([outboxItem])
-        }
-        completion(.success(outboxItem))
+        let item = await self.recoverFocusedItem(for: target, eventID: eventID)
+        guard !Task.isCancelled else { return }
+        if let item { self.persist([item]) }
+        completion(.success(item))
       }
     }
+    return ThreadRequest {
+      directRequest.cancel()
+      fallbackTask?.cancel()
+    }
+  }
+
+  @MainActor
+  private func recoverFocusedItem(for target: ThreadTarget, eventID: String) async -> ThreadItem? {
+    let reference = NostrEventReference(
+      id: eventID, relayHints: target.focused.relayHints,
+      kind: target.focused.nostrKind, publicKey: target.focused.publicKey
+    )
+    if let original = try? await NostrEventStore.shared.recoverOriginal(matching: reference),
+      let item = ThreadItem(event: original)
+    {
+      return item
+    }
+    guard nostrData.isNetworkEnabled, !Task.isCancelled else { return nil }
+
+    guard !(await NostrEventStore.shared.isExpired(reference)) else { return nil }
+    let active = nostrData.storedRelays.activeRelayAddresses.compactMap(URL.init(string:))
+    let cached = await EmbeddedEventLookup.lookupOnPublicCache(
+      reference, activeRelayURLs: active, allowsExternalRelayReads: allowsExternalRelayReads
+    )
+    if let event = cached.value { return ThreadItem(event: event) }
+    guard !Task.isCancelled else { return nil }
+
+    let hints = reference.relayHints.compactMap(PublishedRelayListPolicy.normalizedRelayURL)
+    if allowsExternalRelayReads, reference.publicKey != nil || !hints.isEmpty {
+      let found = await AuthorOutboxLookup.fetchEvent(
+        id: eventID, authorPublicKey: reference.publicKey, hintRelayURLs: hints,
+        discoveryRelayURLs: active, excludingRelayURLs: active, modelContainer: nostrData.modelContainer
+      )
+      if let found, EmbeddedEventLookup.matches(found, reference), let item = ThreadItem(event: found) {
+        return item
+      }
+    }
+    guard !Task.isCancelled, EmbeddedEventLookup.supportsSignedCopyRecovery(for: reference)
+    else { return nil }
+    let plan = await EmbeddedEventLookup.relayReadPlan(
+      hints: reference.relayHints,
+      authorPublicKey: allowsExternalRelayReads ? reference.publicKey : nil,
+      activeRelayURLs: active,
+      modelContainer: nostrData.modelContainer
+    )
+    let relays = allowsExternalRelayReads ? plan.allRelayURLs : plan.trustedRelayURLs
+    let recovered = await EmbeddedEventLookup.recoverSignedCopy(for: reference, relays: relays)
+    return recovered.value.flatMap(ThreadItem.init(event:))
   }
 
   @discardableResult

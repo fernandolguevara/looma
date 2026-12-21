@@ -1,6 +1,7 @@
 // a
 
 import Kingfisher
+import SDWebImageSVGCoder
 import SDWebImageSwiftUI
 import SwiftUI
 
@@ -120,17 +121,23 @@ struct AvatarView: View {
         }
 
       default:
-        AnimatedImage(
-          url: url,
-          context: [.imageThumbnailPixelSize: CGSize(width: tier.pixelSize, height: tier.pixelSize)]
-        )
-          // Avoid placeholder spinner that can remain forever
-          .onFailure { _ in }
+        AnimatedImage(url: url, context: animatedImageContext(for: url, tier: tier))
+          .placeholder {
+            IdentityFaceAvatarView(identity: fallbackKey, animatesEyes: false)
+          }
           .resizable()
           .aspectRatio(contentMode: .fill)
-          .modifier(AnimatedFallbackOverlay(publicKey: fallbackKey))
+          .id(url)
       }
     }
+  }
+
+  private func animatedImageContext(for url: URL, tier: AvatarImageTier) -> [SDWebImageContextOption: Any] {
+    var context: [SDWebImageContextOption: Any] = [
+      .imageThumbnailPixelSize: CGSize(width: tier.pixelSize, height: tier.pixelSize),
+    ]
+    if url.pathExtension.lowercased() == "svg" { context[.imageCoder] = SDImageSVGCoder.shared }
+    return context
   }
 
   @ViewBuilder
@@ -162,8 +169,6 @@ struct AvatarView: View {
     return UIImage(data: data)
   }
 }
-
-// MARK: - Overlays for deterministic fallback
 
 /// Avatars decode at one of two pixel sizes rather than at every point size
 /// they are drawn at, so the same picture shown in a feed row, a toolbar and a
@@ -200,17 +205,6 @@ enum AvatarImageTier {
   func smallerMemoryCachedImage(for url: URL) -> UIImage? {
     guard self == .large else { return nil }
     return AvatarImageTier.small.memoryCachedImage(for: url)
-  }
-}
-
-private struct AnimatedFallbackOverlay: ViewModifier {
-  let publicKey: String
-
-  func body(content: Content) -> some View {
-    ZStack {
-      IdentityFaceAvatarView(identity: publicKey, animatesEyes: false)
-      content
-    }
   }
 }
 

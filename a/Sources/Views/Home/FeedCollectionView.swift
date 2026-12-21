@@ -1,8 +1,13 @@
 // a
 
+import CoreHaptics
 import SwiftData
 import SwiftUI
 import UIKit
+
+private extension EnvironmentValues {
+  @Entry var feedIsShowingPullStatus = false
+}
 
 /// The feed is a collection view because its rows are tall, self-sizing and
 /// keep arriving at both ends. `LazyVStack` places rows from estimated heights
@@ -19,6 +24,7 @@ struct FeedCollectionView<
   RowContent: View,
   FooterContent: View
 >: UIViewRepresentable where Row.ID == String {
+  @Environment(\.feedIsShowingPullStatus) private var isShowingPullStatus
   /// Cells are reconfigured only when these values change, so they must carry
   /// everything their content reads.
   let header: Header?
@@ -30,8 +36,10 @@ struct FeedCollectionView<
   /// list, not an update of this one: they show from the first row, at once,
   /// and the reading position of the old list is not carried over.
   let contentIdentity: AnyHashable?
+  let animatedInsertionID: String?
   let rowSpacing: CGFloat
   let contentInsets: NSDirectionalEdgeInsets
+  let registersAsContentScrollView: Bool
   let headerContent: ((Header) -> HeaderContent)?
   let rowContent: (Row) -> RowContent
   let footerContent: (Footer) -> FooterContent
@@ -50,8 +58,10 @@ struct FeedCollectionView<
     footer: Footer,
     scrollToTopRequest: Int = 0,
     contentIdentity: AnyHashable? = nil,
+    animatedInsertionID: String? = nil,
     rowSpacing: CGFloat,
     contentInsets: NSDirectionalEdgeInsets,
+    registersAsContentScrollView: Bool = true,
     @ViewBuilder headerContent: @escaping (Header) -> HeaderContent,
     @ViewBuilder rowContent: @escaping (Row) -> RowContent,
     @ViewBuilder footerContent: @escaping (Footer) -> FooterContent,
@@ -66,8 +76,10 @@ struct FeedCollectionView<
     self.footer = footer
     self.scrollToTopRequest = scrollToTopRequest
     self.contentIdentity = contentIdentity
+    self.animatedInsertionID = animatedInsertionID
     self.rowSpacing = rowSpacing
     self.contentInsets = contentInsets
+    self.registersAsContentScrollView = registersAsContentScrollView
     self.headerContent = headerContent
     self.rowContent = rowContent
     self.footerContent = footerContent
@@ -89,7 +101,8 @@ struct FeedCollectionView<
       spacing: rowSpacing,
       contentInsets: contentInsets
     )
-    let collectionView = UICollectionView(frame: .zero, collectionViewLayout: layout)
+    let collectionView = FeedHostingCollectionView(frame: .zero, collectionViewLayout: layout)
+    collectionView.registersAsContentScrollView = registersAsContentScrollView
     collectionView.backgroundColor = .clear
     collectionView.alwaysBounceVertical = true
     collectionView.keyboardDismissMode = .interactive
@@ -101,15 +114,27 @@ struct FeedCollectionView<
     return collectionView
   }
 
-  func updateUIView(_: UICollectionView, context: Context) {
-    context.coordinator.parent = self
-    context.coordinator.apply(
-      header: header,
-      rows: rows,
-      footer: footer,
-      scrollToTopRequest: scrollToTopRequest,
-      contentIdentity: contentIdentity
-    )
+  func updateUIView(_ collectionView: UICollectionView, context: Context) {
+    if let hostingCollectionView = collectionView as? FeedHostingCollectionView {
+      hostingCollectionView.registersAsContentScrollView = registersAsContentScrollView
+      hostingCollectionView.syncContentScrollViewRegistration()
+    }
+    context.coordinator.performUIViewUpdate {
+      context.coordinator.parent = self
+      context.coordinator.apply(
+        header: header,
+        rows: rows,
+        footer: footer,
+        scrollToTopRequest: scrollToTopRequest,
+        contentIdentity: contentIdentity
+      )
+    }
+  }
+
+  static func dismantleUIView(_ collectionView: UICollectionView, coordinator: Coordinator) {
+    if let hostingCollectionView = collectionView as? FeedHostingCollectionView {
+      hostingCollectionView.unregisterFromContentScrollView()
+    }
   }
 
   @MainActor
@@ -122,7 +147,13 @@ struct FeedCollectionView<
 
     private static var nearEndScreens: CGFloat { 2 }
 
-    var parent: FeedCollectionView
+    var parent: FeedCollectionView {
+      didSet {
+        // A drag can outlast the visible refresh. Release its top limit as
+        // soon as the status is gone, even if UIKit has not ended the drag.
+        if !parent.isShowingPullStatus { minimumOffsetWhileShowingPullStatus = nil }
+      }
+    }
 
     private weak var collectionView: UICollectionView?
     private var dataSource: UICollectionViewDiffableDataSource<Int, Item>?
@@ -137,8 +168,25 @@ struct FeedCollectionView<
     private var reportedScrollOffset: CGFloat?
     private var nearEndReportedRowCount: Int?
     private var reportedPull: (distance: CGFloat, isTracking: Bool)?
+    private var minimumOffsetWhileShowingPullStatus: CGFloat?
     private var isApplyingUpdate = false
+    private var isUpdatingUIView = false
     private var hasDeferredReport = false
+    private var pendingApply: PendingApply?
+
+    private struct PendingApply {
+      let header: Header?
+      let rows: [Row]
+      let footer: Footer
+      let scrollToTopRequest: Int
+      let contentIdentity: AnyHashable?
+    }
+
+    func performUIViewUpdate(_ updates: () -> Void) {
+      isUpdatingUIView = true
+      defer { isUpdatingUIView = false }
+      updates()
+    }
 
     init(parent: FeedCollectionView) {
       self.parent = parent
@@ -223,11 +271,30 @@ struct FeedCollectionView<
       scrollToTopRequest: Int,
       contentIdentity: AnyHashable?
     ) {
-      guard collectionView != nil, let dataSource else { return }
+      guard let collectionView, let dataSource else { return }
+
+      let isNewList = hasApplied && contentIdentity != self.contentIdentity
+      let isScrollToTop = hasApplied && self.scrollToTopRequest != scrollToTopRequest
+      if hasApplied,
+        !isNewList,
+        !isScrollToTop,
+        collectionView.window != nil,
+        isOverscrollMoving(in: collectionView)
+      {
+        pendingApply = PendingApply(
+          header: header,
+          rows: rows,
+          footer: footer,
+          scrollToTopRequest: scrollToTopRequest,
+          contentIdentity: contentIdentity
+        )
+        return
+      }
+      pendingApply = nil
+
       isApplyingUpdate = true
       defer { isApplyingUpdate = false }
 
-      let isNewList = hasApplied && contentIdentity != self.contentIdentity
       self.contentIdentity = contentIdentity
 
       let newIDs = rows.map(\.id)
@@ -247,6 +314,10 @@ struct FeedCollectionView<
         // Another list's rows have no place in this one's reading position.
         let anchor = structureChanged && !isNewList && !isAtTop
           ? visibleAnchor(surviving: newRowsByID) : nil
+        let animateInsertion = !isNewList && isAtTop && !UIAccessibility.isReduceMotionEnabled
+          && parent.animatedInsertionID.map { id in
+            rowsByID[id] == nil && newRowsByID[id] != nil && newIDs.filter { $0 != id } == orderedIDs
+          } == true
         hasApplied = true
         self.header = header
         rowsByID = newRowsByID
@@ -275,7 +346,7 @@ struct FeedCollectionView<
         if !existing.isEmpty {
           snapshot.reconfigureItems(existing)
         }
-        dataSource.apply(snapshot, animatingDifferences: false)
+        dataSource.apply(snapshot, animatingDifferences: animateInsertion)
 
         if let anchor {
           restore(anchor)
@@ -284,7 +355,7 @@ struct FeedCollectionView<
 
       if isNewList {
         showFirstRow()
-        if let collectionView, collectionView.window != nil, collectionView.bounds.width > 0 {
+        if collectionView.window != nil, collectionView.bounds.width > 0 {
           collectionView.setNeedsLayout()
         }
       }
@@ -380,10 +451,32 @@ struct FeedCollectionView<
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
       isScrollingToTop = false
+      // Let the first pull settle naturally. A new drag while its status is
+      // visible can scroll through posts without stretching the top again.
+      minimumOffsetWhileShowingPullStatus = parent.isShowingPullStatus
+        ? min(scrollView.contentOffset.y, -scrollView.adjustedContentInset.top)
+        : nil
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
-      reportScrollState()
+      if let minimum = minimumOffsetWhileShowingPullStatus {
+        let top = -scrollView.adjustedContentInset.top
+        let limit = min(top, max(minimum, scrollView.contentOffset.y))
+        minimumOffsetWhileShowingPullStatus = limit
+        if scrollView.contentOffset.y < limit {
+          scrollView.contentOffset.y = limit
+        }
+      }
+      let canRunSynchronously = !isApplyingUpdate && !isUpdatingUIView
+        && scrollView.window != nil
+        && (scrollView.isDragging || scrollView.isDecelerating)
+      if canRunSynchronously {
+        hasDeferredReport = false
+        reportScrollState()
+        flushPendingApplyIfSettled()
+      } else {
+        scheduleScrollStateReport()
+      }
     }
 
     func scrollViewWillEndDragging(
@@ -391,20 +484,61 @@ struct FeedCollectionView<
       withVelocity velocity: CGPoint,
       targetContentOffset: UnsafeMutablePointer<CGPoint>
     ) {
-      reportScrollState()
+      if let minimum = minimumOffsetWhileShowingPullStatus {
+        targetContentOffset.pointee.y = max(targetContentOffset.pointee.y, minimum)
+        reportScrollState()
+        return
+      }
+      reportScrollState(isEndingDrag: true)
       parent.onDragEnded()
     }
 
-    private func reportScrollState() {
-      // Updates applied from `updateUIView` move the offset while SwiftUI is
-      // rendering; the parent's state can only change once that update ends.
-      if isApplyingUpdate {
-        guard !hasDeferredReport else { return }
-        hasDeferredReport = true
-        Task { @MainActor [weak self] in
-          self?.hasDeferredReport = false
-          self?.reportScrollState()
-        }
+    func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+      if !decelerate {
+        minimumOffsetWhileShowingPullStatus = nil
+        flushPendingApplyIfSettled(ignoringScrollState: true)
+      }
+    }
+
+    func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+      minimumOffsetWhileShowingPullStatus = nil
+      flushPendingApplyIfSettled(ignoringScrollState: true)
+    }
+
+    private func isOverscrollMoving(in scrollView: UIScrollView) -> Bool {
+      (scrollView.isDragging || scrollView.isDecelerating)
+        && scrollView.contentOffset.y < -scrollView.adjustedContentInset.top - 1
+    }
+
+    private func flushPendingApplyIfSettled(ignoringScrollState: Bool = false) {
+      guard let collectionView, let pending = pendingApply else { return }
+      guard ignoringScrollState || !isOverscrollMoving(in: collectionView) else { return }
+      pendingApply = nil
+      apply(
+        header: pending.header,
+        rows: pending.rows,
+        footer: pending.footer,
+        scrollToTopRequest: pending.scrollToTopRequest,
+        contentIdentity: pending.contentIdentity
+      )
+    }
+
+    private func scheduleScrollStateReport() {
+      // UIKit also calls didScroll when SwiftUI is placing the hosted view.
+      // Coalesce these notifications outside the current view update.
+      guard !hasDeferredReport else { return }
+      hasDeferredReport = true
+      Task { @MainActor [weak self] in
+        guard let self, self.hasDeferredReport else { return }
+        self.hasDeferredReport = false
+        self.reportScrollState()
+        self.flushPendingApplyIfSettled()
+      }
+    }
+
+    private func reportScrollState(isEndingDrag: Bool = false) {
+      guard !isApplyingUpdate else {
+        scheduleScrollStateReport()
         return
       }
 
@@ -416,7 +550,9 @@ struct FeedCollectionView<
         parent.onScrollOffsetChange(offset)
       }
 
-      let pull = (distance: max(0, -offset), isTracking: collectionView.isTracking)
+      let isTrackingPull = minimumOffsetWhileShowingPullStatus == nil
+        && (isEndingDrag || collectionView.isTracking)
+      let pull = (distance: max(0, -offset), isTracking: isTrackingPull)
       if reportedPull?.distance != pull.distance || reportedPull?.isTracking != pull.isTracking {
         reportedPull = pull
         parent.onPull(pull.distance, pull.isTracking)
@@ -441,8 +577,10 @@ extension FeedCollectionView where Header == Never, HeaderContent == EmptyView {
     footer: Footer,
     scrollToTopRequest: Int = 0,
     contentIdentity: AnyHashable? = nil,
+    animatedInsertionID: String? = nil,
     rowSpacing: CGFloat,
     contentInsets: NSDirectionalEdgeInsets,
+    registersAsContentScrollView: Bool = true,
     @ViewBuilder rowContent: @escaping (Row) -> RowContent,
     @ViewBuilder footerContent: @escaping (Footer) -> FooterContent,
     onNearEnd: @escaping () -> Void,
@@ -456,8 +594,10 @@ extension FeedCollectionView where Header == Never, HeaderContent == EmptyView {
     self.footer = footer
     self.scrollToTopRequest = scrollToTopRequest
     self.contentIdentity = contentIdentity
+    self.animatedInsertionID = animatedInsertionID
     self.rowSpacing = rowSpacing
     self.contentInsets = contentInsets
+    self.registersAsContentScrollView = registersAsContentScrollView
     self.headerContent = nil
     self.rowContent = rowContent
     self.footerContent = footerContent
@@ -474,25 +614,59 @@ extension FeedCollectionView where Header == Never, HeaderContent == EmptyView {
 /// and repeats the launch snake pass while the released refresh is in flight.
 @MainActor
 final class FeedPullRefresh: ObservableObject {
+  enum Action: Equatable {
+    case nextPost
+    case refresh
+  }
+
   static let triggerDistance: CGFloat = 72
+  static let nextPostTriggerDistance: CGFloat = 30
   static let indicatorMinimumHeight: CGFloat = 44
+  private static let logoRevealDistance: CGFloat = 44
 
   @Published private(set) var progress: CGFloat = 0
   @Published private(set) var scale: CGFloat = 1
-  @Published private(set) var isArmed = false
+  @Published private(set) var armedAction: Action?
+  @Published private var hasNextPostStage = false
+  @Published private var hasFullRefreshStage = true
   @Published private(set) var isRefreshing = false
   @Published private(set) var isRevealingRefresh = false
-  @Published private(set) var refreshHeaderHeight = FeedPullRefresh.indicatorMinimumHeight
+  @Published private(set) var pullDistance: CGFloat = 0
   private var refreshTask: Task<Void, Never>?
   private var didFinishRefreshAction = false
+  private let pullHaptics = CHHapticEngine.capabilitiesForHardware().supportsHaptics
+    ? FeedPullHaptics() : nil
+  private var hapticState = FeedPullHapticState()
+
+  var showsNextPostHint: Bool {
+    hasNextPostStage && progress > 0 && (!hasFullRefreshStage || progress < logoStartProgress)
+  }
+
+  var logoDrawProgress: CGFloat {
+    max(0, (progress - logoStartProgress) / (1 - logoStartProgress))
+  }
+
+  var showsRefreshHint: Bool {
+    hasFullRefreshStage && hasNextPostStage && armedAction != nil && logoDrawProgress >= 0.5
+  }
+
+  var refreshHintOpacity: Double {
+    showsRefreshHint ? Double((logoDrawProgress - 0.5) * 2) : 0
+  }
+
+  private var logoStartProgress: CGFloat {
+    hasNextPostStage ? Self.logoRevealDistance / Self.triggerDistance : 0
+  }
 
   func updatePull(distance: CGFloat, isTracking: Bool) {
-    guard !isRefreshing else { return }
+    updatePull(distance: distance, isTracking: isTracking, offersNextPost: false)
+  }
 
-    let refreshHeaderHeight = max(Self.indicatorMinimumHeight, distance)
-    if self.refreshHeaderHeight != refreshHeaderHeight {
-      self.refreshHeaderHeight = refreshHeaderHeight
-    }
+  func updatePull(
+    distance: CGFloat, isTracking: Bool, offersNextPost: Bool, offersFullRefresh: Bool = true
+  ) {
+    recordPullDistance(distance)
+    guard !isRefreshing, refreshTask == nil else { return }
 
     let step = Int(min(distance / Self.triggerDistance, 1) * 100)
     let progress = CGFloat(step) / 100
@@ -502,65 +676,102 @@ final class FeedPullRefresh: ObservableObject {
       }
       self.progress = progress
     }
+    if hasNextPostStage != offersNextPost {
+      hasNextPostStage = offersNextPost
+    }
+    if hasFullRefreshStage != offersFullRefresh {
+      hasFullRefreshStage = offersFullRefresh
+    }
 
+    if !isTracking || !offersNextPost { endPullHaptics() }
     guard isTracking else { return }
-    let isArmed = progress >= 1
-    if self.isArmed != isArmed {
-      self.isArmed = isArmed
+    let action: Action?
+    if offersFullRefresh && distance >= Self.triggerDistance {
+      action = .refresh
+    } else if offersNextPost && distance >= Self.nextPostTriggerDistance {
+      action = .nextPost
+    } else {
+      action = nil
+    }
+    if armedAction != action { armedAction = action }
+    if offersNextPost, let pullHaptics {
+      let hapticDistance = offersFullRefresh ? distance : min(distance, Self.nextPostTriggerDistance)
+      let feedback = hapticState.update(distance: hapticDistance, action: action)
+      pullHaptics.setIntensity(feedback.intensity)
+      if let tick = feedback.tick { pullHaptics.playTick(tick) }
     }
   }
 
-  /// Returns whether the released pull asks for a refresh.
-  func dragEnded() -> Bool {
-    isArmed
+  func recordPullDistance(_ distance: CGFloat) {
+    if pullDistance != distance { pullDistance = distance }
+  }
+
+  func clearGesturePreview() {
+    endPullHaptics()
+    progress = 0
+    armedAction = nil
+    hasNextPostStage = false
+  }
+
+  func dragEnded() -> Action? {
+    endPullHaptics()
+    defer { armedAction = nil }
+    return armedAction
+  }
+
+  func endPullHaptics() {
+    hapticState = FeedPullHapticState()
+    pullHaptics?.setIntensity(0)
   }
 
   func refresh(
     revealingHeader: Bool = false,
     _ action: @escaping @MainActor () async -> Void
   ) {
-    guard !isRefreshing else { return }
+    guard !isRefreshing, refreshTask == nil else { return }
 
+    endPullHaptics()
     didFinishRefreshAction = false
     var triggerTransaction = Transaction(animation: nil)
     triggerTransaction.disablesAnimations = true
     withTransaction(triggerTransaction) {
-      isArmed = false
+      armedAction = nil
+      hasNextPostStage = false
       scale = 1
       isRevealingRefresh = revealingHeader
       progress = revealingHeader ? 0 : 1
       isRefreshing = true
     }
 
-    if revealingHeader {
-      refreshHeaderHeight = Self.indicatorMinimumHeight
+    if !revealingHeader {
+      scale = 1
+    } else {
       withAnimation(.easeInOut(duration: 0.28), completionCriteria: .logicallyComplete) {
         progress = 1
-        scale = 1.08
+        scale = 1
       } completion: {
         self.isRevealingRefresh = false
         if self.didFinishRefreshAction {
           self.finishRefresh()
         }
       }
-    } else {
-      withAnimation(.easeInOut(duration: 0.14)) {
-        scale = 1.08
-      }
-      withAnimation(.spring(response: 0.32, dampingFraction: 0.88)) {
-        refreshHeaderHeight = Self.indicatorMinimumHeight
-      }
     }
 
-    refreshTask?.cancel()
     refreshTask = Task { @MainActor in
       await action()
       guard !Task.isCancelled else { return }
-      if self.isRevealingRefresh {
-        self.didFinishRefreshAction = true
-      } else {
-        self.finishRefresh()
-      }
+      self.finishPresentation()
+      self.refreshTask = nil
+    }
+  }
+
+  /// The visible refresh can finish while its request fills in slower sources.
+  func finishPresentation() {
+    guard isRefreshing else { return }
+    if isRevealingRefresh {
+      didFinishRefreshAction = true
+    } else {
+      finishRefresh()
     }
   }
 
@@ -571,121 +782,314 @@ final class FeedPullRefresh: ObservableObject {
       scale = 0
       isRefreshing = false
     }
-    refreshTask = nil
   }
 
   func reset() {
+    clearGesturePreview()
     refreshTask?.cancel()
     refreshTask = nil
-    progress = 0
     scale = 1
-    isArmed = false
     isRefreshing = false
     isRevealingRefresh = false
-    refreshHeaderHeight = Self.indicatorMinimumHeight
+    pullDistance = 0
     didFinishRefreshAction = false
   }
 }
 
+/// Two soft ramps with one detent per stage while the finger is down.
+struct FeedPullHapticState {
+  private var furthestAction: FeedPullRefresh.Action?
+
+  @MainActor
+  mutating func update(distance: CGFloat, action: FeedPullRefresh.Action?)
+    -> (intensity: Float, tick: FeedPullRefresh.Action?)
+  {
+    if action == .refresh, furthestAction != .refresh {
+      furthestAction = .refresh
+      return (0, .refresh)
+    }
+    if action == .nextPost, furthestAction == nil {
+      furthestAction = .nextPost
+      return (0, .nextPost)
+    }
+    if furthestAction == .refresh { return (0, nil) }
+
+    let nextPostDistance = FeedPullRefresh.nextPostTriggerDistance
+    if distance >= nextPostDistance {
+      let fraction = (distance - nextPostDistance) / (FeedPullRefresh.triggerDistance - nextPostDistance)
+      return (Float(fraction) * 0.34, nil)
+    }
+    if furthestAction == nil {
+      let startDistance: CGFloat = 6
+      let fraction = max(0, (distance - startDistance) / (nextPostDistance - startDistance))
+      return (Float(fraction) * 0.24, nil)
+    }
+    return (0, nil)
+  }
+}
+
+/// SwiftUI's sensory feedback handles discrete effects. Core Haptics lets the
+/// native motor follow the changing distance of the existing scroll gesture.
+/// The scroll callback plays the detents immediately even on a pull that
+/// crosses a threshold before the continuous engine finishes starting.
+@MainActor
+private final class FeedPullHaptics {
+  private var engine: CHHapticEngine?
+  private var player: (any CHHapticAdvancedPatternPlayer)?
+  private var isStarting = false
+  private var isRunning = false
+  private var intensity: Float = 0
+  private let nextPostTick = UIImpactFeedbackGenerator(style: .soft)
+  private let refreshTick = UIImpactFeedbackGenerator(style: .rigid)
+
+  func setIntensity(_ value: Float) {
+    let intensity = (value * 100).rounded() / 100
+    guard self.intensity != intensity else { return }
+    self.intensity = intensity
+    if intensity == 0 {
+      try? player?.stop(atTime: CHHapticTimeImmediate)
+      player = nil
+      return
+    }
+    if isRunning {
+      updatePlayer()
+    } else if !isStarting {
+      startEngine()
+    }
+  }
+
+  func playTick(_ action: FeedPullRefresh.Action) {
+    switch action {
+    case .nextPost: nextPostTick.impactOccurred(intensity: 0.65)
+    case .refresh: refreshTick.impactOccurred(intensity: 0.85)
+    }
+  }
+
+  private func startEngine() {
+    if engine == nil, let engine = try? CHHapticEngine() {
+      engine.playsHapticsOnly = true
+      engine.isAutoShutdownEnabled = true
+      engine.stoppedHandler = { [weak self] _ in
+        Task { @MainActor in self?.clearPlayer() }
+      }
+      engine.resetHandler = { [weak self] in
+        Task { @MainActor in self?.clearPlayer() }
+      }
+      self.engine = engine
+    }
+    guard let engine else { return }
+    isStarting = true
+    engine.start { [weak self] error in
+      let started = error == nil
+      Task { @MainActor in
+        guard let self else { return }
+        self.isStarting = false
+        self.isRunning = started
+        if started && self.intensity > 0 { self.updatePlayer() }
+      }
+    }
+  }
+
+  private func updatePlayer() {
+    guard let engine else { return }
+    let level = CHHapticDynamicParameter(parameterID: .hapticIntensityControl, value: intensity, relativeTime: 0)
+    do {
+      if let player {
+        try player.sendParameters([level], atTime: CHHapticTimeImmediate)
+      } else {
+        let continuous = CHHapticEvent(
+          eventType: .hapticContinuous,
+          parameters: [
+            CHHapticEventParameter(parameterID: .hapticIntensity, value: 1),
+            CHHapticEventParameter(parameterID: .hapticSharpness, value: 0.15),
+          ],
+          relativeTime: 0,
+          duration: 30
+        )
+        let pattern = try CHHapticPattern(events: [continuous], parameters: [level])
+        let player = try engine.makeAdvancedPlayer(with: pattern)
+        try player.start(atTime: CHHapticTimeImmediate)
+        self.player = player
+      }
+    } catch {
+      try? player?.stop(atTime: CHHapticTimeImmediate)
+      clearPlayer()
+    }
+  }
+
+  private func clearPlayer() {
+    player = nil
+    isRunning = false
+  }
+}
+
+struct FeedPullStatusLabel: View {
+  let message: Text
+  var isShimmering = true
+
+  var body: some View {
+    message
+      .font(.subheadline)
+      .foregroundStyle(.secondary)
+      .monospacedDigit()
+      .lineLimit(1)
+      .contentTransition(.identity)
+      .transaction { $0.animation = nil }
+      .skeletonShimmer(isActive: isShimmering)
+      .frame(maxWidth: .infinity)
+  }
+}
+
 struct FeedRefreshIndicator: View {
+  static let logoSize: CGFloat = 28
+  static let statusSpacing: CGFloat = 4
+
   @ObservedObject var pullRefresh: FeedPullRefresh
+  var refreshStatus: Text? = nil
+  @ScaledMetric(relativeTo: .subheadline) private var statusLineHeight: CGFloat = 24
 
   private var isVisible: Bool {
     pullRefresh.progress > 0 && pullRefresh.scale > 0.01
   }
 
+  private var statusLine: Text? {
+    if pullRefresh.isRefreshing { return refreshStatus }
+    guard refreshStatus != nil, pullRefresh.showsRefreshHint else { return nil }
+    return pullRefresh.armedAction == .refresh
+      ? Text("Release to refresh")
+      : Text("Keep pulling to refresh")
+  }
+
+  private var statusLineOpacity: Double {
+    if pullRefresh.isRefreshing { return 1 }
+    guard statusLine != nil else { return 0 }
+    return pullRefresh.refreshHintOpacity
+  }
+
+  private var nextPostHintOpacity: Double {
+    guard pullRefresh.showsNextPostHint else { return 0 }
+    return min(pullRefresh.progress * FeedPullRefresh.triggerDistance / FeedPullRefresh.nextPostTriggerDistance, 1)
+  }
+
   var body: some View {
-    Group {
-      if pullRefresh.isRevealingRefresh {
-        ALogoView(drawProgress: pullRefresh.progress)
-      } else if pullRefresh.isRefreshing {
-        ALogoSnakeLoader(startsFullyDrawn: true)
-      } else {
-        ALogoView(drawProgress: pullRefresh.progress)
+    let currentStatus = statusLine
+    ZStack {
+      Text("Load Next Post")
+        .font(.subheadline.weight(.semibold))
+        .foregroundStyle(pullRefresh.armedAction == .nextPost ? .primary : .secondary)
+        .multilineTextAlignment(.center)
+        .fixedSize(horizontal: false, vertical: true)
+        .opacity(nextPostHintOpacity)
+        .accessibilityHidden(!pullRefresh.showsNextPostHint)
+        .accessibilityValue(pullRefresh.armedAction == .nextPost ? "Release to load" : "")
+
+      VStack(spacing: Self.statusSpacing) {
+        ZStack {
+          ALogoView(drawProgress: pullRefresh.logoDrawProgress)
+            .opacity(pullRefresh.isRefreshing && !pullRefresh.isRevealingRefresh ? 0 : 1)
+
+          if pullRefresh.isRefreshing && !pullRefresh.isRevealingRefresh {
+            ALogoSnakeLoader(startsFullyDrawn: true)
+          }
+        }
+        .frame(width: Self.logoSize, height: Self.logoSize)
+        .scaleEffect(pullRefresh.scale)
+        .accessibilityLabel(pullRefresh.isRefreshing ? "Refreshing" : "Pull to refresh")
+        .accessibilityValue(pullRefresh.armedAction == .refresh ? "Release to refresh" : "")
+        .accessibilityHidden(currentStatus != nil || pullRefresh.showsNextPostHint)
+
+        // Reserve the status line's height even while invisible so fading
+        // hints in or switching to a shimmering job state never shifts the logo.
+        if refreshStatus != nil {
+          FeedPullStatusLabel(
+            message: currentStatus ?? Text(verbatim: " "),
+            isShimmering: pullRefresh.isRefreshing
+          )
+          .frame(height: statusLineHeight)
+          .padding(.horizontal)
+          .opacity(statusLineOpacity)
+          .accessibilityHidden(currentStatus == nil || pullRefresh.showsNextPostHint)
+        }
       }
+      .opacity(pullRefresh.showsNextPostHint ? 0 : 1)
     }
-    .frame(width: 28, height: 28)
-    .scaleEffect(pullRefresh.scale)
     .opacity(isVisible ? 1 : 0)
     .animation(.easeInOut(duration: 0.18), value: isVisible)
     .allowsHitTesting(false)
     .accessibilityHidden(!isVisible)
-    .accessibilityLabel(pullRefresh.isRefreshing ? "Refreshing" : "Pull to refresh")
-    .accessibilityValue(pullRefresh.isArmed ? "Release to refresh" : "")
   }
 }
 
 struct FeedRefreshContainer<Content: View>: View {
   @ObservedObject var pullRefresh: FeedPullRefresh
+  @ScaledMetric(relativeTo: .subheadline) private var statusLineHeight: CGFloat = 24
+  private let refreshStatus: Text?
+  private let nextPostStatus: Text?
   private let content: Content
 
   init(
     pullRefresh: FeedPullRefresh,
+    refreshStatus: Text? = nil,
+    nextPostStatus: Text? = nil,
     @ViewBuilder content: () -> Content
   ) {
     self.pullRefresh = pullRefresh
+    self.refreshStatus = refreshStatus
+    self.nextPostStatus = nextPostStatus
     self.content = content()
   }
 
-  private var pullIndicatorHeight: CGFloat {
-    FeedPullRefresh.indicatorMinimumHeight * min(max(pullRefresh.progress, 0), 1)
-  }
-
-  private var refreshHeaderExcess: CGFloat {
-    max(
-      0,
-      pullRefresh.refreshHeaderHeight - FeedPullRefresh.indicatorMinimumHeight
+  private var refreshIndicatorHeight: CGFloat {
+    guard refreshStatus != nil else { return FeedPullRefresh.indicatorMinimumHeight }
+    return max(
+      FeedPullRefresh.indicatorMinimumHeight,
+      FeedRefreshIndicator.logoSize + FeedRefreshIndicator.statusSpacing + statusLineHeight
     )
   }
 
-  private var revealedHeaderHeight: CGFloat {
-    FeedPullRefresh.indicatorMinimumHeight * min(max(pullRefresh.progress, 0), 1)
+  private var indicatorHeight: CGFloat {
+    if nextPostStatus != nil { return statusLineHeight }
+    if pullRefresh.isRefreshing {
+      return pullRefresh.isRevealingRefresh
+        ? refreshIndicatorHeight * pullRefresh.progress
+        : refreshIndicatorHeight
+    }
+    if refreshStatus != nil {
+      return refreshIndicatorHeight * pullRefresh.progress
+    }
+    return FeedPullRefresh.indicatorMinimumHeight * pullRefresh.progress
+  }
+
+  private var isShowingLoad: Bool {
+    pullRefresh.isRefreshing || nextPostStatus != nil
+  }
+
+  private var additionalSpace: CGFloat {
+    guard isShowingLoad else { return 0 }
+    // The collection's rubber band already opened this space. Take over only
+    // the part that closes as it returns, keeping the collection viewport and
+    // row layout stable throughout the pull and the handoff.
+    return max(0, indicatorHeight - pullRefresh.pullDistance)
   }
 
   var body: some View {
     ZStack(alignment: .top) {
-      VStack(spacing: 0) {
-        if pullRefresh.isRefreshing {
-          ALogoView()
-            .frame(width: 28, height: 28)
-            .opacity(0)
-            .frame(
-              height: pullRefresh.isRevealingRefresh ? revealedHeaderHeight : nil
-            )
-            .frame(
-              minHeight: pullRefresh.isRevealingRefresh
-                ? 0
-                : FeedPullRefresh.indicatorMinimumHeight
-            )
-            .padding(.bottom, pullRefresh.isRevealingRefresh ? 0 : refreshHeaderExcess)
+      content
+        .environment(\.feedIsShowingPullStatus, isShowingLoad)
+        .offset(y: additionalSpace)
+        .animation(.easeOut(duration: 0.18), value: isShowingLoad)
+
+      Group {
+        if let nextPostStatus {
+          FeedPullStatusLabel(message: nextPostStatus)
+            .padding(.horizontal)
+        } else {
+          FeedRefreshIndicator(pullRefresh: pullRefresh, refreshStatus: refreshStatus)
         }
-
-        content
       }
-
-      FeedRefreshIndicator(pullRefresh: pullRefresh)
-        .frame(maxWidth: .infinity)
-        .frame(
-          minHeight: pullRefresh.isRefreshing && !pullRefresh.isRevealingRefresh
-            ? FeedPullRefresh.indicatorMinimumHeight
-            : 0,
-          idealHeight: pullRefresh.isRevealingRefresh
-            ? revealedHeaderHeight
-            : pullRefresh.isRefreshing
-              ? FeedPullRefresh.indicatorMinimumHeight
-              : pullIndicatorHeight,
-          maxHeight: pullRefresh.isRefreshing && !pullRefresh.isRevealingRefresh
-            ? nil
-            : pullRefresh.isRevealingRefresh
-              ? revealedHeaderHeight
-              : pullIndicatorHeight
-        )
-        .padding(
-          .bottom,
-          pullRefresh.isRefreshing && !pullRefresh.isRevealingRefresh
-            ? refreshHeaderExcess
-            : 0
-        )
+      .frame(maxWidth: .infinity)
+      .frame(height: indicatorHeight)
+      .allowsHitTesting(false)
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
   }
@@ -726,5 +1130,109 @@ private struct FeedCellEnvironmentModifier: ViewModifier {
 extension View {
   func feedCellEnvironment(_ environment: FeedCellEnvironment) -> some View {
     modifier(FeedCellEnvironmentModifier(environment: environment, coordinator: environment.coordinator))
+  }
+}
+
+/// Bridges a UIKit `UICollectionView` hosted inside SwiftUI back to its
+/// screen and selected tab. SwiftUI's tab and navigation containers can
+/// host the UIKit list at different levels; both bars need its scroll view.
+private final class FeedHostingCollectionView: UICollectionView {
+  var registersAsContentScrollView = true {
+    didSet {
+      guard oldValue != registersAsContentScrollView else { return }
+      syncContentScrollViewRegistration()
+    }
+  }
+
+  private weak var registeredViewController: UIViewController?
+  private weak var registeredTabContent: UIViewController?
+
+  override func didMoveToWindow() {
+    super.didMoveToWindow()
+    syncContentScrollViewRegistration()
+  }
+
+  override func layoutSubviews() {
+    super.layoutSubviews()
+    if registersAsContentScrollView { syncContentScrollViewRegistration() }
+  }
+
+  func syncContentScrollViewRegistration() {
+    guard registersAsContentScrollView, window != nil else {
+      unregisterFromContentScrollView()
+      return
+    }
+    guard let owner = nearestViewController else { return }
+    register(with: owner)
+    registerTabContent(for: owner)
+  }
+
+  func unregisterFromContentScrollView() {
+    unregisterFromTabContent()
+    guard let registeredViewController else { return }
+    for edge: NSDirectionalRectEdge in [.top, .bottom] {
+      if registeredViewController.contentScrollView(for: edge) === self {
+        registeredViewController.setContentScrollView(nil, for: edge)
+      }
+    }
+    self.registeredViewController = nil
+  }
+
+  private func register(with viewController: UIViewController) {
+    if registeredViewController !== viewController {
+      unregisterFromContentScrollView()
+      registeredViewController = viewController
+    }
+    if viewController.contentScrollView(for: .bottom) !== self
+      || viewController.contentScrollView(for: .top) !== self
+    {
+      viewController.setContentScrollView(self, for: .all)
+    }
+  }
+
+  private func registerTabContent(for owner: UIViewController) {
+    let selected = owner.tabBarController?.selectedViewController
+    let visible = owner.navigationController?.topViewController ?? owner
+    guard let selected, selected !== owner,
+      contains(owner, in: selected), contains(owner, in: visible)
+    else {
+      unregisterFromTabContent()
+      return
+    }
+
+    if registeredTabContent !== selected {
+      unregisterFromTabContent()
+      registeredTabContent = selected
+    }
+    if selected.contentScrollView(for: .bottom) !== self {
+      selected.setContentScrollView(self, for: .bottom)
+    }
+  }
+
+  private func unregisterFromTabContent() {
+    if let registeredTabContent, registeredTabContent.contentScrollView(for: .bottom) === self {
+      registeredTabContent.setContentScrollView(nil, for: .bottom)
+    }
+    registeredTabContent = nil
+  }
+
+  private func contains(_ controller: UIViewController, in ancestor: UIViewController) -> Bool {
+    var current: UIViewController? = controller
+    while let candidate = current {
+      if candidate === ancestor { return true }
+      current = candidate.parent
+    }
+    return false
+  }
+
+  private var nearestViewController: UIViewController? {
+    var responder: UIResponder? = next
+    while let current = responder {
+      if let viewController = current as? UIViewController {
+        return viewController
+      }
+      responder = current.next
+    }
+    return nil
   }
 }
