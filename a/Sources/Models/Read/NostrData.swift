@@ -399,17 +399,14 @@ class NostrData: ObservableObject {
     "wss://relay.damus.io",
   ]
 
-  @Published private(set) var isNetworkEnabled =
-    UserDefaults.standard.object(forKey: NostrData.networkEnabledDefaultsKey) as? Bool ?? true
+  @Published private(set) var isNetworkEnabled: Bool
 
   /// Incremented synchronously when local data is wiped so screens clear stale in-memory rows.
   @Published private(set) var localDataResetToken = 0
   /// Incremented once the wipe has emptied the event store and re-bootstrapped relays.
   @Published private(set) var localDataEpoch = 0
 
-  @Published var lastSeenDate = Date(
-    timeIntervalSince1970: Double(
-      UserDefaults.standard.integer(forKey: NostrData.lastSeenDefaultsKey)))
+  @Published var lastSeenDate: Date
 
   @ObservedObject var storedRelays: StoredRelays
 
@@ -462,6 +459,7 @@ class NostrData: ObservableObject {
   private let profileTextNoteFetchCooldown: TimeInterval = 15
   private let activityFetchCooldown: TimeInterval = 15
   let modelContainer: ModelContainer
+  private let defaults: UserDefaults
   private lazy var relayPersistenceActor = RelayPersistenceActor(modelContainer: modelContainer)
   private lazy var zapReceiptValidator = ZapReceiptValidator(modelContainer: modelContainer)
   private var profileCacheMaintenanceTask: Task<Void, Never>?
@@ -469,20 +467,22 @@ class NostrData: ObservableObject {
   @MainActor private lazy var ownReactionBackfill = OwnReactionBackfill()
   static let shared = NostrData()
 
-  private init() {
-    if UserDefaults.standard.integer(forKey: NostrData.lastSeenDefaultsKey) == 0 {
-      UserDefaults.standard.setValue(
-        Timestamp(date: Date.now).timestamp, forKey: NostrData.lastSeenDefaultsKey)
-      self.lastSeenDate = Date(
-        timeIntervalSince1970: Double(
-          UserDefaults.standard.integer(forKey: NostrData.lastSeenDefaultsKey)))
-    }
-
+  private convenience init() {
     Self.resetLocalStoreIfNeeded()
+    self.init(modelContainer: Self.makeModelContainer(), defaults: .standard)
+  }
 
-    let container = Self.makeModelContainer()
-    self.modelContainer = container
-    self.storedRelays = StoredRelays(modelContainer: container)
+  init(modelContainer: ModelContainer, defaults: UserDefaults) {
+    self.modelContainer = modelContainer
+    self.defaults = defaults
+    self.isNetworkEnabled = defaults.object(forKey: Self.networkEnabledDefaultsKey) as? Bool ?? true
+    let savedTimestamp = defaults.integer(forKey: Self.lastSeenDefaultsKey)
+    let timestamp = savedTimestamp == 0 ? Timestamp(date: .now).timestamp : savedTimestamp
+    if savedTimestamp == 0 {
+      defaults.setValue(timestamp, forKey: Self.lastSeenDefaultsKey)
+    }
+    self.lastSeenDate = Date(timeIntervalSince1970: Double(timestamp))
+    self.storedRelays = StoredRelays(modelContainer: modelContainer, defaults: defaults)
   }
 
   private static func resetLocalStoreIfNeeded() {
@@ -570,7 +570,7 @@ class NostrData: ObservableObject {
     guard isNetworkEnabled != isEnabled else { return }
 
     isNetworkEnabled = isEnabled
-    UserDefaults.standard.set(isEnabled, forKey: Self.networkEnabledDefaultsKey)
+    defaults.set(isEnabled, forKey: Self.networkEnabledDefaultsKey)
 
     if isEnabled {
       bootstrapConfiguredRelays()
@@ -2301,11 +2301,9 @@ class NostrData: ObservableObject {
   }
 
   func updateLastSeenDate(to date: Date) {
-    UserDefaults.standard.setValue(
-      Timestamp(date: date).timestamp, forKey: NostrData.lastSeenDefaultsKey)
-    self.lastSeenDate = Date(
-      timeIntervalSince1970: Double(
-        UserDefaults.standard.integer(forKey: NostrData.lastSeenDefaultsKey)))
+    let timestamp = Timestamp(date: date).timestamp
+    defaults.setValue(timestamp, forKey: Self.lastSeenDefaultsKey)
+    self.lastSeenDate = Date(timeIntervalSince1970: Double(timestamp))
   }
 
   private func notifyPersistedActivityItems(_ items: [ActivityItem]) {

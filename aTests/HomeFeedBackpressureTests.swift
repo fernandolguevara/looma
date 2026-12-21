@@ -13,6 +13,14 @@ private func makeStore() throws -> NostrEventStore {
   try NostrEventStore(writer: DatabaseQueue())
 }
 
+private func makeOfflineFeedData(suiteName: String) throws -> NostrData {
+  let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+  defaults.set(false, forKey: NostrData.networkEnabledDefaultsKey)
+  let configuration = ModelConfiguration(isStoredInMemoryOnly: true)
+  let container = try ModelContainer(for: RelayItem.self, configurations: configuration)
+  return NostrData(modelContainer: container, defaults: defaults)
+}
+
 /// A signed note for those stores; keys are small test scalars.
 private func storedNote(
   by privateKey: String,
@@ -1202,6 +1210,12 @@ final class HomeFeedBackpressureTests: XCTestCase {
 
   @MainActor
   func testCrewRefreshPresentsVerifiedRowsWhileAnotherSourceIsStillPending() async throws {
+    let suite = UUID().uuidString
+    let data = try makeOfflineFeedData(suiteName: suite)
+    defer {
+      withExtendedLifetime(data) {}
+      UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+    }
     let store = try makeStore()
     let ingester = RelayEventIngester(store: store)
     let key = String(repeating: "1", count: 64)
@@ -1223,7 +1237,7 @@ final class HomeFeedBackpressureTests: XCTestCase {
         return FeedPage(items: [], cursor: nil, exhausted: false)
       }
     )
-    controller.configure(nostrData: .shared, allowsExternalRelayReads: false)
+    controller.configure(nostrData: data, allowsExternalRelayReads: false)
     let older = try (1..<controller.initialPageSize).map { offset in
       try storedNote(by: key, content: "Older Crew note \(offset)", at: now.addingTimeInterval(-30 - Double(offset)))
     }
@@ -3040,6 +3054,12 @@ final class FeedCollectionScrollingTests: XCTestCase {
   }
 
   func testCrewRefreshPreservesDeepReadingRowAndSkipsRemovedAnchor() async throws {
+    let suite = UUID().uuidString
+    let data = try makeOfflineFeedData(suiteName: suite)
+    defer {
+      withExtendedLifetime(data) {}
+      UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+    }
     let store = try makeStore()
     let now = Date()
     let keys = (0..<50).map { String(format: "%064x", $0 + 1) }
@@ -3050,7 +3070,7 @@ final class FeedCollectionScrollingTests: XCTestCase {
     try await store.insert(rows)
 
     let controller = HomeFeedController(store: store, ingester: RelayEventIngester(store: store))
-    controller.configure(nostrData: .shared, allowsExternalRelayReads: false)
+    controller.configure(nostrData: data, allowsExternalRelayReads: false)
     var crew = Set(authors.dropFirst())
     controller.setScope(.crew(pubkeys: crew), owner: "alice", bootstrapImmediately: false)
     await controller.restoreCachedPage()
@@ -3094,8 +3114,13 @@ final class FeedCollectionScrollingTests: XCTestCase {
     XCTAssertFalse(controller.visibleItems.contains { $0.id == removed.id })
     XCTAssertEqual(try position(retained.id), originalY, accuracy: 0.5)
 
+    let newMemberLoaded = expectation(description: "Cached post from the added Crew member arrives")
+    let newMemberObserver = controller.$visibleItems.filter { $0.first?.id == rows[0].id }.first()
+      .sink { _ in newMemberLoaded.fulfill() }
     crew.insert(authors[0])
     controller.setScope(.crew(pubkeys: crew), owner: "alice")
+    await fulfillment(of: [newMemberLoaded], timeout: 3)
+    withExtendedLifetime(newMemberObserver) {}
     try await settle()
     XCTAssertEqual(controller.visibleItems.first?.id, rows[0].id)
     XCTAssertEqual(try position(retained.id), originalY, accuracy: 0.5)

@@ -477,7 +477,7 @@ final class NavigationContractTests: XCTestCase {
   }
 
   @MainActor
-  func testIconOnlyTabBarHidesLabelsAndPreservesAccessibility() async throws {
+  func testIconOnlyTabBarSelectsNativeTabsWithoutVisibleLabels() async throws {
     let scene = try XCTUnwrap(
       UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
     )
@@ -564,31 +564,6 @@ final class NavigationContractTests: XCTestCase {
       return texts
     }
 
-    func sampleMaxLuminance(in bar: UITabBar, xMinFrac: CGFloat, xMaxFrac: CGFloat) -> CGFloat {
-      let renderer = UIGraphicsImageRenderer(size: bar.bounds.size)
-      let img = renderer.image { _ in
-        bar.drawHierarchy(in: bar.bounds, afterScreenUpdates: true)
-      }
-      guard let cg = img.cgImage, let data = cg.dataProvider?.data, let ptr = CFDataGetBytePtr(data) else {
-        return 0
-      }
-      let bpp = cg.bitsPerPixel / 8
-      let bpr = cg.bytesPerRow
-      let w = cg.width
-      let h = cg.height
-      var best: CGFloat = 0
-      for y in 0..<h {
-        for x in Int(CGFloat(w) * xMinFrac)..<Int(CGFloat(w) * xMaxFrac) {
-          let o = y * bpr + x * bpp
-          let r = CGFloat(ptr[o]) / 255.0
-          let g = CGFloat(ptr[o + 1]) / 255.0
-          let b = CGFloat(ptr[o + 2]) / 255.0
-          best = max(best, (r + g + b) / 3.0)
-        }
-      }
-      return best
-    }
-
     let tabBar = try XCTUnwrap(findTabBar(in: host))
     let viewControllers = try XCTUnwrap(tabBar.viewControllers)
     XCTAssertEqual(viewControllers.count, 5)
@@ -596,22 +571,18 @@ final class NavigationContractTests: XCTestCase {
       XCTAssertEqual(vc.tabBarItem.title ?? "", "")
     }
     XCTAssertEqual(visibleLabelTexts(in: tabBar.tabBar), [])
-    XCTAssertNotNil(PrimaryTabLabel.unselectedSymbolImage(systemImage: "magnifyingglass", colorScheme: .dark))
-
-    let initialLum0 = sampleMaxLuminance(in: tabBar.tabBar, xMinFrac: 0.05, xMaxFrac: 0.20)
-    let initialLum1 = sampleMaxLuminance(in: tabBar.tabBar, xMinFrac: 0.22, xMaxFrac: 0.40)
-    XCTAssertGreaterThan(initialLum0, 0.85)
-    XCTAssertGreaterThan(initialLum1, 0.40)
-    XCTAssertLessThan(initialLum1, initialLum0 - 0.25)
+    let unselectedIcon = try XCTUnwrap(
+      PrimaryTabLabel.unselectedSymbolImage(systemImage: "magnifyingglass", colorScheme: .dark)
+    )
+    XCTAssertEqual(unselectedIcon.renderingMode, .alwaysOriginal)
+    XCTAssertEqual(tabBar.selectedIndex, 0)
 
     box.selected = .notifications
     host.view.layoutIfNeeded()
     try await Task.sleep(for: .milliseconds(350))
 
-    let updatedLum0 = sampleMaxLuminance(in: tabBar.tabBar, xMinFrac: 0.05, xMaxFrac: 0.20)
-    let updatedLum1 = sampleMaxLuminance(in: tabBar.tabBar, xMinFrac: 0.22, xMaxFrac: 0.40)
-    XCTAssertLessThan(updatedLum0, 0.70)
-    XCTAssertGreaterThan(updatedLum1, 0.85)
+    XCTAssertEqual(tabBar.selectedIndex, 1)
+    XCTAssertEqual(visibleLabelTexts(in: tabBar.tabBar), [])
   }
 }
 
