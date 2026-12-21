@@ -136,6 +136,16 @@ requested when referenced.
   `e` tag and includes the signed original when it allows embedding. A
   protected original keeps the repost payload empty. Old cache entries can
   acquire a source through a read by exact id before publication.
+  A kind 16 repost of a long-form article (NIP-23, kind 30023) is read from
+  its first `a` tag, the article's coordinate and relay hint, which takes
+  precedence over its `e` tag because an `e` id names a single version. A
+  `k` tag naming another kind, a malformed coordinate or a non-article kind
+  does not make an article row; kind 6 never does. The row is complete when
+  parsed (`FeedItem.repostedArticle`): it keeps the reposter's attribution
+  and shows the article card (`ArticleReferencePreview`), which looks the
+  article up by address. The row's `eventId` is the `e` id when present,
+  the coordinate otherwise, and it has no thread, reply context or note
+  content. Its Original Article submenu reads or copies the `naddr`.
 - **Lookup** is `EmbeddedEventLookup`: one one-shot query per relay, from the
   reference's hints, the author's published write relays and this device's
   relays. A relay limit bounds how many run at once, never which are asked.

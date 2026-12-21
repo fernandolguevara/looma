@@ -325,7 +325,7 @@ struct ThreadReplyContext: Hashable, Sendable {
   /// are unknown until it loads. For a resolved repost, the context belongs
   /// to the original. It does not change the wrapper's role in the feed.
   init?(feedItem: FeedItem) {
-    guard feedItem.unresolvedRepostReference == nil else { return nil }
+    guard feedItem.unresolvedRepostReference == nil, feedItem.repostedArticle == nil else { return nil }
     if let context = feedItem.nativeReplyContext {
       self = context
       return
