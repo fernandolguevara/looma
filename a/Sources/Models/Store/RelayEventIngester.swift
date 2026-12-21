@@ -159,7 +159,7 @@ final class RelayEventIngester: @unchecked Sendable {
     let store = store
     let write = Task.detached(priority: .utility) { [weak self] in
       await previous?.value
-      let deliveries = Self.withEmbeddedNotes(batch)
+        let deliveries = Self.withEmbeddedOriginals(batch)
       do {
         var storedIDs = Set(try await store.insertDeliveries(deliveries))
         guard !storedIDs.isEmpty else { return }
@@ -172,9 +172,8 @@ final class RelayEventIngester: @unchecked Sendable {
     return write
   }
 
-  /// The batch plus the notes its reposts embed with a valid signature, so a
-  /// reposted note is on the device even when no relay sent it on its own.
-  private static func withEmbeddedNotes(_ batch: [NostrEventStore.Delivery]) -> [NostrEventStore.Delivery] {
+  /// Also store the verified originals carried by reposts in the batch.
+  private static func withEmbeddedOriginals(_ batch: [NostrEventStore.Delivery]) -> [NostrEventStore.Delivery] {
     batch + batch.compactMap { delivery in
       let event = delivery.event
       guard NIP18.repostKinds.contains(event.kind.integerValue),

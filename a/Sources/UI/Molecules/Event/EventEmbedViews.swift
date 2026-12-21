@@ -124,8 +124,7 @@ struct ExternalRelayApprovalCard: View {
 
 // MARK: - Article
 
-/// A linked NIP-23 article as a card. Articles have no reader in the app, so
-/// the card opens the article's public page.
+/// A linked NIP-23 article. A repost preview can open the wrapper instead.
 struct ArticleReferencePreview: View {
   private enum Phase: Equatable {
     case loading
@@ -135,6 +134,8 @@ struct ArticleReferencePreview: View {
   }
 
   let reference: NostrAddressReference
+  private let isFramed: Bool
+  private let onOpenRepost: (() -> Void)?
 
   @EnvironmentObject private var nostrData: NostrData
   @EnvironmentObject private var keyManager: KeyManager
@@ -144,8 +145,14 @@ struct ArticleReferencePreview: View {
   @State private var externalRelayApprovalPublicKey: String?
   @State private var isAuthorizingExternalRelay = false
 
-  init(reference: NostrAddressReference) {
+  init(
+    reference: NostrAddressReference,
+    isFramed: Bool = true,
+    onOpenRepost: (() -> Void)? = nil
+  ) {
     self.reference = reference
+    self.isFramed = isFramed
+    self.onOpenRepost = onOpenRepost
     _phase = State(
       initialValue: EmbeddedEventLookup.cachedArticle(for: reference).map(Phase.resolved)
         ?? .loading
@@ -154,36 +161,47 @@ struct ArticleReferencePreview: View {
 
   var body: some View {
     Button(action: performPrimaryAction) {
-      Group {
-        switch phase {
-        case .loading:
-          AddressableEmbedSkeleton(
-            accessibilityLabel: "Loading article",
-            textSpacing: AddressableEmbedLayout.spacing
-          )
-        case .resolved(let article):
-          ArticleCard(article: article) {
-            EmbeddedAuthorLabel(
-              publicKey: reference.publicKey,
-              allowsExternalRelayReads: externalRelayReadsAreAllowed
-            )
-          }
-        case .externalRelayAuthorization(let relayURLs):
-          ExternalRelayApprovalCard(
-            relayURLs: relayURLs,
-            isAuthenticating: isAuthorizingExternalRelay
-          )
-        case .notFound:
-          ArticleUnavailableCard()
-        }
+      if isFramed {
+        label.embedCard()
+      } else {
+        label
       }
-      .embedCard()
     }
     .buttonStyle(.plain)
-    .accessibilityHint("Opens the article")
+    .accessibilityHint(accessibilityHint)
     .task(id: lookupTaskID) {
       await resolve()
     }
+  }
+
+  @ViewBuilder
+  private var label: some View {
+    switch phase {
+    case .loading:
+      AddressableEmbedSkeleton(
+        accessibilityLabel: "Loading article",
+        textSpacing: AddressableEmbedLayout.spacing
+      )
+    case .resolved(let article):
+      ArticleCard(article: article) {
+        EmbeddedAuthorLabel(
+          publicKey: article.publicKey,
+          allowsExternalRelayReads: externalRelayReadsAreAllowed
+        )
+      }
+    case .externalRelayAuthorization(let relayURLs):
+      ExternalRelayApprovalCard(
+        relayURLs: relayURLs,
+        isAuthenticating: isAuthorizingExternalRelay
+      )
+    case .notFound:
+      ArticleUnavailableCard()
+    }
+  }
+
+  private var accessibilityHint: LocalizedStringKey {
+    if case .externalRelayAuthorization = phase { return "Authenticates and loads the article" }
+    return onOpenRepost == nil ? "Opens the article" : "Opens the repost"
   }
 
   @MainActor
@@ -233,6 +251,8 @@ struct ArticleReferencePreview: View {
   private func performPrimaryAction() {
     if case .externalRelayAuthorization = phase {
       authorizeExternalRelayRead()
+    } else if let onOpenRepost {
+      onOpenRepost()
     } else if let url = reference.webURL {
       openURL(url)
     }
@@ -246,6 +266,46 @@ struct ArticleReferencePreview: View {
       guard await keyManager.authorizeExternalRelayRead() else { return }
       externalRelayApprovalPublicKey = keyManager.selectedPublicKeyHex
       await resolve()
+    }
+  }
+}
+
+struct RepostedArticlePreview: View {
+  let article: RepostedArticle
+  var isFramed = true
+  var onOpenRepost: (() -> Void)?
+
+  @EnvironmentObject private var keyManager: KeyManager
+  @Environment(\.openURL) private var openURL
+
+  var body: some View {
+    switch article {
+    case .address(let reference):
+      ArticleReferencePreview(
+        reference: reference, isFramed: isFramed, onOpenRepost: onOpenRepost
+      )
+    case .version(_, let version):
+      Button {
+        if let onOpenRepost {
+          onOpenRepost()
+        } else if let url = article.webURL {
+          openURL(url)
+        }
+      } label: {
+        let card = ArticleCard(article: version) {
+          EmbeddedAuthorLabel(
+            publicKey: version.publicKey,
+            allowsExternalRelayReads: !keyManager.requiresAuthenticationForExternalRelayReads
+          )
+        }
+        if isFramed {
+          card.embedCard()
+        } else {
+          card
+        }
+      }
+      .buttonStyle(.plain)
+      .accessibilityHint(onOpenRepost == nil ? "Opens the article" : "Opens the repost")
     }
   }
 }

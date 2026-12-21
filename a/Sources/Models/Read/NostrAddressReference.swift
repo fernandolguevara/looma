@@ -237,6 +237,23 @@ enum NostrAddressLinks {
   }
 }
 
+/// NIP-18 distinguishes an article's address from one of its signed editions.
+enum RepostedArticle: Hashable, Sendable {
+  case address(NostrAddressReference)
+  case version(NostrEventReference, NostrArticle)
+
+  var encodedIdentifier: String? {
+    switch self {
+    case .address(let reference): reference.encoded
+    case .version(let reference, _): reference.encodedIdentifier
+    }
+  }
+
+  var webURL: URL? {
+    encodedIdentifier.flatMap { URL(string: "https://njump.me/\($0)") }
+  }
+}
+
 /// What an article card shows, read from a NIP-23 event (kind 30023).
 struct NostrArticle: Hashable, Sendable {
   static let maximumSummaryLength = 500

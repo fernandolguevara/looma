@@ -24,7 +24,7 @@ struct EventViewModel: Identifiable, Hashable {
   let repost: FeedRepost?
   let unresolvedRepostReference: NostrEventReference?
   /// A kind 16 repost of a long-form article: the row shows the article card.
-  let repostedArticle: NostrAddressReference?
+  let repostedArticle: RepostedArticle?
   let threadTarget: ThreadTarget
   /// Set only for rows that show it, the feed and profile lists; thread
   /// screens already show the conversation itself.
@@ -86,7 +86,7 @@ struct EventViewModel: Identifiable, Hashable {
     profileAvatarURL: URL? = nil,
     repost: FeedRepost? = nil,
     unresolvedRepostReference: NostrEventReference? = nil,
-    repostedArticle: NostrAddressReference? = nil,
+    repostedArticle: RepostedArticle? = nil,
     threadTarget: ThreadTarget? = nil,
     replyContext: ThreadReplyContext? = nil,
     typedContent: LookupOnlyEvent.Content? = nil
@@ -507,8 +507,7 @@ private struct EventPublicationTimeView: View {
 private struct RepostOverflowMenu<OriginalActions: View>: View {
   let repost: FeedRepost
   let original: NostrEventReference
-  /// Set for a reposted article, which opens and links by its address.
-  var article: NostrAddressReference? = nil
+  var article: RepostedArticle? = nil
   let hasOriginalActions: Bool
   let onDelete: ((NostrEventReference) -> Void)?
   @ViewBuilder let originalActions: () -> OriginalActions
@@ -535,11 +534,13 @@ private struct RepostOverflowMenu<OriginalActions: View>: View {
             }
           }
 
-          Button {
-            UIPasteboard.general.string = "nostr:\(article.encoded)"
-            EfimerousManager.shared.showMessage("Copied")
-          } label: {
-            Label("Copy Article Link", systemImage: "link")
+          if let identifier = article.encodedIdentifier {
+            Button {
+              UIPasteboard.general.string = "nostr:\(identifier)"
+              EfimerousManager.shared.showMessage("Copied")
+            } label: {
+              Label("Copy Article Link", systemImage: "link")
+            }
           }
         } label: {
           Label("Original Article", systemImage: "doc.richtext")
@@ -1466,13 +1467,15 @@ struct FeedEventView: View, Equatable {
           onResolvedRepost?(item)
         }
       )
-    } else if let article = event.repostedArticle {
-      ArticleReferencePreview(reference: article)
     } else {
       switch contentPresentationDecision {
       case .display:
-        originalPostContent
-        eventFooter
+        if let article = event.repostedArticle {
+          RepostedArticlePreview(article: article)
+        } else {
+          originalPostContent
+          eventFooter
+        }
       case .sensitiveUnavailable:
         sensitiveContentUnavailableView
       }
@@ -6214,6 +6217,10 @@ private struct EventReferenceCard: View {
             if let repost = preview.item.resolvingRepost(with: original) {
               applyResolvedOriginal(repost)
             }
+          }
+        } else if let article = preview.item.repostedArticle, let repost = preview.item.repost {
+          RepostedArticlePreview(article: article, isFramed: configuration.role != .quote) {
+            navigation.push(.event(reference: repost.reference))
           }
         } else if preview.item.unresolvedRepostReference != nil, let repost = preview.item.repost {
           NavigationLink("Open Repost", value: AppNavigation.Route.event(reference: repost.reference))
