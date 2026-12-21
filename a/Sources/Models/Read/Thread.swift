@@ -235,7 +235,7 @@ struct ThreadItem: Identifiable, Hashable, Sendable {
     return ThreadTarget(
       focused: parent,
       root: root,
-      commentProtocol: commentProtocol,
+      commentProtocol: commentProtocol == .nip10 ? parent.commentProtocol : commentProtocol,
       participantPublicKeys: participantPublicKeys
     )
   }
@@ -279,8 +279,12 @@ struct ThreadItem: Identifiable, Hashable, Sendable {
   }
 
   init?(event: Event) {
+    self.init(event: event, context: nil)
+  }
+
+  init?(event: Event, context: ThreadTarget?) {
     guard !NIP40.hasExpired(NIP40.expiration(of: event)) else { return nil }
-    guard let parsed = ThreadProtocolStrategies.parse(event) else { return nil }
+    guard let parsed = ThreadProtocolStrategies.parse(event, context: context) else { return nil }
     self = parsed
   }
 }
@@ -444,9 +448,12 @@ struct ThreadRelayQuery: Hashable, Sendable {
   let indexedValue: String
   let until: Int64?
   let limit: Int
+  var includesLegacyTextReplies = false
 
   var eventKinds: [Int] {
-    eventKind == 1111 ? [eventKind, LookupOnlyEventKind.voiceReply] : [eventKind]
+    guard eventKind == 1111 else { return [eventKind] }
+    let commentKinds = [eventKind, LookupOnlyEventKind.voiceReply]
+    return includesLegacyTextReplies ? commentKinds + [1] : commentKinds
   }
 }
 
@@ -494,10 +501,10 @@ enum ThreadProtocolStrategies {
     }
   }
 
-  static func parse(_ event: Event) -> ThreadItem? {
+  static func parse(_ event: Event, context: ThreadTarget? = nil) -> ThreadItem? {
     switch event.kind.integerValue {
     case 1:
-      return nip10.parse(event: event)
+      return nip10.parse(event: event, context: context)
     case 1111, LookupOnlyEventKind.voiceReply:
       return nip22.parse(event: event)
     default:
@@ -561,6 +568,10 @@ struct NIP10ThreadStrategy: ThreadProtocolStrategy {
   let publishedEventKind = 1
 
   func parse(event: Event) -> ThreadItem? {
+    parse(event: event, context: nil)
+  }
+
+  func parse(event: Event, context: ThreadTarget?) -> ThreadItem? {
     guard event.kind.integerValue == 1 else { return nil }
 
     let tags = event.tags.map(NostrTag.init(eventTag:))
@@ -570,7 +581,7 @@ struct NIP10ThreadStrategy: ThreadProtocolStrategy {
       publicKey: event.publicKey,
       relayHints: []
     )
-    let threadReferences = self.references(in: tags)
+    let threadReferences = self.references(in: tags, context: context)
     let root = threadReferences.root ?? reference
     let parent = threadReferences.parent
     let warning = ThreadProtocolStrategies.contentWarning(from: tags)
@@ -625,8 +636,8 @@ struct NIP10ThreadStrategy: ThreadProtocolStrategy {
     guard target.commentProtocol == .nip10,
       case .event(let rootID, let rootKind, let rootPublicKey, let rootRelays) = target.root,
       case .event(let parentID, let parentKind, let parentPublicKey, let parentRelays) = target.focused,
-      rootKind == 1,
-      parentKind == 1
+      parentKind == 1,
+      rootKind == 1 || rootID != parentID
     else {
       throw ThreadProtocolValidationError.malformedNIP10
     }
@@ -647,7 +658,7 @@ struct NIP10ThreadStrategy: ThreadProtocolStrategy {
   /// The root and the parent a note's `e` tags name, by NIP-10: marked tags
   /// first, positional ones for older clients, mentions never. A note that
   /// answers nothing has neither.
-  func references(in tags: [NostrTag]) -> (root: ThreadReference?, parent: ThreadReference?) {
+  func references(in tags: [NostrTag], context: ThreadTarget? = nil) -> (root: ThreadReference?, parent: ThreadReference?) {
     let eventTags = tags.filter {
       $0.id.lowercased() == "e" && marker(in: $0) != "mention"
     }
@@ -656,8 +667,8 @@ struct NIP10ThreadStrategy: ThreadProtocolStrategy {
     let rootTag = markedRoot ?? eventTags.first
     let replyTag = markedReply ?? (eventTags.count > 1 ? eventTags.last : rootTag)
     return (
-      root: rootTag.flatMap { eventReference(from: $0, kind: 1) },
-      parent: replyTag.flatMap { eventReference(from: $0, kind: 1) }
+      root: rootTag.flatMap { eventReference(from: $0, context: context) },
+      parent: replyTag.flatMap { eventReference(from: $0, context: context) }
     )
   }
 
@@ -667,15 +678,21 @@ struct NIP10ThreadStrategy: ThreadProtocolStrategy {
     return ["root", "reply", "mention"].contains(marker) ? marker : nil
   }
 
-  private func eventReference(from tag: NostrTag, kind: Int) -> ThreadReference? {
+  private func eventReference(from tag: NostrTag, context: ThreadTarget?) -> ThreadReference? {
     guard let eventID = tag.values.first, !eventID.isEmpty else { return nil }
     let relayHint = tag.values.count > 1 ? tag.values[1] : ""
     let publicKey = tag.values.count > 3 ? tag.values[3] : nil
+    // Legacy text replies can point at non-text events. Their e tags do not
+    // carry kinds, so use a matching reference from the known conversation.
+    let knownReference = context.flatMap { target in
+      [target.focused, target.root].first { $0.canonicalKey == "e:\(eventID)" }
+    }
+    let relayHints = (relayHint.isEmpty ? [] : [relayHint]) + (knownReference?.relayHints ?? [])
     return .event(
       id: eventID,
-      kind: kind,
-      publicKey: publicKey?.isEmpty == false ? publicKey : nil,
-      relayHints: relayHint.isEmpty ? [] : [relayHint]
+      kind: knownReference?.nostrKind ?? 1,
+      publicKey: knownReference?.publicKey ?? (publicKey?.isEmpty == false ? publicKey : nil),
+      relayHints: relayHints.uniqued(by: \.self)
     )
   }
 }
@@ -738,14 +755,19 @@ struct NIP22ThreadStrategy: ThreadProtocolStrategy {
       indexedTag: target.focused.parentQueryTag,
       indexedValue: target.focused.parentQueryValue,
       until: cursor?.until,
-      limit: limit
+      limit: limit,
+      includesLegacyTextReplies: acceptsLegacyTextReplies(for: target)
     )
   }
 
   func isDirectChild(_ item: ThreadItem, of target: ThreadTarget) -> Bool {
-    item.commentProtocol == .nip22
+    (item.commentProtocol == .nip22 || (item.kind == 1 && acceptsLegacyTextReplies(for: target)))
       && item.root.canonicalKey == target.root.canonicalKey
       && item.parent?.canonicalKey == target.focused.canonicalKey
+  }
+
+  private func acceptsLegacyTextReplies(for target: ThreadTarget) -> Bool {
+    target.root.parentQueryTag == "e" && target.focused.parentQueryTag == "e"
   }
 
   func makeReplyDraft(
@@ -946,7 +968,7 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
   func cachedFocusedItem(for target: ThreadTarget) -> ThreadItem? {
     guard let eventID = target.focused.eventID else { return nil }
     // Any event the app has seen and verified, from the feed or elsewhere.
-    return NostrEventStore.shared.eventNow(id: eventID).flatMap(ThreadItem.init(event:))
+    return NostrEventStore.shared.eventNow(id: eventID).flatMap { ThreadItem(event: $0, context: target) }
   }
 
   /// Replies the app received anywhere (feed, profiles, other threads), read
@@ -962,7 +984,7 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
       limit: query.limit
     ))
     return Array(
-      stored.compactMap(ThreadItem.init(event:))
+      stored.compactMap { ThreadItem(event: $0, context: target) }
         .filter { strategy.isDirectChild($0, of: target) }
         .uniqued(by: \.id)
         .sorted(by: Self.oldestItemFirst)
@@ -1046,7 +1068,7 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
       guard let self else { return }
       let item = events
         .first(where: { $0.id == eventID })
-        .flatMap(ThreadItem.init(event:))
+        .flatMap { ThreadItem(event: $0, context: target) }
       if let item {
         self.persist([item])
         completion(.success(item))
@@ -1073,7 +1095,7 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
       kind: target.focused.nostrKind, publicKey: target.focused.publicKey
     )
     if let original = try? await NostrEventStore.shared.recoverOriginal(matching: reference),
-      let item = ThreadItem(event: original)
+      let item = ThreadItem(event: original, context: target)
     {
       return item
     }
@@ -1084,7 +1106,7 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
     let cached = await EmbeddedEventLookup.lookupOnPublicCache(
       reference, activeRelayURLs: active, allowsExternalRelayReads: allowsExternalRelayReads
     )
-    if let event = cached.value { return ThreadItem(event: event) }
+    if let event = cached.value { return ThreadItem(event: event, context: target) }
     guard !Task.isCancelled else { return nil }
 
     let hints = reference.relayHints.compactMap(PublishedRelayListPolicy.normalizedRelayURL)
@@ -1093,7 +1115,9 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
         id: eventID, authorPublicKey: reference.publicKey, hintRelayURLs: hints,
         discoveryRelayURLs: active, excludingRelayURLs: active, modelContainer: nostrData.modelContainer
       )
-      if let found, EmbeddedEventLookup.matches(found, reference), let item = ThreadItem(event: found) {
+      if let found, EmbeddedEventLookup.matches(found, reference),
+        let item = ThreadItem(event: found, context: target)
+      {
         return item
       }
     }
@@ -1107,7 +1131,7 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
     )
     let relays = allowsExternalRelayReads ? plan.allRelayURLs : plan.trustedRelayURLs
     let recovered = await EmbeddedEventLookup.recoverSignedCopy(for: reference, relays: relays)
-    return recovered.value.flatMap(ThreadItem.init(event:))
+    return recovered.value.flatMap { ThreadItem(event: $0, context: target) }
   }
 
   @discardableResult
@@ -1192,13 +1216,15 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
   ) -> ThreadProcessedRelayPage {
     let strategy = ThreadProtocolStrategies.strategy(for: target)
     let uniqueEvents = events.uniqued(by: \.id).sorted(by: newestEventFirst)
-    let parsedItems = uniqueEvents.compactMap(ThreadItem.init(event:))
+    let parsedItems = uniqueEvents.compactMap { ThreadItem(event: $0, context: target) }
     var directItems: [ThreadItem] = []
     var consumedTimestamp: Int64?
+    var consumedCount = 0
 
     for event in uniqueEvents {
+      consumedCount += 1
       consumedTimestamp = Int64(event.createdAt.timestamp)
-      guard let item = ThreadItem(event: event) else { continue }
+      guard let item = ThreadItem(event: event, context: target) else { continue }
       guard strategy.isDirectChild(item, of: target) else { continue }
 
       directItems.append(item)
@@ -1212,7 +1238,7 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
       parsedItems: parsedItems,
       directItems: directItems,
       nextCursor: nextCursor,
-      rawExhausted: relayCounts.allSatisfy { $0 < rawPageSize }
+      rawExhausted: consumedCount == uniqueEvents.count && relayCounts.allSatisfy { $0 < rawPageSize }
     )
   }
 
@@ -1548,11 +1574,7 @@ final class ThreadController: ObservableObject {
       cursor = page.cursor ?? cursor
       didReachReplyRepositoryEnd = page.exhausted
 
-      if directReplies.isEmpty {
-        appendInitial(page.items)
-      } else {
-        prepareOlderReplies(page.items)
-      }
+      appendInitial(page.items)
       updateReplyEndState()
       refreshReplySummaries()
     case .failure(let error):
@@ -1576,11 +1598,10 @@ final class ThreadController: ObservableObject {
     let additions = items
       .filter { !visibleIDs.contains($0.id) }
       .uniqued(by: \.id)
-      .sorted(by: Self.newestReplyFirst)
     guard !additions.isEmpty else { return }
 
     visibleIDs.formUnion(additions.map(\.id))
-    directReplies.append(contentsOf: additions)
+    directReplies = (directReplies + additions).sorted(by: Self.newestReplyFirst)
     refreshReplySummaries()
   }
 

@@ -634,7 +634,7 @@ struct ThreadView: View {
         fallbackEvent = nil
       }
 
-      guard let optimisticItem = ThreadItem(event: event.event) else {
+      guard let optimisticItem = ThreadItem(event: event.event, context: controller.target) else {
         throw ThreadProtocolValidationError.unsupportedTarget
       }
 
@@ -797,7 +797,7 @@ struct ThreadView: View {
           guard completedCount == relayURLs.count else { return }
 
           if failedCount == relayURLs.count, let fallbackEvent,
-            let fallbackItem = ThreadItem(event: fallbackEvent.event)
+            let fallbackItem = ThreadItem(event: fallbackEvent.event, context: controller.target)
           {
             controller.replacePublishedReply(eventID: optimisticEventID, with: fallbackItem)
             publish(

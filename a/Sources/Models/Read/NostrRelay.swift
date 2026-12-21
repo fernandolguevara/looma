@@ -1573,7 +1573,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     sendThreadPageSubscribe(sub)
     let untilDescription = query.until.map(String.init) ?? "latest"
     logRelay(
-      "REQ purpose=thread-replies sub=\(subscriptionID) kind=\(query.eventKind) #\(query.indexedTag)=\(query.indexedValue) until=\(untilDescription) limit=\(query.limit)"
+      "REQ purpose=thread-replies sub=\(subscriptionID) kinds=\(query.eventKinds) #\(query.indexedTag)=\(query.indexedValue) until=\(untilDescription) limit=\(query.limit)"
     )
     scheduleThreadPageTimeout(subscriptionID: subscriptionID)
     return subscriptionID

@@ -129,6 +129,13 @@ NIP-22 `kind:1111` comments are used for every supported commentable target that
 NIP-A0 voice replies use kind 1244 and the same root and parent references.
 NIP-22 pages and cached reply counts include both text and voice replies.
 
+For interoperability, a thread rooted at a regular event ID also reads legacy
+kind `1` replies that other clients published against non-text events. Match
+the root and immediate parent by ID, retain the signed kind `1` event and tags,
+and use the known thread references for navigating back to the typed root.
+New comments on the non-text root still publish kind `1111`. A reply to a
+legacy kind `1` note uses NIP-10 with the existing root and immediate parent IDs.
+
 - Root scope uses uppercase `E`, `A`, or `I`, plus mandatory `K` and root author `P` when available.
 - The immediate parent uses lowercase `e`, `a`, or `i`, plus mandatory `k` and parent author `p` when available.
 - A direct comment on a root repeats that semantic target as both root scope and parent.
@@ -244,7 +251,7 @@ func fetchReplyPage(
 
 For NIP-10, relay filters use `kinds: [1]` and `#e: [parent event ID]`, plus `until` and a bounded raw limit.
 
-For NIP-22, relay filters use `kinds: [1111]` and the lowercase direct-parent index appropriate to the target: `#e`, `#a`, or `#i`. Root-scope lookups may additionally use uppercase `#E`, `#A`, or `#I` when the relay supports those indexes. Direct-child classification is still performed by the strategy after parsing.
+For NIP-22, relay filters use `kinds: [1111, 1244]` and the lowercase direct-parent index appropriate to the target: `#e`, `#a`, or `#i`. For regular event-ID roots and parents, the same query also includes kind `1` for legacy replies. Root-scope lookups may additionally use uppercase `#E`, `#A`, or `#I` when the relay supports those indexes. Direct-child classification is still performed by the strategy after parsing.
 
 Important: `#e` only means that the event references the ID somewhere. For a root post, it can return every descendant because nested replies retain the root tag. The repository must parse each event and return only items whose direct parent equals `parent.eventID`.
 
@@ -272,7 +279,9 @@ This avoids both false `No more replies` states and uncontrolled relay consumpti
   id. Thread pages fetched from relays outside the shared connections are
   written to the store too. Reply summaries count the NIP-10 notes and NIP-22
   comments the store holds whose parent is the comment.
-- Refresh from active relays after presenting cached content.
+- Refresh from active relays after presenting cached content. Merge newly
+  found direct replies into the initial visible page in timestamp order, retaining
+  cached rows and their identities.
 - Cache pages by parent event ID with a short freshness timestamp to avoid duplicate fetches when navigating back.
 - Deduplicate optimistic, cached, and relay-confirmed items by event ID.
 - Do not preload replies of replies. Fetch a child thread only after the user opens it. Reply summaries and ancestors read only what is already cached, apart from the single parent lookup described under Conversation above.
