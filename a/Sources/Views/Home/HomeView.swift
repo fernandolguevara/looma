@@ -172,8 +172,8 @@ struct HomeView: View {
       .map(\.key)
   }
 
-  private var visibleItemIDs: [String] {
-    textNotes.map(\.id)
+  private var visibleSupplementTargets: [FeedEventSupplementTarget] {
+    textNotes.map(FeedEventSupplementTarget.init)
   }
 
   private var shouldShowWelcome: Bool {
@@ -713,7 +713,7 @@ struct HomeView: View {
       .onChange(of: coordinator.attachmentLoadingMode) { _, _ in
         prefetchWarmMedia()
       }
-      .onChange(of: visibleItemIDs) { _, _ in
+      .onChange(of: visibleSupplementTargets) { _, _ in
         refreshVisibleSupplements()
         prefetchWarmMedia()
       }
@@ -2619,6 +2619,22 @@ private enum HomeFeedFilterPreferences {
   }
 }
 
+private struct FeedEventSupplementTarget: Equatable {
+  let rowID: String
+  let eventID: String
+  let isWaitingForOriginal: Bool
+
+  init(_ item: FeedItem) {
+    rowID = item.id
+    eventID = item.eventId
+    isWaitingForOriginal = item.unresolvedRepostReference != nil
+  }
+
+  static func matches(_ lhs: FeedItem, _ rhs: FeedItem) -> Bool {
+    Self(lhs) == Self(rhs)
+  }
+}
+
 @MainActor
 final class FeedEventSupplementStore: ObservableObject {
   @Published private(set) var supplements: [String: FeedEventSupplement] = [:]
@@ -2671,8 +2687,8 @@ final class FeedEventSupplementStore: ObservableObject {
     selectedPublicKeyHex: String?,
     allowsExternalRelayReads: Bool = false
   ) {
-    guard visibleItems != items
-      || self.cachedItems != cachedItems
+    guard !visibleItems.elementsEqual(items, by: FeedEventSupplementTarget.matches)
+      || !self.cachedItems.elementsEqual(cachedItems, by: FeedEventSupplementTarget.matches)
       || self.selectedPublicKeyHex != selectedPublicKeyHex
       || self.allowsExternalRelayReads != allowsExternalRelayReads
     else {
@@ -2704,9 +2720,7 @@ final class FeedEventSupplementStore: ObservableObject {
     visibleItems.removeAll()
     cachedItems.removeAll()
     supplements = [:]
-    if managesVisibleZapReceiptTargets {
-      nostrData?.updateVisibleZapReceiptTargets([])
-    }
+    if managesVisibleZapReceiptTargets { nostrData?.updateVisibleZapReceiptTargets([]) }
   }
 
   func supplement(for item: FeedItem) -> FeedEventSupplement? {
@@ -2817,7 +2831,7 @@ final class FeedEventSupplementStore: ObservableObject {
     var seenActiveKeys = Set<String>()
     let activeProfileKeys = orderedActiveKeys.compactMap { rawKey -> String? in
       let key = rawKey.lowercased()
-      guard seenActiveKeys.insert(key).inserted else { return nil }
+      guard !key.isEmpty, seenActiveKeys.insert(key).inserted else { return nil }
       return key
     }
 

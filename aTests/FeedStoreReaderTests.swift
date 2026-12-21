@@ -114,6 +114,51 @@ final class FeedStoreReaderTests: XCTestCase {
     XCTAssertEqual(engagement.reposterPublicKeys(of: picture.id), [embedded.publicKey])
   }
 
+  func testRepostCompatibilityUsesTheSignedOriginalKindInCacheAndLiveRows() async throws {
+    let store = try NostrEventStore(writer: DatabaseQueue())
+    let rootID = String(repeating: "b", count: 64)
+    let parentAuthor = try publicKey(carol)
+    let original = try event(alice, kind: 1111, tags: [
+      EventTag(id: "E", otherInformation: rootID, "", parentAuthor),
+      EventTag(id: "K", otherInformation: "1068"),
+      EventTag(id: "P", otherInformation: parentAuthor),
+      EventTag(id: "e", otherInformation: rootID, "", parentAuthor),
+      EventTag(id: "k", otherInformation: "1068"),
+      EventTag(id: "p", otherInformation: parentAuthor),
+    ], content: "A poll comment", at: 100)
+    let signedCopy = String(decoding: try JSONEncoder().encode(original), as: UTF8.self)
+    let target = EventTag(id: "e", otherInformation: original.id, "wss://original.example")
+    let actor = EventTag(id: "p", otherInformation: original.publicKey)
+    let legacy = try event(bob, kind: 6, tags: [target], content: signedCopy, at: 110)
+    let wrongHint = try event(bob, kind: 16, tags: [target, actor, EventTag(id: "k", otherInformation: "20")], at: 120)
+    let noHints = try event(bob, kind: 16, tags: [target], at: 130)
+
+    let item = try XCTUnwrap(FeedItem(networkEvent: legacy))
+    XCTAssertNil(item.unresolvedRepostReference)
+    XCTAssertEqual(item.repost?.kind, 6)
+    XCTAssertEqual(item.standaloneNoteItem?.kind, 1111)
+    XCTAssertNil(FeedItem(networkEvent: original, includeReplies: true))
+    XCTAssertNil(FeedItem(networkEvent: noHints)?.unresolvedRepostReference?.kind)
+    XCTAssertEqual(FeedItem(networkEvent: wrongHint)?.unresolvedRepostReference?.kind, 20)
+
+    try await store.insert([original, legacy, wrongHint, noHints])
+    let rows = FeedStoreReader.items(ids: [legacy.id, wrongHint.id, noHints.id], store: store)
+    XCTAssertEqual(Set(rows.map(\.id)), Set([legacy.id, wrongHint.id, noHints.id]))
+    for row in rows {
+      XCTAssertEqual(row.eventId, original.id)
+      XCTAssertEqual(row.pubkey, original.publicKey)
+      XCTAssertEqual(row.kind, 1111)
+      XCTAssertEqual(row.repost?.originalReference?.kind, 1111)
+      XCTAssertEqual(row.nativeThreadTarget?.root.eventID, rootID)
+      XCTAssertNil(row.unresolvedRepostReference)
+    }
+    let mismatchedAuthor = EventTag(id: "p", otherInformation: parentAuthor)
+    let wrongAuthor = try event(bob, kind: 6, tags: [target, mismatchedAuthor], content: signedCopy, at: 140)
+    XCTAssertNil(NIP18.embeddedRepostEvent(from: wrongAuthor))
+    let unresolved = try XCTUnwrap(FeedItem(networkEvent: wrongAuthor))
+    XCTAssertNil(unresolved.resolvingRepost(with: try XCTUnwrap(item.standaloneNoteItem)))
+  }
+
   func testHashtagsMatchWithoutCaseAndTimeBoundsApply() async throws {
     let store = try NostrEventStore(writer: DatabaseQueue())
     let tagged = try event(bob, kind: 1, tags: [EventTag(id: "t", otherInformation: "Nostr")], content: "#Nostr", at: 100)

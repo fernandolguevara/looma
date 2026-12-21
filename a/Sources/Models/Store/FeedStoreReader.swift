@@ -54,7 +54,7 @@ enum FeedStoreReader {
     for event in events where NIP18.repostKinds.contains(event.kind.integerValue) {
       if let embedded = NIP18.embeddedRepostEvent(from: event) {
         embeddedByRepostID[event.id] = embedded
-      } else if NIP18.originalKind(of: event) != nil, let target = NIP18.repostTargetEventID(from: event) {
+      } else if let target = NIP18.repostTargetEventID(from: event), target != event.id {
         missingOriginalIDs.append(target)
       }
     }
@@ -62,7 +62,7 @@ enum FeedStoreReader {
       ? [:]
       : Dictionary(
         store.eventsNow(matching: StoreFilter(
-          ids: missingOriginalIDs, kinds: TextNoteFeedPolicy.originalPostKinds
+          ids: missingOriginalIDs, kinds: TextNoteFeedPolicy.repostableKinds
         ))
           .map { ($0.id, $0) },
         uniquingKeysWith: { first, _ in first }
