@@ -344,8 +344,10 @@ final class ThreadProtocolTests: XCTestCase {
     )
 
     let processed = NostrThreadRepository.processRelayPage(
-      events: [directEvent, directEvent, nestedEvent],
-      relayCounts: [2, 1],
+      relayPages: [
+        ThreadRelayPage(events: [directEvent, nestedEvent], outcome: .answered),
+        ThreadRelayPage(events: [directEvent], outcome: .answered),
+      ],
       target: target,
       cursor: nil,
       limit: 10,
@@ -381,12 +383,11 @@ final class ThreadProtocolTests: XCTestCase {
     )
 
     let processed = NostrThreadRepository.processRelayPage(
-      events: [nestedEvent],
-      relayCounts: [40],
+      relayPages: [ThreadRelayPage(events: [nestedEvent], outcome: .answered)],
       target: ThreadTarget(focused: root),
       cursor: nil,
       limit: 10,
-      rawPageSize: 40
+      rawPageSize: 1
     )
 
     XCTAssertTrue(processed.directItems.isEmpty)
@@ -425,8 +426,12 @@ final class ThreadProtocolTests: XCTestCase {
     )
 
     let events = [legacy, standard, legacy, nested, mention]
+    let relayPages = [
+      ThreadRelayPage(events: [legacy, standard, nested, mention], outcome: .answered),
+      ThreadRelayPage(events: [legacy], outcome: .answered),
+    ]
     let processed = NostrThreadRepository.processRelayPage(
-      events: events, relayCounts: [4, 1], target: target, cursor: nil, limit: 10, rawPageSize: 40)
+      relayPages: relayPages, target: target, cursor: nil, limit: 10, rawPageSize: 40)
     XCTAssertEqual(Set(processed.directItems.map(\.id)), [legacy.id, standard.id])
     let store = try NostrEventStore(writer: DatabaseQueue())
     try await store.insert(events)
@@ -450,12 +455,79 @@ final class ThreadProtocolTests: XCTestCase {
     XCTAssertEqual(strategy.publishedEventKind, 1111)
 
     let nestedPage = NostrThreadRepository.processRelayPage(
-      events: [nested], relayCounts: [1], target: visibleLegacy.target, cursor: nil, limit: 10, rawPageSize: 40)
+      relayPages: [ThreadRelayPage(events: [nested], outcome: .answered)],
+      target: visibleLegacy.target, cursor: nil, limit: 10, rawPageSize: 40)
     XCTAssertEqual(nestedPage.directItems.first?.root.nostrKind, 1068)
     XCTAssertEqual(nestedPage.directItems.first?.parent?.eventID, legacy.id)
     let firstPage = NostrThreadRepository.processRelayPage(
-      events: events, relayCounts: [4, 1], target: target, cursor: nil, limit: 1, rawPageSize: 40)
+      relayPages: relayPages, target: target, cursor: nil, limit: 1, rawPageSize: 40)
     XCTAssertFalse(firstPage.rawExhausted)
+  }
+
+  func testReopeningLegacyReplyPreservesItsTypedParentUnderAPoll() throws {
+    let root = ThreadReference.event(id: rootID, kind: 1068, publicKey: rootAuthor, relayHints: [])
+    let poll = ThreadTarget(focused: root)
+    let standard = try signedEvent(from: NIP22ThreadStrategy().makeReplyDraft(
+      content: "Standard comment", target: poll, parseProfileMentions: false))
+    let parent = try XCTUnwrap(ThreadItem(event: standard))
+    let legacy = try NostrEventFactory.signedEvent(
+      privateKeyHex: String(repeating: "2", count: 64), kind: .textNote,
+      tags: [
+        EventTag(id: "e", otherInformation: rootID, "", "root"),
+        EventTag(id: "e", otherInformation: standard.id, "wss://comment.example", "reply"),
+      ], content: "Legacy reply to a comment", createdAt: Timestamp(timestamp: 100)
+    )
+    let child = try XCTUnwrap(ThreadItem(event: legacy, context: parent.target))
+    let reopened = try XCTUnwrap(ThreadItem(event: legacy, context: child.target))
+    XCTAssertEqual(reopened.kind, 1)
+    XCTAssertEqual(reopened.root.nostrKind, 1068)
+    XCTAssertEqual(reopened.parentTarget?.focused.eventID, standard.id)
+    XCTAssertEqual(reopened.parentTarget?.focused.nostrKind, 1111)
+    XCTAssertEqual(reopened.parentTarget?.focused.relayHints, ["wss://comment.example"])
+    XCTAssertEqual(reopened.parentTarget?.commentProtocol, .nip22)
+  }
+
+  func testReplyPaginationPreservesTiesAndRetriesAnUnfinishedBoundary() throws {
+    let target = ThreadTarget(focused: .event(id: rootID, kind: 1, publicKey: rootAuthor, relayHints: []))
+    func reply(_ label: String, _ timestamp: Int) throws -> Event {
+      try NostrEventFactory.signedEvent(
+        privateKeyHex: String(repeating: "2", count: 64), kind: .textNote,
+        tags: [EventTag(id: "e", otherInformation: rootID, "", "root")],
+        content: label, createdAt: Timestamp(timestamp: timestamp)
+      )
+    }
+    let newest = try reply("Newest", 200)
+    let tied = try ["a", "b", "c"].map { try reply($0, 100) }
+    let oldest = try reply("Oldest", 60)
+    let first = NostrThreadRepository.processRelayPage(relayPages: [
+      ThreadRelayPage(events: [newest, tied[0]], outcome: .answered),
+      ThreadRelayPage(events: [tied[1], oldest], outcome: .answered),
+    ], target: target, cursor: nil, limit: 1, rawPageSize: 2)
+    XCTAssertEqual(first.directItems.map(\.id), [newest.id])
+    XCTAssertEqual(first.nextCursor?.until, 100)
+
+    let stillFull = NostrThreadRepository.processRelayPage(relayPages: [
+      ThreadRelayPage(events: Array(tied.prefix(2)), outcome: .answered),
+    ], target: target, cursor: first.nextCursor, limit: 1, rawPageSize: 2)
+    XCTAssertTrue(stillFull.directItems.isEmpty)
+    XCTAssertEqual(stillFull.nextCursor?.until, 100)
+    XCTAssertEqual(stillFull.nextCursor?.relayLimit, 4)
+
+    let recovered = NostrThreadRepository.processRelayPage(relayPages: [
+      ThreadRelayPage(events: tied + [oldest], outcome: .answered),
+    ], target: target, cursor: stillFull.nextCursor, limit: 1, rawPageSize: 4)
+    XCTAssertEqual(recovered.directItems.map(\.id), tied.map(\.id).sorted())
+    XCTAssertEqual(recovered.nextCursor?.until, 60)
+    XCTAssertFalse(recovered.rawExhausted)
+
+    let partial = NostrThreadRepository.processRelayPage(relayPages: [
+      ThreadRelayPage(events: tied, outcome: .answered),
+      ThreadRelayPage(events: [], outcome: .timedOut),
+    ], target: target, cursor: stillFull.nextCursor, limit: 1, rawPageSize: 4)
+    XCTAssertEqual(partial.directItems.map(\.id), tied.map(\.id).sorted())
+    XCTAssertEqual(partial.nextCursor, stillFull.nextCursor)
+    XCTAssertTrue(partial.isIncomplete)
+    XCTAssertFalse(partial.rawExhausted)
   }
 
   private func eventTags(in draft: NostrWriteEventDraft) -> [EventTag] {
@@ -495,6 +567,30 @@ final class ThreadControllerTests: XCTestCase {
       cursor: ThreadCursor(until: 9), exhausted: true))
     await settle()
     XCTAssertEqual(controller.directReplies.map(\.id), ["newer", "cached", "older"])
+    XCTAssertTrue(controller.hasReachedReplyEnd)
+  }
+
+  func testRetryMergesSameSecondRepliesAroundCachedRows() async {
+    let target = ThreadTarget(focused: .event(id: "poll", kind: 1068, publicKey: "author", relayHints: []))
+    let repository = ThreadRepositorySpy()
+    let cached = makeItem(id: "b", createdAt: 20, target: target)
+    repository.cachedReplyItems = [cached]
+    let controller = ThreadController(target: target)
+    controller.start(repository: repository)
+
+    repository.completeReplies(with: ThreadPage(items: [cached], cursor: nil, exhausted: false, isIncomplete: true))
+    await settle()
+    XCTAssertNotNil(controller.errorMessage)
+    XCTAssertFalse(controller.hasReachedReplyEnd)
+
+    controller.retry()
+    repository.completeReplies(with: ThreadPage(items: [
+      makeItem(id: "a", createdAt: 20, target: target), cached,
+      makeItem(id: "c", createdAt: 20, target: target),
+    ], cursor: nil, exhausted: true))
+    await settle()
+    XCTAssertEqual(controller.directReplies.map(\.id), ["a", "b", "c"])
+    XCTAssertNil(controller.errorMessage)
     XCTAssertTrue(controller.hasReachedReplyEnd)
   }
 
