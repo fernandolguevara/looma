@@ -127,6 +127,8 @@ requested when referenced.
   posts. Voice replies enter profiles and threads. Kind 6 reposts point to
   kind 1 notes. Kind 16 reposts of supported typed posts keep the original
   kind and author and resolve from embedded JSON, the store or a reference.
+  Unresolved reposts bypass the original event's presentation cache so the
+  placeholder cannot replace the text and media of a resolved event.
   Repost publication puts an observed source relay for the original in the
   `e` tag and includes the signed original when it allows embedding. A
   protected original keeps the repost payload empty. Old cache entries can

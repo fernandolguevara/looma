@@ -1378,6 +1378,30 @@ final class EmbeddedEventTests: XCTestCase {
     }
   }
 
+  func testUnresolvedRepostCannotCacheEmptyPresentationForItsOriginal() throws {
+    let originalID = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased() + alice.prefix(32)
+    let original = try XCTUnwrap(FeedItem(networkEvent: event(
+      id: originalID, kind: 1, publicKey: alice, content: "The original post has a body."
+    )))
+    let wrapper = try event(
+      id: String(repeating: "b", count: 64), kind: 6, publicKey: bob,
+      tags: [["e", originalID], ["p", alice]]
+    )
+    let pending = try XCTUnwrap(FeedItem(networkEvent: wrapper))
+    let resolved = try XCTUnwrap(pending.resolvingRepost(with: original))
+    let pendingModel = EventViewModel(feedItem: pending)
+    let cache = EventRenderCache.shared
+
+    XCTAssertEqual(pendingModel.id, original.eventId)
+    XCTAssertNil(cache.rendered(for: pendingModel).contentFormatted)
+    for item in [resolved, original] {
+      let presentation = cache.rendered(for: EventViewModel(feedItem: item))
+      let visible = try XCTUnwrap(presentation.contentWithoutImageLinks)
+      XCTAssertEqual(String(visible.characters), original.content)
+    }
+    XCTAssertNil(cache.rendered(for: pendingModel).contentFormatted)
+  }
+
   @MainActor
   func testPublicCacheRequiresApprovalUnlessItsExactURLIsConfigured() async throws {
     let reference = NostrEventReference(id: pollID, kind: 1111)

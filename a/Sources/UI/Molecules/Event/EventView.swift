@@ -1114,12 +1114,7 @@ struct FeedEventView: View, Equatable {
     self.isFollowedByViewer = isFollowedByViewer
     self.style = style
     self.onInteractionRequiresKey = onInteractionRequiresKey
-    self.presentation = event.unresolvedRepostReference == nil
-      ? EventRenderCache.shared.rendered(for: event)
-      : EventRenderCache.shared.rendered(
-        id: "unresolved-repost:\(feedItem.id)",
-        content: ""
-      )
+    self.presentation = EventRenderCache.shared.rendered(for: event)
   }
 
   static func == (lhs: FeedEventView, rhs: FeedEventView) -> Bool {
@@ -7116,6 +7111,7 @@ final class EventRenderCache: @unchecked Sendable {
   /// list's prefetch window, which stays well under the cache's count limit.
   func prerender(_ events: [EventViewModel]) {
     let inputs = events.filter { event in
+      guard event.unresolvedRepostReference == nil else { return false }
       switch event.typedContent {
       case .voiceMessage, .picture: return false
       case .poll, nil: return true
@@ -7130,6 +7126,9 @@ final class EventRenderCache: @unchecked Sendable {
   }
 
   func rendered(for event: EventViewModel) -> EventPresentationModel {
+    // An unresolved repost has the original's ID but only placeholder content.
+    // It must neither populate nor read the original's presentation cache.
+    guard event.unresolvedRepostReference == nil else { return Self.emptyPresentation }
     switch event.typedContent {
     case .voiceMessage:
       return Self.emptyPresentation
