@@ -1260,9 +1260,30 @@ extension NIP18 {
     event.tags.first { $0.id.lowercased() == "e" }?.otherInformation.first
   }
 
-  /// The author of the note a repost points at, from its first `p` tag.
+  /// The author's hint from the target e tag, or an unambiguous p tag.
+  /// Reposts of replies can also carry the conversation's participants.
   static func repostTargetPublicKey(from event: Event) -> String? {
-    event.tags.first { $0.id.lowercased() == "p" }?.otherInformation.first
+    let authors = repostTaggedPublicKeys(from: event)
+    let targetTag = event.tags.first { $0.id.lowercased() == "e" }
+    let eventAuthor = targetTag?.otherInformation.dropFirst(2).prefix(2)
+      .first { hex_decode($0)?.count == 32 }?.lowercased()
+    if let eventAuthor, authors.isEmpty || authors.contains(eventAuthor) {
+      return eventAuthor
+    }
+    return authors.count == 1 ? authors.first : nil
+  }
+
+  private static func repostTaggedPublicKeys(from event: Event) -> Set<String> {
+    Set(event.tags.filter { $0.id.lowercased() == "p" }
+      .compactMap { $0.otherInformation.first?.lowercased() }
+      .filter { !$0.isEmpty })
+  }
+
+  private static func matchesRepostAuthor(_ original: Event, repost: Event) -> Bool {
+    let author = original.publicKey.lowercased()
+    let authors = repostTaggedPublicKeys(from: repost)
+    guard authors.isEmpty || authors.contains(author) else { return false }
+    return repostTargetPublicKey(from: repost).map { $0 == author } ?? true
   }
 
   /// The long-form article a generic repost (kind 16) points at, from its
@@ -1296,8 +1317,7 @@ extension NIP18 {
     else {
       return nil
     }
-    let taggedAuthor = repostTargetPublicKey(from: event)?.lowercased()
-    let publicKey = taggedAuthor.flatMap { $0.isEmpty ? nil : $0 }
+    let publicKey = repostTargetPublicKey(from: event)
 
     let relayHints = event.tags
       .filter { $0.id.lowercased() == "e" && $0.otherInformation.first == eventID }
@@ -1333,7 +1353,7 @@ extension NIP18 {
       && original.kind.integerValue == NostrAddressReference.articleKind
       && !repost.tags.contains { $0.id == "a" }
       && repostTargetEventID(from: repost) == original.id
-      && (repostTargetPublicKey(from: repost).map { $0.lowercased() == original.publicKey.lowercased() } ?? true)
+      && matchesRepostAuthor(original, repost: repost)
       && (originalKind(of: repost).map { $0 == NostrAddressReference.articleKind } ?? true)
   }
 
@@ -1345,7 +1365,7 @@ extension NIP18 {
       TextNoteFeedPolicy.repostableKinds.contains(event.kind.integerValue)
         || targetsArticleVersion(repostEvent, original: event),
       event.id == repostTargetEventID(from: repostEvent),
-      repostTargetPublicKey(from: repostEvent).map({ $0.lowercased() == event.publicKey.lowercased() }) ?? true,
+      matchesRepostAuthor(event, repost: repostEvent),
       !event.tags.contains(where: { $0.id == "-" }),
       NostrEventVerifier.shared.isValid(event)
     else {

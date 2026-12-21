@@ -128,7 +128,11 @@ requested when referenced.
   kind 1 and kind 16 for other supported originals. Reading uses the real kind
   of a supported original, including NIP-22 comments, even when a client's
   wrapper or `k` tag says otherwise. An embedded original must verify, match
-  the `e` tag and agree with the `p` tag when present. A comment can appear
+  the `e` tag and agree with a tagged author when present. Reposts of replies
+  may carry multiple `p` tags for conversation participants. Prefer the
+  target `e` tag's author when it agrees with those tags, otherwise use a
+  sole distinct `p` author. Ambiguous references are looked up by ID, and
+  the verified original establishes its actual author. A comment can appear
   inside a repost while retaining its NIP-22 target and stays out of the feed
   as a standalone event. Unresolved reposts bypass the original event's
   presentation cache, so a placeholder cannot hide resolved text or media.

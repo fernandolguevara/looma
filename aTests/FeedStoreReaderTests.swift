@@ -414,6 +414,59 @@ final class FeedStoreReaderTests: XCTestCase {
     XCTAssertEqual(resolved.first?.content, "real")
   }
 
+  func testRepostsWithMultipleParticipantTagsResolveTheActualReplyAuthor() async throws {
+    let store = try NostrEventStore(writer: DatabaseQueue())
+    let parent = try event(carol, kind: 1, content: "Parent", at: 100)
+    let original = try event(alice, kind: 1, tags: [
+      EventTag(id: "e", otherInformation: parent.id, "", "root", parent.publicKey),
+      EventTag(id: "p", otherInformation: parent.publicKey),
+    ], content: "A reply that was reposted", at: 110)
+    let originalItem = try XCTUnwrap(FeedItem(networkEvent: original, includeReplies: true))
+    let json = String(decoding: try JSONEncoder().encode(original), as: UTF8.self)
+    let relay = "wss://source.example"
+    let participant = EventTag(id: "p", otherInformation: parent.publicKey)
+    let author = EventTag(id: "p", otherInformation: original.publicKey, relay)
+    let targets = [
+      EventTag(id: "e", otherInformation: original.id, relay, "root", original.publicKey),
+      EventTag(id: "e", otherInformation: original.id, relay, original.publicKey),
+      EventTag(id: "e", otherInformation: original.id, relay),
+    ]
+    try await store.insert([original])
+
+    for (index, target) in targets.enumerated() {
+      let tags = [participant, target, author]
+      let embedded = try event(bob, kind: 6, tags: tags, content: json, at: 120 + index)
+      let bare = try event(bob, kind: 6, tags: tags, at: 130 + index)
+      XCTAssertEqual(NIP18.embeddedRepostEvent(from: embedded)?.id, original.id)
+      let pending = try XCTUnwrap(FeedItem(networkEvent: bare))
+      XCTAssertEqual(pending.unresolvedRepostReference?.publicKey, index == 2 ? nil : original.publicKey)
+      XCTAssertEqual(pending.unresolvedRepostReference?.relayHints, [relay])
+      let resolved = try XCTUnwrap(pending.resolvingRepost(with: originalItem))
+      let live = try XCTUnwrap(FeedItem(networkEvent: embedded))
+      try await store.insert([embedded, bare])
+      let cached = FeedStoreReader.items(ids: [embedded.id, bare.id], store: store)
+      XCTAssertEqual(Set(cached.map(\.id)), [embedded.id, bare.id])
+      XCTAssertEqual(Set(cached), [resolved, live])
+      for row in cached + [resolved, live] {
+        XCTAssertNil(row.unresolvedRepostReference)
+        XCTAssertEqual(row.pubkey, original.publicKey)
+        XCTAssertEqual(row.eventId, original.id)
+        XCTAssertEqual(row.kind, 1)
+        XCTAssertEqual(row.content, original.content)
+        XCTAssertEqual(row.tags, originalItem.tags)
+        XCTAssertEqual(row.replyTo, parent.id)
+        XCTAssertEqual(row.repost?.publicKey, embedded.publicKey)
+        XCTAssertEqual(row.repost?.originalReference?.publicKey, original.publicKey)
+      }
+      let reference = NostrEventReference(id: original.id, kind: 1, publicKey: original.publicKey)
+      XCTAssertEqual(NIP18.recoveredOriginal(from: embedded, matching: reference)?.id, original.id)
+    }
+
+    let wrongAuthor = try event(bob, kind: 6, tags: [targets[2], participant], content: json, at: 140)
+    XCTAssertNil(NIP18.embeddedRepostEvent(from: wrongAuthor))
+    XCTAssertNil(FeedItem(networkEvent: wrongAuthor)?.resolvingRepost(with: originalItem))
+  }
+
   @MainActor
   func testCachedPagesComeFromTheStore() async throws {
     let store = try NostrEventStore(writer: DatabaseQueue())
