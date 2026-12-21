@@ -2623,6 +2623,7 @@ private enum HomeFeedFilterPreferences {
 final class FeedEventSupplementStore: ObservableObject {
   @Published private(set) var supplements: [String: FeedEventSupplement] = [:]
 
+  private let managesVisibleZapReceiptTargets: Bool
   private var modelContainer: ModelContainer?
   private weak var nostrData: NostrData?
   private var storeObserverID: UUID?
@@ -2639,6 +2640,10 @@ final class FeedEventSupplementStore: ObservableObject {
   private var cachedItems: [FeedItem] = []
   private var selectedPublicKeyHex: String?
   private var allowsExternalRelayReads = false
+
+  init(managesVisibleZapReceiptTargets: Bool = true) {
+    self.managesVisibleZapReceiptTargets = managesVisibleZapReceiptTargets
+  }
 
   func configure(modelContainer: ModelContainer, nostrData: NostrData) {
     guard self.modelContainer == nil else { return }
@@ -2666,10 +2671,8 @@ final class FeedEventSupplementStore: ObservableObject {
     selectedPublicKeyHex: String?,
     allowsExternalRelayReads: Bool = false
   ) {
-    let itemIDs = items.map(\.id)
-    let cachedItemIDs = cachedItems.map(\.id)
-    guard visibleItems.map(\.id) != itemIDs
-      || self.cachedItems.map(\.id) != cachedItemIDs
+    guard visibleItems != items
+      || self.cachedItems != cachedItems
       || self.selectedPublicKeyHex != selectedPublicKeyHex
       || self.allowsExternalRelayReads != allowsExternalRelayReads
     else {
@@ -2680,7 +2683,9 @@ final class FeedEventSupplementStore: ObservableObject {
     self.cachedItems = cachedItems
     self.selectedPublicKeyHex = selectedPublicKeyHex
     self.allowsExternalRelayReads = allowsExternalRelayReads
-    nostrData?.updateVisibleZapReceiptTargets(Set(items.map(\.eventId)))
+    if managesVisibleZapReceiptTargets {
+      nostrData?.updateVisibleZapReceiptTargets(Set(items.map(\.eventId)))
+    }
     refresh()
   }
 
@@ -2699,7 +2704,9 @@ final class FeedEventSupplementStore: ObservableObject {
     visibleItems.removeAll()
     cachedItems.removeAll()
     supplements = [:]
-    nostrData?.updateVisibleZapReceiptTargets([])
+    if managesVisibleZapReceiptTargets {
+      nostrData?.updateVisibleZapReceiptTargets([])
+    }
   }
 
   func supplement(for item: FeedItem) -> FeedEventSupplement? {
