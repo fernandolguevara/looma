@@ -1330,6 +1330,115 @@ final class HomeFeedBackpressureTests: XCTestCase {
     )
   }
 
+  /// Posts of one author, newest first, one minute apart.
+  private func history(_ count: Int) throws -> [FeedItem] {
+    let now = Date()
+    return try (0..<count).map { index in
+      let event = try storedNote(
+        by: String(repeating: "1", count: 64), content: "Post \(index)",
+        at: now.addingTimeInterval(TimeInterval(-60 * index)))
+      return try XCTUnwrap(FeedItem(networkEvent: event))
+    }
+  }
+
+  /// Pages through 61 posts while a relay that holds only post 50 answers the
+  /// first older request together with the relay that holds them all.
+  @MainActor
+  private func postsShownWithSparseRelay(settlesEarly: Bool) async throws -> (shown: [String], all: [String]) {
+    let posts = try history(61)
+    let sparse = posts[50]
+    let store = try makeStore()
+    let controller = HomeFeedController(
+      store: store,
+      ingester: RelayEventIngester(store: store),
+      streamingOlderPageLoader: { _, _, cursor, limit, _, _, onItems, onSettled in
+        let until = cursor?.until ?? .max
+        let rest = posts.filter { $0.createdAtTimestamp <= until }
+        if rest.contains(where: { $0.id == sparse.id }) { onItems([sparse]) }
+        let items = Array(rest.prefix(limit))
+        onItems(items)
+        if settlesEarly { onSettled() }
+        return FeedPage(
+          items: items, cursor: items.last.map { FeedCursor(until: $0.createdAtTimestamp - 1) },
+          exhausted: items.isEmpty)
+      },
+      loadLatestPage: { _, _, _, _, _, _ in
+        FeedPage(
+          items: Array(posts.prefix(12)),
+          cursor: FeedCursor(until: posts[11].createdAtTimestamp - 1), exhausted: false)
+      }
+    )
+    controller.configure(nostrData: .shared, allowsExternalRelayReads: false)
+    controller.setScope(.profile(pubkey: posts[0].pubkey), bootstrapImmediately: false)
+    _ = await controller.bootstrapLatestPage()
+    XCTAssertEqual(controller.visibleItems.count, 12)
+
+    for _ in 0..<20 where !controller.hasReachedOlderEnd {
+      controller.loadOlder()
+      while controller.isLoadingOlder || controller.isOlderNetworkRequestInFlight { await Task.yield() }
+    }
+    return (controller.visibleItems.map(\.id), posts.map(\.id))
+  }
+
+  @MainActor
+  func testRelayWithFewPostsDoesNotMakePagingSkipTheOnesInBetween() async throws {
+    let result = try await postsShownWithSparseRelay(settlesEarly: false)
+    XCTAssertEqual(result.shown, result.all)
+  }
+
+  @MainActor
+  func testRowsSettledFromARelayWithFewPostsDoNotMakePagingSkip() async throws {
+    let result = try await postsShownWithSparseRelay(settlesEarly: true)
+    XCTAssertEqual(result.shown, result.all)
+  }
+
+  @MainActor
+  func testOlderPageKeepsTheRowsTheFirstPageLeftWaiting() async throws {
+    let posts = try history(40)
+    let store = try makeStore()
+    let (hold, release) = AsyncStream.makeStream(of: Void.self)
+    let started = expectation(description: "Older page requested")
+    var olderCalls = 0
+    let controller = HomeFeedController(
+      store: store,
+      ingester: RelayEventIngester(store: store),
+      streamingOlderPageLoader: { _, _, cursor, limit, _, _, _, _ in
+        olderCalls += 1
+        if olderCalls == 1 {
+          started.fulfill()
+          for await _ in hold { break }
+        }
+        let until = cursor?.until ?? .max
+        let items = Array(posts.filter { $0.createdAtTimestamp <= until }.prefix(limit))
+        return FeedPage(
+          items: items, cursor: items.last.map { FeedCursor(until: $0.createdAtTimestamp - 1) },
+          exhausted: items.isEmpty)
+      },
+      loadLatestPage: { _, _, limit, _, _, _ in
+        FeedPage(
+          items: Array(posts.prefix(limit)),
+          cursor: FeedCursor(until: posts[limit - 1].createdAtTimestamp - 1), exhausted: false)
+      }
+    )
+    controller.configure(nostrData: .shared, allowsExternalRelayReads: false)
+    controller.setScope(.profile(pubkey: posts[0].pubkey), bootstrapImmediately: false)
+
+    // The list asks for older posts before the first page has finished.
+    controller.loadOlder()
+    await fulfillment(of: [started], timeout: 1)
+    _ = await controller.bootstrapLatestPage()
+    XCTAssertEqual(controller.visibleItems.count, 12)
+    release.yield()
+    release.finish()
+    while controller.isLoadingOlder || controller.isOlderNetworkRequestInFlight { await Task.yield() }
+
+    for _ in 0..<20 where !controller.hasReachedOlderEnd {
+      controller.loadOlder()
+      while controller.isLoadingOlder || controller.isOlderNetworkRequestInFlight { await Task.yield() }
+    }
+    XCTAssertEqual(controller.visibleItems.map(\.id), posts.map(\.id))
+  }
+
   @MainActor
   func testOlderBoundaryAdvanceDoesNotDropLoadingStateBetweenRequests() async throws {
     let store = try makeStore()

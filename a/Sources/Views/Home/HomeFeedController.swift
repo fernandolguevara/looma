@@ -697,16 +697,15 @@ final class HomeFeedController: ObservableObject {
     await restoreCachedPage()
     guard generation == feedGeneration, isViewportActive, !Task.isCancelled else { return 0 }
 
-    let page = await nostrData.fetchLatestFeedPage(
-      scope: requestedScope,
-      limit: relayFetchPageSize,
-      allowsExternalRelayReads: allowsExternalRelayReads,
-      onProgress: { [weak self] progress in
+    let page = await loadLatestPage(
+      nostrData, requestedScope, relayFetchPageSize, allowsExternalRelayReads,
+      { [weak self] progress in
         guard let self, generation == self.feedGeneration, requestedScope == self.scope else {
           return
         }
         self.loadingProgress = progress
-      }
+      },
+      {}
     )
 
     guard generation == feedGeneration, requestedScope == scope else { return 0 }
@@ -1608,6 +1607,16 @@ final class HomeFeedController: ObservableObject {
     nostrData?.rememberFeedNotes(fresh)
   }
 
+  private func withdrawStreamedItems(olderThan frontier: Int64, fromSuffixAt startIndex: Int) {
+    olderBuffer.removeAll { $0.createdAtTimestamp < frontier }
+    guard startIndex < visibleItems.count else { return }
+    let withdrawn = visibleItems[startIndex...].filter { $0.createdAtTimestamp < frontier }
+    guard !withdrawn.isEmpty else { return }
+    let ids = Set(withdrawn.map(\.id))
+    visibleItems.removeAll { ids.contains($0.id) }
+    visibleIds.subtract(ids)
+  }
+
   private func finishOlderLoad(
     page: FeedPage<FeedItem>,
     generation: Int,
@@ -1624,8 +1633,20 @@ final class HomeFeedController: ObservableObject {
     let presentationState = olderLoadPresentation?.requestID == requestID ? olderLoadPresentation : nil
     olderLoadPresentation = nil
 
+    // A relay that holds few of these posts answers with much older ones. Rows
+    // streamed from below the page's oldest row wait for the page that covers
+    // them: kept here, they would become the tail that the next page starts
+    // from, and every post in between would be skipped.
+    let pageFrontier = page.items.map(\.createdAtTimestamp).min() ?? .min
+    if let presentationState {
+      withdrawStreamedItems(
+        olderThan: pageFrontier, fromSuffixAt: presentationState.streamedStartIndex)
+    }
+
     let oldestBefore = oldestVisible
-    let uniqueItems = Self.uniqued(page.items + (presentationState?.remainderBuffer ?? []))
+    let coveredRemainder = (presentationState?.remainderBuffer ?? [])
+      .filter { $0.createdAtTimestamp >= pageFrontier }
+    let uniqueItems = Self.uniqued(page.items + coveredRemainder)
     let bufferedIDs = Set(olderBuffer.map(\.id))
     let appendCandidates = uniqueItems.filter {
       !visibleIds.contains($0.id) && !bufferedIDs.contains($0.id) && shows($0)
@@ -1710,7 +1731,9 @@ final class HomeFeedController: ObservableObject {
       )
     }
 
-    prepareOlderBuffer(tailCandidates, source: "relay", updateCursor: false)
+    // The first page can finish during this request and leave its own rows
+    // waiting in the buffer. They are not in tailCandidates, so keep them.
+    prepareOlderBuffer(olderBuffer + tailCandidates, source: "relay", updateCursor: false)
     guard isViewportActive else {
       isLoadingOlder = false
       loadingProgress = nil

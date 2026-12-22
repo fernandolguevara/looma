@@ -349,6 +349,12 @@ protection is enabled.
 
 - Advancing a cursor must not create gaps across relays with different latency.
 - Deduplication is by stable event identity and does not change cursor coverage.
+- A relay that holds few of the requested posts answers with much older ones.
+  When an older page finishes, rows streamed from below its oldest row are
+  withdrawn and return with the page that covers them. They never become the
+  tail or the cursor that the next page starts from.
+- An older page that finishes adds to the rows already waiting to be shown. It
+  never replaces them: the first page can finish during the same request.
 - Older pages that add no visible rows may advance automatically only with a
   strictly earlier cursor and within the current load's boundary budget. At
   the budget limit, the footer lets the reader continue. A request that
