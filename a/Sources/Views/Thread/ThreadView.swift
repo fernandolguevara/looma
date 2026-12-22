@@ -999,6 +999,8 @@ private enum ThreadItemPreviewText {
       return title.isEmpty ? "Picture" : title
     case .voiceMessage:
       return "Voice message"
+    case .highlight(let highlight):
+      return highlight.text.isEmpty ? "Highlight" : highlight.text
     case .poll(let poll):
       let question = poll.question.trimmingCharacters(in: .whitespacesAndNewlines)
       return question.isEmpty ? "Poll" : question

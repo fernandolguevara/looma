@@ -1023,6 +1023,7 @@ enum NostrPollTallyCache {
 /// and the waveform the event carries.
 struct TypedPostInteraction: View {
   let content: LookupOnlyEvent.Content?
+  var onOpenPost: (() -> Void)? = nil
 
   var body: some View {
     switch content {
@@ -1030,9 +1031,80 @@ struct TypedPostInteraction: View {
       NostrPollView(poll: poll)
     case .voiceMessage(let message):
       VoiceMessageEmbed(message: message)
+    case .highlight(let highlight):
+      HighlightPostContent(highlight: highlight, onOpenPost: onOpenPost)
     case .picture, nil:
       EmptyView()
     }
+  }
+}
+
+struct HighlightPostContent: View {
+  let highlight: NostrHighlight
+  var onOpenPost: (() -> Void)? = nil
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      if !highlight.comment.isEmpty {
+        Text(verbatim: highlight.comment)
+          .frame(maxWidth: .infinity, alignment: .leading)
+      }
+      VStack(alignment: .leading, spacing: 6) {
+        if let onOpenPost {
+          Button(action: onOpenPost) { excerpt }
+            .buttonStyle(.plain)
+            .accessibilityHint("Opens the highlight")
+        } else {
+          excerpt
+        }
+        if !highlight.context.isEmpty && highlight.context != highlight.text {
+          DisclosureGroup("Context") {
+            Text(verbatim: highlight.context)
+              .font(.subheadline)
+              .foregroundStyle(.secondary)
+              .frame(maxWidth: .infinity, alignment: .leading)
+          }
+          .font(.subheadline)
+        }
+      }
+      .embedCard()
+      switch highlight.source {
+      case .address(let reference):
+        if reference.isArticle {
+          ArticleReferencePreview(reference: reference)
+        } else {
+          AddressableReferencePreview(reference: reference)
+        }
+      case .event(let reference):
+        EventReferencePreview(reference: reference, sourceEventID: highlight.eventID)
+      case .web(let url):
+        Link(destination: url) {
+          Label(url.host ?? url.absoluteString, systemImage: "link")
+            .font(.subheadline)
+        }
+        .accessibilityHint("Opens the highlighted source")
+      case .identifier(let value):
+        Text(verbatim: value)
+          .font(.caption)
+          .foregroundStyle(.secondary)
+      case nil:
+        EmptyView()
+      }
+    }
+  }
+
+  private var excerpt: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      Label("Highlight", systemImage: "highlighter")
+        .font(.caption.weight(.medium))
+        .foregroundStyle(.secondary)
+      if !highlight.text.isEmpty {
+        Text(verbatim: highlight.text)
+          .font(.body)
+          .frame(maxWidth: .infinity, alignment: .leading)
+      }
+    }
+    .contentShape(Rectangle())
   }
 }
 
@@ -1122,6 +1194,14 @@ struct VoiceMessageEmbed: View {
       duration: 14
     )
 
+    static let highlight = NostrHighlight(
+      eventID: String(repeating: "c", count: 64),
+      text: "Independent relays make shared conversations possible.",
+      comment: "This is a useful explanation.",
+      context: "Independent relays make shared conversations possible. Clients choose which relays to read and write.",
+      source: .web(URL(string: "https://example.com/relays")!)
+    )
+
     static let picture = NostrPicturePost(
       title: "A morning walk",
       description: "The coast before the rain.",
@@ -1138,6 +1218,11 @@ struct VoiceMessageEmbed: View {
     }
     .padding()
     .environmentObject(Coordinator())
+  }
+
+  #Preview("Highlight") {
+    HighlightPostContent(highlight: EmbedFixtures.highlight)
+      .padding()
   }
 
   #Preview("Article card") {

@@ -127,6 +127,9 @@ The existing `NIP10.reply` writer needs correction because it currently emits bo
 NIP-22 `kind:1111` comments are used for every supported commentable target that is not a `kind:1` note. This includes regular event IDs, addressable event coordinates, and supported external identifiers.
 
 NIP-A0 voice replies use kind 1244 and the same root and parent references.
+A NIP-84 highlight (kind 9802) is a root in its own NIP-22 thread. Its source
+references describe attribution and never determine the parent or root of a
+reply to the highlight.
 NIP-22 pages and cached reply counts include both text and voice replies.
 
 For interoperability, a thread rooted at a regular event ID also reads legacy

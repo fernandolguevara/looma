@@ -624,7 +624,7 @@ struct EventRepostAttribution: View {
   }
 }
 
-private struct EventCardSurface<HeaderAccessory: View, ActionsMenu: View, Content: View>: View {
+struct EventCardSurface<HeaderAccessory: View, ActionsMenu: View, Content: View>: View {
   let event: EventViewModel
   let layout: EventViewLayout
   var replyParent: NostrEventReference? = nil
@@ -647,7 +647,10 @@ private struct EventCardSurface<HeaderAccessory: View, ActionsMenu: View, Conten
   var body: some View {
     VStack(alignment: .leading, spacing: 6) {
       repostLegend
-      if event.unresolvedRepostReference != nil || event.repostedArticle != nil {
+      if event.repostedArticle != nil {
+        content()
+          .padding(.leading, EventCardLayoutMetrics.contentLeadingInset)
+      } else if event.unresolvedRepostReference != nil {
         content()
       } else if let replyParent {
         replyConversation(with: replyParent)
@@ -1513,7 +1516,7 @@ struct FeedEventView: View, Equatable {
       .contentShape(Rectangle())
       .onTapGesture(perform: navigateToOriginalPost)
 
-      TypedPostInteraction(content: event.typedContent)
+      TypedPostInteraction(content: event.typedContent, onOpenPost: navigateToOriginalPost)
 
       if let soundCloud = presentation.soundCloud {
         SoundCloudEventPlayer(embed: soundCloud)
@@ -6325,7 +6328,7 @@ private struct EventReferenceCard: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .multilineTextAlignment(.leading)
         }
-      case .voiceMessage:
+      case .voiceMessage, .highlight:
         EmptyView()
       case .picture(let post):
         PicturePostCaption(post: post, descriptionLineLimit: 4)
@@ -7232,7 +7235,7 @@ final class EventRenderCache: @unchecked Sendable {
     let inputs = events.filter { event in
       guard event.unresolvedRepostReference == nil, event.repostedArticle == nil else { return false }
       switch event.typedContent {
-      case .voiceMessage, .picture: return false
+      case .voiceMessage, .picture, .highlight: return false
       case .poll, nil: return true
       }
     }
@@ -7251,7 +7254,7 @@ final class EventRenderCache: @unchecked Sendable {
       return Self.emptyPresentation
     }
     switch event.typedContent {
-    case .voiceMessage:
+    case .voiceMessage, .highlight:
       return Self.emptyPresentation
     case .picture(let post):
       return EventPresentationModel(picturePost: post, tags: event.tags)

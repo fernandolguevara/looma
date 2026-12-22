@@ -14,8 +14,10 @@ enum LookupOnlyEventKind {
   static let voiceReply = 1244
   /// NIP-68 picture post.
   static let picture = 20
+  /// NIP-84 highlight.
+  static let highlight = 9802
 
-  static let all: [Int] = [poll, voiceMessage, voiceReply, picture]
+  static let all: [Int] = [poll, voiceMessage, voiceReply, picture, highlight]
 
   static func contains(_ kind: Int) -> Bool {
     all.contains(kind)
@@ -36,6 +38,7 @@ struct LookupOnlyEvent: Hashable, Sendable, Identifiable {
     case poll(NostrPoll)
     case voiceMessage(NostrVoiceMessage)
     case picture(NostrPicturePost)
+    case highlight(NostrHighlight)
 
     var eventKind: Int {
       switch self {
@@ -43,6 +46,7 @@ struct LookupOnlyEvent: Hashable, Sendable, Identifiable {
       case .voiceMessage(let voice):
         return voice.isReply ? LookupOnlyEventKind.voiceReply : LookupOnlyEventKind.voiceMessage
       case .picture: return LookupOnlyEventKind.picture
+      case .highlight: return LookupOnlyEventKind.highlight
       }
     }
 
@@ -108,6 +112,8 @@ struct LookupOnlyEvent: Hashable, Sendable, Identifiable {
       return NostrVoiceMessage(event: event).map(Content.voiceMessage)
     case LookupOnlyEventKind.picture:
       return NostrPicturePost(event: event).map(Content.picture)
+    case LookupOnlyEventKind.highlight:
+      return NostrHighlight(event: event).map(Content.highlight)
     default:
       return nil
     }
@@ -475,5 +481,85 @@ struct NostrPicturePost: Hashable, Sendable {
       if parts.count == 2, fields[parts[0]] == nil { fields[parts[0]] = parts[1] }
     }
     return fields
+  }
+}
+
+// MARK: - NIP-84 highlights
+
+/// The selected material and its source are independent of the author's comment.
+struct NostrHighlight: Hashable, Sendable {
+  enum Source: Hashable, Sendable {
+    case address(NostrAddressReference)
+    case event(NostrEventReference)
+    case web(URL)
+    case identifier(String)
+  }
+
+  let eventID: String
+  let text: String
+  let comment: String
+  let context: String
+  let source: Source?
+
+  init(eventID: String, text: String, comment: String = "", context: String = "", source: Source? = nil) {
+    self.eventID = eventID
+    self.text = text
+    self.comment = comment
+    self.context = context
+    self.source = source
+  }
+
+  init?(event: Event) {
+    guard event.kind.integerValue == LookupOnlyEventKind.highlight else { return nil }
+    let tags = event.tags.map(NostrTag.init(eventTag:))
+    let text = event.content.trimmingCharacters(in: .whitespacesAndNewlines)
+    let comment = Self.tagValue("comment", in: tags) ?? ""
+    let context = Self.tagValue("context", in: tags) ?? ""
+    let source = Self.source(in: tags)
+    guard !text.isEmpty || source != nil || !comment.isEmpty || !context.isEmpty else { return nil }
+    self.init(eventID: event.id, text: text, comment: comment, context: context, source: source)
+  }
+
+  private static func tagValue(_ name: String, in tags: [NostrTag]) -> String? {
+    tags.first { $0.id == name }?.values.first?
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+
+  private static func source(in tags: [NostrTag]) -> Source? {
+    // When a and e describe the same article, the address supplies its kind
+    // and enables the existing article card. The signed event retains both.
+    for tag in tags where tag.id == "a" {
+      if let coordinate = tag.values.first,
+        let address = NostrAddressReference(coordinate: coordinate, relayHint: tag.values.dropFirst().first)
+      {
+        return .address(address)
+      }
+    }
+    let authors = Set(tags.filter { $0.id == "p" && $0.values.dropFirst(2).first == "author" }
+      .compactMap { $0.values.first?.lowercased() }
+      .filter { hex_decode($0)?.count == 32 })
+    for tag in tags where tag.id == "e" {
+      if let id = tag.values.first, hex_decode(id)?.count == 32 {
+        let hints = tag.values.dropFirst().prefix(1).filter { !$0.isEmpty }
+        return .event(NostrEventReference(
+          id: id.lowercased(), relayHints: Array(hints),
+          publicKey: authors.count == 1 ? authors.first : nil
+        ))
+      }
+    }
+    for tag in tags where tag.id == "r" && tag.values.dropFirst().first != "mention" {
+      if let value = tag.values.first, !value.isEmpty {
+        if let url = URL(string: value),
+          ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host?.isEmpty == false
+        {
+          return .web(url)
+        }
+        return .identifier(value)
+      }
+    }
+    if let identifier = tagValue("i", in: tags), !identifier.isEmpty {
+      return .identifier(identifier)
+    }
+    return nil
   }
 }

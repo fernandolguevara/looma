@@ -107,10 +107,10 @@ is created at all; the caches below only make a created view cheaper.
 
 Direct messages play decrypted local files and never go through this cache.
 
-## Articles, polls, voice messages and picture posts
+## Articles, polls, voice messages, picture posts and highlights
 
 The app resolves these references by id or `naddr` coordinate. Polls,
-voice posts and picture posts also have a direct feed role. Articles are
+voice posts, picture posts and highlights also have a direct feed role. Articles are
 requested when referenced.
 
 | Embed | Kind | Model | Card |
@@ -119,12 +119,13 @@ requested when referenced.
 | Poll (NIP-88) | 1068 | `NostrPoll`, `NostrPollTally` | `NostrPollView` |
 | Voice message (NIP-A0) | 1222, 1244 | `NostrVoiceMessage` | `VoiceMessageEmbed` |
 | Picture post (NIP-68) | 20 | `NostrPicturePost` | `PicturePostCaption` and the note media renderer |
+| Highlight (NIP-84) | 9802 | `NostrHighlight` | `HighlightPostContent` |
 
 - **Parsing** lives in `NostrAddressReference.swift` and `LookupOnlyEvents.swift`.
   `LookupOnlyEvent` is the typed result: it keeps the id, kind, author, creation
   time and tags, and is `nil` for an event that does not parse.
-  `FeedItem(networkEvent:)` accepts text notes, polls, voice posts and picture
-  posts. Voice replies enter profiles and threads. Publication uses kind 6 for
+  `FeedItem(networkEvent:)` accepts text notes, polls, voice posts, picture
+  posts and highlights. Voice replies enter profiles and threads. Publication uses kind 6 for
   kind 1 and kind 16 for other supported originals. Reading uses the real kind
   of a supported original, including NIP-22 comments, even when a client's
   wrapper or `k` tag says otherwise. An embedded original must verify, match
@@ -144,6 +145,8 @@ requested when referenced.
   The embedded edition retains its content warning and expiration and
   observes author deletions. Both show the repost attribution and an
   article card without creating a standalone feed note or thread context.
+  The article card starts at the same content-column inset as the repost
+  attribution and other post embeds on feeds, profiles and the Repost screen.
   Original Article opens or copies the `naddr` for the address and the
   `nevent` for the fixed edition.
 - **Lookup** is `EmbeddedEventLookup`: one one-shot query per relay, from the
@@ -154,7 +157,7 @@ requested when referenced.
   Every event a lookup finds is verified and written to the device's event
   store (`NostrEventStore`, SQLite through GRDB), never to SwiftData. A lookup
   by id reads the store before any relay, so a quoted poll, voice message,
-  picture post or external note shows without a request once it has been seen;
+  picture post, highlight or external note shows without a request once it has been seen;
   addressable events can change, so they are always asked for and the store
   keeps the newest. Parsed results are also kept in bounded session caches for
   synchronous reads during layout: one `NSCache` each for articles, other
@@ -231,6 +234,15 @@ requested when referenced.
   New Post (`NIP68.picturePost`) uploads 1 to 20 images with `imeta` metadata,
   an optional `title`, caption hashtags/mentions/quotes and optional content
   warnings, and uses NIP-22 for comments.
+- **Highlights** preserve the selected text, optional comment and context, and
+  typed source references. An address source uses its article or generic
+  address card, an event source uses the event reference card, and other
+  sources use a web link or an identifier. When both address and event tags
+  name an article, the address supplies its source card and both tags remain
+  in the signed event. Empty excerpts are accepted for identified media
+  sources. The source is attribution, independent of the highlight’s own
+  NIP-22 thread, repost and engagement identity. The same renderer is used
+  in the feed, thread and reference previews, subject to content warnings.
 - **Articles** have no reader in the app: the card opens the article's public
   page. Only published articles get a card, never drafts.
 - **Polls** count votes the NIP-88 way (`NostrPollTally`): one response per

@@ -2,7 +2,7 @@
 
 ## Supported post kinds
 
-Home requests notes, polls, voice posts, picture posts and reposts (kinds 6
+Home requests notes, polls, voice posts, picture posts, highlights (kind 9802) and reposts (kinds 6
 and 16) through the existing scope and relay plan. Profile and NIP-22 thread
 queries also request standalone voice replies. A repost can refer to a voice
 reply or a NIP-22 comment. Cached and live rows apply the same scope and reply rules.

@@ -84,6 +84,45 @@ final class EmbeddedEventTests: XCTestCase {
   }
 
   @MainActor
+  func testArticleRepostCardStartsAtTheFeedContentColumn() throws {
+    let repost = try event(kind: 16, publicKey: alice, tags: [
+      ["a", "30023:\(bob):article", "wss://source.example"], ["k", "30023"],
+    ])
+    let item = try XCTUnwrap(FeedItem(networkEvent: repost))
+    XCTAssertNotNil(item.repostedArticle)
+    let surface = EventCardSurface(
+      event: EventViewModel(feedItem: item), layout: .standard,
+      displayName: "Author", profileAvatarURL: nil, isAuthorNIP05Verified: false,
+      reposterDisplayName: "Reposter", reposterAvatarURL: nil, isReposterNIP05Verified: false,
+      updatesTimestampPeriodically: false, navigateToProfile: {}, navigateToReposterProfile: nil,
+      headerAccessory: { EmptyView() }, actionsMenu: { EmptyView() },
+      content: { Color(red: 1, green: 0, blue: 0).frame(height: 30) }
+    )
+    let renderer = ImageRenderer(content: surface.frame(width: 320).background(.white))
+    renderer.scale = 1
+    let image = try XCTUnwrap(renderer.uiImage?.cgImage)
+    let inset = Int(EventCardLayoutMetrics.contentLeadingInset)
+    let y = image.height - Int(EventCardLayoutMetrics.cardVerticalPadding) - 15
+
+    func pixel(at x: Int) throws -> [UInt8] {
+      let sample = try XCTUnwrap(image.cropping(to: CGRect(x: x, y: y, width: 1, height: 1)))
+      var rgba = [UInt8](repeating: 0, count: 4)
+      try rgba.withUnsafeMutableBytes { bytes in
+        let context = try XCTUnwrap(CGContext(
+          data: bytes.baseAddress, width: 1, height: 1, bitsPerComponent: 8,
+          bytesPerRow: 4, space: CGColorSpaceCreateDeviceRGB(),
+          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        context.draw(sample, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+      }
+      return rgba
+    }
+    XCTAssertEqual(try pixel(at: inset - 1), [255, 255, 255, 255])
+    XCTAssertEqual(try pixel(at: inset), [255, 0, 0, 255])
+    XCTAssertEqual(try pixel(at: image.width - 1), [255, 0, 0, 255])
+  }
+
+  @MainActor
   func testRepostMenuTargetsStaySeparateBeforeAndAfterTheOriginalLoads() throws {
     let original = try event(
       id: pollID, kind: 1068, publicKey: alice,
@@ -693,9 +732,10 @@ final class EmbeddedEventTests: XCTestCase {
   // MARK: Lookup-only events
 
   func testTypedPostKindsSupportedByReferenceLookup() {
-    XCTAssertEqual(LookupOnlyEventKind.all, [1068, 1222, 1244, 20])
+    XCTAssertEqual(LookupOnlyEventKind.all, [1068, 1222, 1244, 20, 9802])
     XCTAssertTrue(LookupOnlyEventKind.contains(1068))
     XCTAssertTrue(LookupOnlyEventKind.contains(20))
+    XCTAssertTrue(LookupOnlyEventKind.contains(9802))
     XCTAssertFalse(LookupOnlyEventKind.contains(1))
     XCTAssertFalse(LookupOnlyEventKind.contains(1111))
   }
@@ -703,7 +743,7 @@ final class EmbeddedEventTests: XCTestCase {
   func testLookupOnlyFilterSelectsOneIDOfTheseKinds() throws {
     let filter = try jsonObject(try XCTUnwrap(LookupOnlyEventKind.filterJSON(id: pollID)))
     XCTAssertEqual(filter["ids"] as? [String], [pollID])
-    XCTAssertEqual(filter["kinds"] as? [Int], [1068, 1222, 1244, 20])
+    XCTAssertEqual(filter["kinds"] as? [Int], [1068, 1222, 1244, 20, 9802])
     XCTAssertEqual(filter["limit"] as? Int, 1)
   }
 
@@ -836,6 +876,111 @@ final class EmbeddedEventTests: XCTestCase {
     )
     XCTAssertEqual(reply.kind.integerValue, 1111)
     XCTAssertTrue(reply.tags.contains { $0.id == "K" && $0.otherInformation.first == "20" })
+  }
+
+  @MainActor
+  func testHighlightPreservesSourceAndIdentityThroughFeedRepostAndThread() async throws {
+    let coordinate = "30023:\(alice):original-article"
+    let articleID = String(repeating: "c", count: 64)
+    let relay = "wss://articles.example"
+    let text = "Independent relays make shared conversations possible."
+    let tags = [
+      EventTag(id: "a", otherInformation: coordinate, relay),
+      EventTag(id: "e", otherInformation: articleID, relay),
+      EventTag(id: "p", otherInformation: alice, relay, "author"),
+      EventTag(id: "comment", otherInformation: "Worth reading."),
+      EventTag(id: "context", otherInformation: "A longer paragraph. \(text)"),
+      EventTag(id: "t", otherInformation: "nostr"),
+    ]
+    let highlight = try NostrEventFactory.signedEvent(
+      privateKeyHex: String(repeating: "2", count: 64),
+      kind: .custom(9802), tags: tags, content: text,
+      createdAt: Timestamp(date: Date())
+    )
+    let reference = NostrEventReference(id: highlight.id, kind: 9802, publicKey: highlight.publicKey)
+    XCTAssertEqual(NostrEventReference(rawValue: reference.canonicalLink), reference)
+    let lookup = try XCTUnwrap(LookupOnlyEvent(event: highlight))
+    guard case .highlight(let parsed) = lookup.content else { return XCTFail("Expected highlight") }
+    XCTAssertEqual(parsed.eventID, highlight.id)
+    XCTAssertEqual(parsed.text, text)
+    XCTAssertEqual(parsed.comment, "Worth reading.")
+    XCTAssertEqual(parsed.context, "A longer paragraph. \(text)")
+    guard case .address(let source) = parsed.source else { return XCTFail("Expected article source") }
+    XCTAssertEqual(source.coordinate, coordinate)
+    XCTAssertEqual(source.relayHints, [relay])
+    XCTAssertEqual(source.publicKey, alice)
+    XCTAssertTrue(source.isArticle)
+    let item = try XCTUnwrap(lookup.post)
+    XCTAssertEqual(item.kind, 9802)
+    XCTAssertEqual(item.pubkey, highlight.publicKey)
+    XCTAssertEqual(item.tags, tags.map(NostrTag.init(eventTag:)))
+    XCTAssertNil(item.replyTo)
+    let model = EventViewModel(feedItem: item)
+    XCTAssertEqual(model.threadTarget.focused.eventID, highlight.id)
+    XCTAssertEqual(model.threadTarget.focused.nostrKind, 9802)
+    XCTAssertEqual(model.threadTarget.commentProtocol, .nip22)
+    XCTAssertNil(EventRenderCache.shared.rendered(for: model).contentFormatted)
+
+    let reply = try NIP22ThreadStrategy().makeReplyDraft(
+      content: "Thanks for sharing", target: model.threadTarget, parseProfileMentions: false
+    )
+    XCTAssertEqual(reply.kind.integerValue, 1111)
+    XCTAssertTrue(reply.tags.contains { $0.id == "E" && $0.otherInformation.first == highlight.id })
+    XCTAssertTrue(reply.tags.contains { $0.id == "e" && $0.otherInformation.first == highlight.id })
+    XCTAssertTrue(reply.tags.contains { $0.id == "K" && $0.otherInformation.first == "9802" })
+    XCTAssertTrue(reply.tags.contains { $0.id == "k" && $0.otherInformation.first == "9802" })
+
+    let json = String(decoding: try JSONEncoder().encode(highlight), as: UTF8.self)
+    let repost = NIP18.repost(eventID: highlight.id, publicKey: highlight.publicKey,
+      eventKind: 9802, relayHint: relay, originalEventJSON: json)
+    XCTAssertEqual(repost.kind.integerValue, 16)
+    XCTAssertTrue(repost.tags.contains { $0.id == "k" && $0.otherInformation.first == "9802" })
+    let wrapper = try NostrEventFactory.signedEvent(
+      privateKeyHex: String(repeating: "3", count: 64), kind: repost.kind,
+      tags: repost.tags, content: repost.content, createdAt: Timestamp(date: Date())
+    )
+    let store = try NostrEventStore(writer: DatabaseQueue())
+    try await store.insert([highlight, wrapper])
+    let cached = FeedStoreReader.items(ids: [highlight.id, wrapper.id], store: store)
+    XCTAssertEqual(cached.count, 2)
+    for row in cached {
+      XCTAssertEqual(row.eventId, highlight.id)
+      XCTAssertEqual(row.kind, 9802)
+      XCTAssertEqual(row.typedContent, .highlight(parsed))
+      XCTAssertEqual(row.tags, item.tags)
+      XCTAssertNil(row.unresolvedRepostReference)
+    }
+    XCTAssertEqual(cached.first { $0.id == wrapper.id }?.repost?.publicKey, wrapper.publicKey)
+    let stored = try await store.event(id: highlight.id)
+    let focused = try XCTUnwrap(stored.flatMap { ThreadItem(event: $0) })
+    XCTAssertEqual(focused.kind, 9802)
+    XCTAssertEqual(focused.typedContent, .highlight(parsed))
+    XCTAssertTrue(focused.isRoot)
+    XCTAssertTrue(TextNoteFeedPolicy.homeRawEventKinds.contains(9802))
+  }
+
+  func testHighlightSupportsExternalAndEventSourcesIncludingEmptyMediaHighlights() throws {
+    let media = try event(kind: 9802, publicKey: bob, tags: [
+      ["r", "https://example.com/mention", "mention"],
+      ["r", "https://example.com/podcast", "source"],
+    ])
+    let parsed = try XCTUnwrap(NostrHighlight(event: media))
+    XCTAssertEqual(parsed.source, .web(URL(string: "https://example.com/podcast")!))
+    XCTAssertEqual(parsed.text, "")
+    XCTAssertNotNil(FeedItem(networkEvent: media))
+    let eventID = String(repeating: "a", count: 64)
+    let note = try event(kind: 9802, publicKey: bob, tags: [
+      ["a", "broken"], ["e", eventID, "wss://source.example"],
+      ["p", alice, "", "author"], ["p", carol, "", "mention"],
+    ], content: "Excerpt")
+    XCTAssertEqual(NostrHighlight(event: note)?.source, .event(NostrEventReference(
+      id: eventID, relayHints: ["wss://source.example"], publicKey: alice
+    )))
+    let external = try event(kind: 9802, publicKey: bob, tags: [["i", "isbn:9781234567890"]], content: "Excerpt")
+    XCTAssertEqual(NostrHighlight(event: external)?.source, .identifier("isbn:9781234567890"))
+    let malformed = try event(kind: 9802, publicKey: bob, tags: [["e", "invalid"]])
+    XCTAssertNil(FeedItem(networkEvent: malformed))
+    XCTAssertNil(ThreadItem(event: malformed))
   }
 
   func testPublishedVoiceMessageSurvivesFeedStorageAndPreservesWaveformAndNIP22() async throws {
