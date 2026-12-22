@@ -136,7 +136,7 @@ struct ThreadTarget: Hashable, Sendable, Identifiable {
     self.focused = focused
     self.root = resolvedRoot
     self.parent = parent
-    self.commentProtocol = commentProtocol ?? resolvedRoot.commentProtocol
+    self.commentProtocol = commentProtocol ?? focused.commentProtocol
     self.participantPublicKeys = participantPublicKeys
   }
 
@@ -231,8 +231,8 @@ struct ThreadItem: Identifiable, Hashable, Sendable {
 
   /// The thread of the note this one answers, or nil for a root. A parent that
   /// is the root itself opens as a plain root thread; any other parent keeps
-  /// this item's root and protocol so its own screen resolves the same
-  /// conversation.
+  /// this item's root and uses the parent's own protocol so mixed-kind
+  /// conversations retain the correct reply behavior.
   var parentTarget: ThreadTarget? {
     guard let parent else { return nil }
     if parent.canonicalKey == root.canonicalKey {
@@ -241,7 +241,7 @@ struct ThreadItem: Identifiable, Hashable, Sendable {
     return ThreadTarget(
       focused: parent,
       root: root,
-      commentProtocol: commentProtocol == .nip10 ? parent.commentProtocol : commentProtocol,
+      commentProtocol: parent.commentProtocol,
       participantPublicKeys: participantPublicKeys
     )
   }
@@ -457,9 +457,15 @@ struct ThreadRelayQuery: Hashable, Sendable {
   var includesLegacyTextReplies = false
 
   var eventKinds: [Int] {
-    guard eventKind == 1111 else { return [eventKind] }
-    let commentKinds = [eventKind, LookupOnlyEventKind.voiceReply]
-    return includesLegacyTextReplies ? commentKinds + [1] : commentKinds
+    let commentKinds = [1111, LookupOnlyEventKind.voiceReply]
+    switch eventKind {
+    case 1:
+      return [1] + commentKinds
+    case 1111:
+      return includesLegacyTextReplies ? commentKinds + [1] : commentKinds
+    default:
+      return [eventKind]
+    }
   }
 }
 
@@ -630,8 +636,13 @@ struct NIP10ThreadStrategy: ThreadProtocolStrategy {
   }
 
   func isDirectChild(_ item: ThreadItem, of target: ThreadTarget) -> Bool {
-    item.commentProtocol == .nip10
-      && item.parent?.canonicalKey == target.focused.canonicalKey
+    guard item.parent?.canonicalKey == target.focused.canonicalKey else { return false }
+    if item.commentProtocol == .nip10 { return true }
+    // Some clients publish NIP-22 comments (or voice replies) against text notes.
+    // Their root can be the enclosing conversation or the note being commented on.
+    return item.commentProtocol == .nip22 && item.parent?.nostrKind == 1
+      && (item.root.canonicalKey == target.root.canonicalKey
+        || item.root.canonicalKey == target.focused.canonicalKey)
   }
 
   func makeReplyDraft(

@@ -1702,7 +1702,12 @@ enum NIP22 {
     participantPublicKeys: Set<String> = [],
     parseProfileMentions: Bool = true
   ) throws -> NostrWriteEventDraft {
-    guard root.commentProtocol == .nip22 else {
+    // A comment received under a kind 1 root is still a valid parent for
+    // another NIP-22 comment. Preserve that root when replying to it.
+    guard parent.commentProtocol == .nip22,
+      root.commentProtocol == .nip22 || parent.nostrKind == 1111
+        || parent.nostrKind == LookupOnlyEventKind.voiceReply
+    else {
       throw ThreadProtocolValidationError.malformedNIP22
     }
 
@@ -1752,7 +1757,6 @@ enum NIP22 {
   private static func rootTags(for reference: ThreadReference) throws -> [EventTag] {
     switch reference {
     case .event(let id, let kind, let publicKey, let relayHints):
-      guard kind != 1 else { throw ThreadProtocolValidationError.malformedNIP22 }
       let relayHint = relayHints.first ?? ""
       var tags = [
         EventTag(id: "E", otherInformation: id, relayHint, publicKey),

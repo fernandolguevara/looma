@@ -110,7 +110,7 @@ The strategy is selected once from the semantic target. Views and controllers ne
 
 ### NIP-10 for `kind:1`
 
-Posts and their replies are `kind:1`, so their thread relationships must use NIP-10.
+The app publishes replies to `kind:1` notes using NIP-10.
 
 - A direct reply to a root post has one marked `e` tag with marker `root`.
 - A nested reply has a `root` tag for the original post and a `reply` tag for its immediate parent.
@@ -143,7 +143,14 @@ legacy kind `1` note uses NIP-10 with the existing root and immediate parent IDs
 - A reply to a `kind:1111` comment preserves the original uppercase root scope and points its lowercase parent tags to the immediate `kind:1111` comment.
 - NIP-22 comments are never published as NIP-10 replies, and the client never dual-publishes two representations of one comment.
 
-NIP-22 must not be used to reply to `kind:1` notes. Those always remain NIP-10.
+The app publishes replies to a kind `1` note as NIP-10. For reading, a
+kind `1` thread also accepts NIP-22 comments (kind `1111`) and voice replies
+(kind `1244`) whose direct parent names the focused note and kind `1`, with
+the root scope matching the thread root or the focused note. Keep the event's
+actual kind and tags. Opening a mixed-kind reply chooses the protocol of the
+focused event for new replies. A reply to one of these NIP-22 comments
+retains the kind `1` root in its `E` and `K` tags and uses the comment as the
+parent.
 
 The strategy is an actual protocol boundary used by the repository and publisher:
 
@@ -250,7 +257,7 @@ func fetchReplyPage(
 ) async throws -> ThreadPage<ThreadItem>
 ```
 
-For NIP-10, relay filters use `kinds: [1]` and `#e: [parent event ID]`, plus `until` and a bounded raw limit.
+For NIP-10, relay and cache filters use `kinds: [1, 1111, 1244]` and `#e: [parent event ID]`, plus `until` and a bounded raw limit. The extra kinds provide read compatibility with NIP-22 text and voice replies to kind `1` notes.
 
 For NIP-22, relay filters use `kinds: [1111, 1244]` and the lowercase direct-parent index appropriate to the target: `#e`, `#a`, or `#i`. For regular event-ID roots and parents, the same query also includes kind `1` for legacy replies. Root-scope lookups may additionally use uppercase `#E`, `#A`, or `#I` when the relay supports those indexes. Direct-child classification is still performed by the strategy after parsing.
 

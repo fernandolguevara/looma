@@ -93,6 +93,104 @@ final class ThreadProtocolTests: XCTestCase {
     XCTAssertEqual(Set(publicKeyTags(in: draft)), [rootAuthor, parentAuthor])
   }
 
+  func testTextThreadReadsNIP22CommentsAndVoiceRepliesWithoutChangingPublicationKind() async throws {
+    let relay = "wss://relay.example"
+    let root = ThreadReference.event(id: rootID, kind: 1, publicKey: rootAuthor, relayHints: [relay])
+    let target = ThreadTarget(focused: root)
+    let strategy = NIP10ThreadStrategy()
+    let query = try strategy.replyQuery(for: target, cursor: nil, limit: 40)
+    XCTAssertEqual(query.eventKinds, [1, 1111, 1244])
+    XCTAssertEqual(query.indexedTag, "e")
+    XCTAssertEqual(query.indexedValue, rootID)
+    let standardDraft = try strategy.makeReplyDraft(content: "NIP-10 reply", target: target, parseProfileMentions: false)
+    XCTAssertEqual(standardDraft.kind.integerValue, 1)
+    let standard = try signedEvent(from: standardDraft)
+    let tags = [
+      EventTag(id: "E", otherInformation: rootID, relay, rootAuthor),
+      EventTag(id: "K", otherInformation: "1"),
+      EventTag(id: "P", otherInformation: rootAuthor, relay),
+      EventTag(id: "e", otherInformation: rootID, relay, rootAuthor),
+      EventTag(id: "k", otherInformation: "1"),
+      EventTag(id: "p", otherInformation: rootAuthor, relay),
+    ]
+    let comment = try NostrEventFactory.signedEvent(
+      privateKeyHex: String(repeating: "2", count: 64), kind: .custom(1111),
+      tags: tags, content: "Comment from another client", createdAt: Timestamp(timestamp: 100)
+    )
+    let voice = try NostrEventFactory.signedEvent(
+      privateKeyHex: String(repeating: "3", count: 64), kind: .custom(1244),
+      tags: tags, content: "https://cdn.example.com/reply.ogg", createdAt: Timestamp(timestamp: 101)
+    )
+    let commentItem = try XCTUnwrap(ThreadItem(event: comment))
+    XCTAssertEqual(commentItem.kind, 1111)
+    XCTAssertEqual(commentItem.tags, tags.map(NostrTag.init(eventTag:)))
+    XCTAssertEqual(commentItem.target.commentProtocol, .nip22)
+    XCTAssertEqual(commentItem.parentTarget?.commentProtocol, .nip10)
+    XCTAssertNil(FeedItem(networkEvent: comment))
+    let reply = try NIP22ThreadStrategy().makeReplyDraft(
+      content: "Reply to the comment", target: commentItem.target, parseProfileMentions: false
+    )
+    XCTAssertEqual(reply.kind.integerValue, 1111)
+    XCTAssertEqual(tagValue("E", in: reply), rootID)
+    XCTAssertEqual(tagValue("K", in: reply), "1")
+    XCTAssertEqual(tagValue("e", in: reply), comment.id)
+    XCTAssertEqual(tagValue("k", in: reply), "1111")
+    let nested = try signedEvent(from: reply)
+    let nestedItem = try XCTUnwrap(ThreadItem(event: nested))
+    XCTAssertEqual(nestedItem.parentTarget?.focused.eventID, comment.id)
+    XCTAssertEqual(nestedItem.parentTarget?.commentProtocol, .nip22)
+    XCTAssertTrue(NIP22ThreadStrategy().isDirectChild(nestedItem, of: commentItem.target))
+    XCTAssertThrowsError(try NIP22.comment(content: "Direct", root: root, parent: root))
+
+    let mention = try NostrEventFactory.signedEvent(
+      privateKeyHex: String(repeating: "4", count: 64), kind: .textNote,
+      tags: [EventTag(id: "e", otherInformation: rootID, "", "mention")],
+      content: "Mention", createdAt: Timestamp(timestamp: 102)
+    )
+    let unrelated = try NostrEventFactory.signedEvent(
+      privateKeyHex: String(repeating: "5", count: 64), kind: .custom(1111),
+      tags: [EventTag(id: "E", otherInformation: parentID), EventTag(id: "K", otherInformation: "1")]
+        + Array(tags.dropFirst(3)),
+      content: "Different root scope", createdAt: Timestamp(timestamp: 103)
+    )
+    let events = [standard, comment, voice, nested, mention, unrelated]
+    let directIDs = Set([standard.id, comment.id, voice.id])
+    let processed = NostrThreadRepository.processRelayPage(
+      relayPages: [ThreadRelayPage(events: events, outcome: .answered),
+                   ThreadRelayPage(events: [comment], outcome: .answered)],
+      target: target, cursor: nil, limit: 10, rawPageSize: 40
+    )
+    XCTAssertEqual(Set(processed.directItems.map(\.id)), directIDs)
+    let store = try NostrEventStore(writer: DatabaseQueue())
+    try await store.insert(events)
+    let cached = try await store.events(matching: StoreFilter(
+      kinds: query.eventKinds, tags: [query.indexedTag: [query.indexedValue]], limit: query.limit
+    ))
+    let cachedChildren = cached.compactMap { ThreadItem(event: $0, context: target) }
+      .filter { strategy.isDirectChild($0, of: target) }
+    XCTAssertEqual(Set(cachedChildren.map(\.id)), directIDs)
+  }
+
+  func testNIP22CommentOnNestedTextNoteUsesFocusedParentProtocol() throws {
+    let root = ThreadReference.event(id: rootID, kind: 1, publicKey: rootAuthor, relayHints: [])
+    let parent = ThreadReference.event(id: parentID, kind: 1, publicKey: parentAuthor, relayHints: [])
+    let target = ThreadTarget(focused: parent, root: root)
+    for scope in [root, parent] {
+      let event = try NostrEventFactory.signedEvent(
+        privateKeyHex: String(repeating: "2", count: 64), kind: .custom(1111),
+        tags: [
+          EventTag(id: "E", otherInformation: scope.eventID!), EventTag(id: "K", otherInformation: "1"),
+          EventTag(id: "e", otherInformation: parentID), EventTag(id: "k", otherInformation: "1"),
+        ], content: "Comment on nested note", createdAt: Timestamp(timestamp: 100)
+      )
+      let item = try XCTUnwrap(ThreadItem(event: event))
+      XCTAssertTrue(NIP10ThreadStrategy().isDirectChild(item, of: target))
+      XCTAssertEqual(item.parentTarget?.focused.eventID, parentID)
+      XCTAssertEqual(item.parentTarget?.commentProtocol, .nip10)
+      XCTAssertEqual(ThreadTarget(focused: item.reference, root: item.root).commentProtocol, .nip22)
+    }
+  }
+
   func testNIP22DirectEventCommentUsesUppercaseRootAndLowercaseParent() throws {
     let root = ThreadReference.event(
       id: rootID,
