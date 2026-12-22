@@ -1100,6 +1100,13 @@ enum PublishedRelayListHarvester {
 struct NostrOneShotResult {
   let outcome: SourceOutcome
   let events: [Event]
+  /// The relay refused with NIP-01's `restricted:`, so asking again gives the
+  /// same answer. A write-only relay refuses every read this way.
+  var deniesReads = false
+
+  static func deniesReads(closedMessage values: [String]) -> Bool {
+    values.count > 2 && values[2].lowercased().hasPrefix("restricted:")
+  }
 
   /// The relay finished its answer (EOSE).
   var didComplete: Bool { outcome == .answered }
@@ -1181,6 +1188,7 @@ private final class NostrOneShotRequest: @unchecked Sendable {
   private var socket: RelaySocket?
   private var eventsByID: [String: Event] = [:]
   private var finishedOutcome: SourceOutcome?
+  private var deniesReads = false
 
   init(
     requestMessage: String,
@@ -1257,6 +1265,7 @@ private final class NostrOneShotRequest: @unchecked Sendable {
         if values.count >= 2, values[1] == subscriptionID, values[0] == "EOSE" {
           finish(.answered)
         } else if values.count >= 2, values[1] == subscriptionID, values[0] == "CLOSED" {
+          deniesReads = NostrOneShotResult.deniesReads(closedMessage: values)
           finish(.refused)
         }
       case .notice:
@@ -1274,7 +1283,9 @@ private final class NostrOneShotRequest: @unchecked Sendable {
     socket?.close()
     socket = nil
     continuation?.resume(
-      returning: NostrOneShotResult(outcome: outcome, events: Array(eventsByID.values))
+      returning: NostrOneShotResult(
+        outcome: outcome, events: Array(eventsByID.values), deniesReads: deniesReads
+      )
     )
     continuation = nil
   }
@@ -1492,7 +1503,7 @@ enum AuthorOutboxFeed {
     switch scope {
     case .crew(let pubkeys):
       authors = pubkeys
-    case .profile(let pubkey):
+    case .profile(let pubkey, _):
       guard allowsExternalRelayReads else { return [] }
       authors = [pubkey]
     case .global, .verse:
@@ -1613,7 +1624,7 @@ enum AuthorOutboxFeed {
         group.addTask {
           await fetchItems(
             for: relayGroup, until: timestamp, limit: limit,
-            includeReplies: scope.includesReplies, query: query
+            includeReplies: scope.includesReplies, eventKinds: scope.requestedEventKinds, query: query
           )
         }
       }
@@ -1633,7 +1644,7 @@ enum AuthorOutboxFeed {
           group.addTask {
             await fetchItems(
               for: relayGroup, until: timestamp, limit: limit,
-              includeReplies: scope.includesReplies, query: query
+              includeReplies: scope.includesReplies, eventKinds: scope.requestedEventKinds, query: query
             )
           }
         }
@@ -1671,28 +1682,38 @@ enum AuthorOutboxFeed {
   /// or whose connection failed supplies no cursor of its own, but does not
   /// take away the cursor of the relays that answered: a write-only relay in
   /// an author's NIP-65 list refuses every read. One that timed out may still
-  /// hold posts of this page, so the page is asked again.
+  /// hold posts of this page, so the page is asked again. A relay that denies
+  /// reads is left out once another relay answered: it never will, so it must
+  /// not keep the end of the history open.
   private struct PageCoverage: Sendable {
-    private(set) var hasUnanswered = false
+    private var hasAnswer = false
+    private var hasDeniedReads = false
+    private var hasFailure = false
+    var hasUnanswered: Bool { hasFailure || (hasDeniedReads && !hasAnswer) }
     private(set) var isPending = false
     /// The oldest item from a relay that finished its answer.
     private(set) var oldestAnswered: Int64?
 
-    mutating func add(_ outcome: SourceOutcome, items: [FeedItem] = []) {
+    mutating func add(_ outcome: SourceOutcome, items: [FeedItem] = [], deniesReads: Bool = false) {
       switch outcome {
       case .answered:
+        hasAnswer = true
         let oldest = items.map(\.createdAtTimestamp).min()
         oldestAnswered = [oldestAnswered, oldest].compactMap { $0 }.min()
+      case .refused where deniesReads:
+        hasDeniedReads = true
       case .refused, .failed:
-        hasUnanswered = true
+        hasFailure = true
       case .timedOut, .deferred, .cancelled:
-        hasUnanswered = true
+        hasFailure = true
         isPending = true
       }
     }
 
     mutating func merge(_ other: PageCoverage) {
-      hasUnanswered = hasUnanswered || other.hasUnanswered
+      hasAnswer = hasAnswer || other.hasAnswer
+      hasDeniedReads = hasDeniedReads || other.hasDeniedReads
+      hasFailure = hasFailure || other.hasFailure
       isPending = isPending || other.isPending
       oldestAnswered = [oldestAnswered, other.oldestAnswered].compactMap { $0 }.min()
     }
@@ -1703,6 +1724,7 @@ enum AuthorOutboxFeed {
     until timestamp: Timestamp?,
     limit: Int,
     includeReplies: Bool,
+    eventKinds: [EventKind]?,
     query: RelayQuery
   ) async -> RelayPageResult {
     var itemsByID: [String: FeedItem] = [:]
@@ -1714,7 +1736,8 @@ enum AuthorOutboxFeed {
       }
       let filter = EventFilter(
         authors: authors,
-        eventKinds: includeReplies ? TextNoteFeedPolicy.eventKinds : TextNoteFeedPolicy.homeEventKinds,
+        eventKinds: eventKinds
+          ?? (includeReplies ? TextNoteFeedPolicy.eventKinds : TextNoteFeedPolicy.homeEventKinds),
         until: timestamp,
         limit: limit
       )
@@ -1723,7 +1746,7 @@ enum AuthorOutboxFeed {
       let items = result.events
         .filter { expectedAuthors.contains($0.publicKey.lowercased()) }
         .compactMap { FeedItem(networkEvent: $0, includeReplies: includeReplies) }
-      coverage.add(result.outcome, items: items)
+      coverage.add(result.outcome, items: items, deniesReads: result.deniesReads)
       for item in items { itemsByID[item.id] = item }
     }
     return RelayPageResult(items: Array(itemsByID.values), coverage: coverage)

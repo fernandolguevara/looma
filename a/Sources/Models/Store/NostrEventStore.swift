@@ -536,6 +536,7 @@ final class NostrEventStore: @unchecked Sendable {
     var repostedAuthors: [String]? = nil
     var hashtags: [String]? = nil
     var includesReplies = false
+    var repostsOnly = false
     var until: Int
     var limit: Int
   }
@@ -544,7 +545,9 @@ final class NostrEventStore: @unchecked Sendable {
   /// Call from a background task for interactive feed pagination.
   func feedEventsNow(_ query: FeedEventQuery) -> [Event] {
     guard query.limit > 0 else { return [] }
-    let feedKinds = query.includesReplies ? TextNoteFeedPolicy.rawEventKinds : TextNoteFeedPolicy.homeRawEventKinds
+    let feedKinds = query.repostsOnly
+      ? NIP18.repostKinds
+      : query.includesReplies ? TextNoteFeedPolicy.rawEventKinds : TextNoteFeedPolicy.homeRawEventKinds
 
     func list(_ count: Int) -> String {
       Array(repeating: "?", count: count).joined(separator: ",")

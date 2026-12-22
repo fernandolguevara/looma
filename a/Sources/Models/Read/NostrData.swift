@@ -1589,6 +1589,7 @@ class NostrData: ObservableObject {
           limit: limit,
           scope: textNoteScope,
           includeReplies: scope.includesReplies,
+          eventKinds: scope.requestedEventKinds,
           onItem: { item in
             collector.stream([item])
           }
@@ -1916,6 +1917,7 @@ class NostrData: ObservableObject {
             limit: limit,
             scope: textNoteScope,
             includeReplies: scope.includesReplies,
+            eventKinds: scope.requestedEventKinds,
             subscriptionID: subscriptionID
           ) { relayPage in
             relayDidComplete(with: relayPage, isConfigured: true)

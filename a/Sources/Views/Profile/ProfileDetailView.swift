@@ -206,7 +206,7 @@ struct ProfileDetailView: View {
         selectedFeedFilter.matches(item) && !contentSafety.shouldHide(feedItem: item)
       }
       profileFeedController.setScope(
-        .profile(pubkey: publicKey),
+        selectedFeedFilter.scope(publicKey: publicKey),
         bootstrapImmediately: false
       )
       refreshDisplayedProfileMetadata()
@@ -238,7 +238,13 @@ struct ProfileDetailView: View {
       profileFeedController.setDisplayedItemFilter { [contentSafety] item in
         newFilter.matches(item) && !contentSafety.shouldHide(feedItem: item)
       }
-      if textNotes.isEmpty {
+      // Reposts have their own scope and paging position; the other filters
+      // share the profile's posts.
+      if profileFeedController.setScope(
+        newFilter.scope(publicKey: publicKey), bootstrapImmediately: false
+      ) {
+        Task { await loadProfileFeed(for: newFilter) }
+      } else if textNotes.isEmpty {
         loadOlderProfilePosts()
       }
     }
@@ -489,7 +495,8 @@ struct ProfileDetailView: View {
         ProfileFeedRow(item: item, supplement: supplementStore.supplement(for: item))
       },
       footer: ProfileFeedFooterState(
-        pageState: profileFeedController.olderPageState,
+        pageState: profileFeedController.isBootstrappingLatest && textNotes.isEmpty
+          ? .loading : profileFeedController.olderPageState,
         filter: selectedFeedFilter,
         isEmpty: textNotes.isEmpty
       ),
@@ -734,6 +741,15 @@ struct ProfileDetailView: View {
         .padding(.vertical, 12)
     case .hidden:
       EmptyView()
+    }
+  }
+
+  private func loadProfileFeed(for filter: ProfileFeedFilter) async {
+    await profileFeedController.bootstrapLatestPage()
+    guard selectedFeedFilter == filter else { return }
+    refreshFeedSupplements()
+    if textNotes.isEmpty {
+      loadOlderProfilePosts()
     }
   }
 
@@ -1639,6 +1655,10 @@ enum ProfileFeedFilter: String, CaseIterable, Identifiable {
   case mentions
 
   var id: String { rawValue }
+
+  func scope(publicKey: String) -> FeedScope {
+    .profile(pubkey: publicKey, repostsOnly: self == .reposts)
+  }
 
   var title: String {
     switch self {

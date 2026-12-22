@@ -484,7 +484,11 @@ final class HomeFeedController: ObservableObject {
     nextPostPresentation = nil
     loadingProgress = nil
     didFailInitialLoad = false
-    nostrData?.resetHomeLiveCollection(collecting: true)
+    // Switching a profile between all its posts and its reposts leaves Home's
+    // live posts alone.
+    if case .profile = previousScope, case .profile = scope {} else {
+      nostrData?.resetHomeLiveCollection(collecting: true)
+    }
 
     if updatingCrew {
       // Preserve the full reading window, even beyond the first cached page.

@@ -48,7 +48,12 @@ control their own copies.
   The author outbox applies this per write relay: a relay that refused the
   request or whose connection failed leaves the cursor of the relays that
   answered in place, because a write-only relay refuses every read. A write
-  relay that timed out keeps the outbox page without a cursor.
+  relay that timed out keeps the outbox page without a cursor. A write relay
+  that closes the request with NIP-01's `restricted:` never serves reads, so
+  once another write relay answered it no longer keeps the history open.
+- A profile's Reposts filter is its own scope: the store and every relay are
+  asked for kinds 6 and 16 only, with their own rows and cursor. The other
+  profile filters share one scope and select from its loaded posts.
 
 ## Relay connections
 
@@ -490,6 +495,8 @@ protection is enabled.
 - A slow relay responds after a fast relay without losing intermediate events.
 - A profile whose NIP-65 list names a write-only relay still pages down to its
   older reposts; when none of its relays answers, the reader can retry.
+- Choosing Reposts on a profile shows a repost that lies below hundreds of
+  notes on its first page, without paging through the notes.
 - More relay URLs than the concurrency limit still cover every author.
 - Crew reach uses an inline single-selection picker. The status rows and
   Recalculate Now button stay in order during a refresh. A pending snapshot

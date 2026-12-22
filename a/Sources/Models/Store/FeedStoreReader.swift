@@ -26,8 +26,9 @@ enum FeedStoreReader {
     switch scope {
     case .global:
       break
-    case .profile(let publicKey):
+    case .profile(let publicKey, let repostsOnly):
       query.authors = [publicKey]
+      query.repostsOnly = repostsOnly
     case .crew(let publicKeys):
       query.authors = Array(publicKeys)
       query.repostedAuthors = Array(publicKeys)

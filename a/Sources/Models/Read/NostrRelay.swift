@@ -951,6 +951,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     limit: Int,
     scope: TextNoteFeedScope = .global,
     includeReplies: Bool = false,
+    eventKinds: [EventKind]? = nil,
     onItem: (@Sendable (FeedItem) -> Void)? = nil,
     completion: @escaping (FeedPage<FeedItem>) -> Void
   ) {
@@ -961,7 +962,8 @@ final class NostrRelay: NSObject, @unchecked Sendable {
       since: nil,
       until: until,
       limit: limit,
-      includeReplies: includeReplies
+      includeReplies: includeReplies,
+      eventKinds: eventKinds
     )
     let rawFilters =
       standardFilters == nil
@@ -997,6 +999,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     limit: Int,
     scope: TextNoteFeedScope = .global,
     includeReplies: Bool = false,
+    eventKinds: [EventKind]? = nil,
     subscriptionID: String = UUID().uuidString,
     completion: @escaping (FeedPage<FeedItem>) -> Void
   ) {
@@ -1005,7 +1008,8 @@ final class NostrRelay: NSObject, @unchecked Sendable {
       since: nil,
       until: nil,
       limit: limit,
-      includeReplies: includeReplies
+      includeReplies: includeReplies,
+      eventKinds: eventKinds
     )
     let rawFilters =
       standardFilters == nil
@@ -1998,9 +2002,10 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     since: Timestamp?,
     until: Timestamp?,
     limit: Int,
-    includeReplies: Bool = false
+    includeReplies: Bool = false,
+    eventKinds: [EventKind]? = nil
   ) -> [EventFilter]? {
-    let kinds = includeReplies ? TextNoteFeedPolicy.eventKinds : Self.feedEventKinds
+    let kinds = eventKinds ?? (includeReplies ? TextNoteFeedPolicy.eventKinds : Self.feedEventKinds)
     switch scope {
     case .global:
       return [

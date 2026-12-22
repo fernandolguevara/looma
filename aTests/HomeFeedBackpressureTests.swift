@@ -122,9 +122,11 @@ final class HomeFeedBackpressureTests: XCTestCase {
   /// refuses every REQ, with ten notes above its only repost.
   @MainActor
   private func outboxPage(
+    filter profileFilter: ProfileFeedFilter = .all,
     until: Date? = nil,
     limit: Int = 5,
-    outcomes: [String: SourceOutcome]
+    outcomes: [String: SourceOutcome],
+    deniesReads: Bool = false
   ) async throws -> (page: FeedPage<FeedItem>, events: [Event]) {
     let privateKey = String(repeating: "1", count: 64)
     let now = Date(timeIntervalSince1970: 1_790_000_000)
@@ -156,14 +158,18 @@ final class HomeFeedBackpressureTests: XCTestCase {
       in: ModelContext(container)
     )
     let page = await AuthorOutboxFeed.fetchPage(
-      scope: .profile(pubkey: author), until: until, limit: limit,
+      scope: profileFilter.scope(publicKey: author), until: until, limit: limit,
       allowsExternalRelayReads: true, discoveryRelayURLs: [], excludingRelayURLs: [],
       modelContainer: container,
       query: { filter, url in
         let outcome = outcomes[url.absoluteString] ?? .failed
-        guard outcome == .answered else { return NostrOneShotResult(outcome: outcome, events: []) }
+        guard outcome == .answered else {
+          return NostrOneShotResult(outcome: outcome, events: [], deniesReads: deniesReads)
+        }
+        let kinds = filter.eventKinds?.map(\.integerValue) ?? []
         let matching = events.filter { event in
-          filter.until.map { event.createdAt.timestamp <= $0.timestamp } ?? true
+          kinds.contains(event.kind.integerValue)
+            && filter.until.map { event.createdAt.timestamp <= $0.timestamp } ?? true
         }
         return NostrOneShotResult(outcome: .answered, events: Array(matching.prefix(limit)))
       }
@@ -188,6 +194,108 @@ final class HomeFeedBackpressureTests: XCTestCase {
       }
       XCTAssertEqual(ids, expected, "The unresolved repost below the notes is reached")
     }
+  }
+
+  @MainActor
+  func testRepostsTabAsksTheAuthorsRelaysOnlyForReposts() async throws {
+    let (page, events) = try await outboxPage(filter: .reposts, outcomes: ["wss://a.example": .answered])
+    XCTAssertEqual(page.items.map(\.id), [events.last?.id], "The first page reaches the repost below ten notes")
+  }
+
+  @MainActor
+  func testRepostsTabAsksConfiguredRelaysOnlyForReposts() throws {
+    let container = try ModelContainer(
+      for: RUserProfile.self, configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+    )
+    let url = try XCTUnwrap(URL(string: "wss://relay.example.com"))
+    let relay = NostrRelay(
+      urlString: url.absoluteString,
+      modelContainer: container,
+      persistenceActor: RelayPersistenceActor(modelContainer: container),
+      zapReceiptValidator: ZapReceiptValidator(modelContainer: container),
+      eventIngester: RelayEventIngester(store: try makeStore()),
+      homeLiveAdmission: { _, _, _ in fatalError("No live events in this test") }
+    )
+    let socket = RecordingRelayConnection(url: url)
+    relay.connection = socket
+    relay.connected = true
+    defer { relay.disconnect() }
+
+    func requestedKinds(_ filter: ProfileFeedFilter) throws -> [[Int]] {
+      let scope = filter.scope(publicKey: String(repeating: "a", count: 64))
+      let sent = socket.sentMessages.count
+      relay.subscribeLatestFeedItems(
+        limit: 20, scope: scope.textNoteFeedScope, includeReplies: scope.includesReplies,
+        eventKinds: scope.requestedEventKinds, completion: { _ in }
+      )
+      relay.subscribeOlderFeedItems(
+        until: Date(), limit: 20, scope: scope.textNoteFeedScope, includeReplies: scope.includesReplies,
+        eventKinds: scope.requestedEventKinds, completion: { _ in }
+      )
+      return try socket.sentMessages[sent...].map { message in
+        let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(message.utf8)) as? [Any])
+        return try XCTUnwrap((fields.last as? [String: Any])?["kinds"] as? [Int])
+      }
+    }
+
+    XCTAssertEqual(try requestedKinds(.reposts), [[6, 16], [6, 16]])
+    XCTAssertEqual(
+      try requestedKinds(.all), [TextNoteFeedPolicy.rawEventKinds, TextNoteFeedPolicy.rawEventKinds]
+    )
+  }
+
+  /// Choosing Reposts shows a repost far below the profile's notes at once,
+  /// and coming back finds the other filters' posts and position as they were.
+  @MainActor
+  func testRepostsTabHasItsOwnRowsAndPagingPosition() async throws {
+    let store = try makeStore()
+    let privateKey = String(repeating: "1", count: 64)
+    let now = Date()
+    let notes = try (0..<60).map {
+      try storedNote(by: privateKey, content: "Note \($0)", at: now.addingTimeInterval(-Double($0) * 60))
+    }
+    let repost = try NostrEventFactory.signedEvent(
+      privateKeyHex: privateKey, kind: .custom(6),
+      tags: [EventTag(id: "e", otherInformation: String(repeating: "f", count: 64))], content: "",
+      createdAt: Timestamp(date: now.addingTimeInterval(-7200))
+    )
+    try await store.insert(notes + [repost])
+    let controller = HomeFeedController(
+      store: store, ingester: RelayEventIngester(store: store),
+      loadOlderPage: { _, _, _, _, _, _ in FeedPage(items: [], cursor: nil, exhausted: true) }
+    )
+    controller.configure(nostrData: .shared, allowsExternalRelayReads: false)
+    controller.setScope(ProfileFeedFilter.all.scope(publicKey: repost.publicKey), bootstrapImmediately: false)
+    await controller.restoreCachedPage()
+    let allRows = controller.visibleItems.map(\.id)
+    XCTAssertEqual(allRows, notes.prefix(12).map(\.id))
+
+    controller.setScope(ProfileFeedFilter.reposts.scope(publicKey: repost.publicKey), bootstrapImmediately: false)
+    await controller.restoreCachedPage()
+    XCTAssertEqual(controller.visibleItems.map(\.id), [repost.id])
+
+    controller.setScope(ProfileFeedFilter.mentions.scope(publicKey: repost.publicKey), bootstrapImmediately: false)
+    XCTAssertEqual(controller.visibleItems.map(\.id), allRows)
+  }
+
+  @MainActor
+  func testRelayThatDeniesReadsDoesNotKeepTheEndOfTheHistoryOpen() async throws {
+    XCTAssertTrue(NostrOneShotResult.deniesReads(
+      closedMessage: ["CLOSED", "id", "restricted: this relay does not accept REQs"]
+    ))
+    XCTAssertFalse(NostrOneShotResult.deniesReads(closedMessage: ["CLOSED", "id", "rate-limited: slow down"]))
+    XCTAssertFalse(NostrOneShotResult.deniesReads(closedMessage: ["CLOSED", "id"]))
+
+    let beforeHistory = Date(timeIntervalSince1970: 1_000_000)
+    let readable = ["wss://a.example": SourceOutcome.answered, "wss://b.example": .refused]
+    let end = try await outboxPage(until: beforeHistory, outcomes: readable, deniesReads: true).page
+    XCTAssertTrue(end.exhausted)
+    // Any other refusal may be temporary, and with no answer nothing is known.
+    let refused = try await outboxPage(until: beforeHistory, outcomes: readable).page
+    XCTAssertFalse(refused.exhausted)
+    let denied = try await outboxPage(outcomes: ["wss://b.example": .refused], deniesReads: true).page
+    XCTAssertFalse(denied.exhausted)
+    XCTAssertTrue(denied.hasUnansweredSources)
   }
 
   @MainActor

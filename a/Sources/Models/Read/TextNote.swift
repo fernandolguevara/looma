@@ -475,7 +475,15 @@ enum FeedScope: Hashable, Sendable {
   case global
   case verse(authors: Set<String>, hashtags: Set<String>)
   case crew(pubkeys: Set<String>)
-  case profile(pubkey: String)
+  /// `repostsOnly` asks the store and the relays for reposts alone. A profile
+  /// may have hundreds of notes between two reposts.
+  case profile(pubkey: String, repostsOnly: Bool = false)
+
+  /// The kinds this scope requests, when they are not its usual ones.
+  var requestedEventKinds: [EventKind]? {
+    guard case .profile(_, repostsOnly: true) = self else { return nil }
+    return NIP18.repostKinds.map(EventKind.custom)
+  }
 
   var textNoteFeedScope: TextNoteFeedScope {
     switch self {
@@ -485,7 +493,7 @@ enum FeedScope: Hashable, Sendable {
       return .verse(authors: authors, hashtags: Array(hashtags).sorted())
     case .crew(let pubkeys):
       return .authors(pubkeys)
-    case .profile(let pubkey):
+    case .profile(let pubkey, _):
       return .authors([pubkey])
     }
   }
@@ -516,7 +524,8 @@ enum FeedScope: Hashable, Sendable {
   }
 
   func accepts(_ item: FeedItem) -> Bool {
-    TextNoteFeedPolicy.accepts(content: item.content)
+    if case .profile(_, repostsOnly: true) = self, item.repost == nil { return false }
+    return TextNoteFeedPolicy.accepts(content: item.content)
       && (includesReplies || item.repost != nil || !item.isReply)
   }
 
