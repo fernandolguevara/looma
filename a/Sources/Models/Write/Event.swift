@@ -1553,6 +1553,11 @@ enum NIP24 {
     }
   }
 
+  /// The distinct tags written in `content`, lowercased and without marker.
+  static func hashtagNames(in content: String) -> [String] {
+    normalizedHashtags(in: content)
+  }
+
   static func hashtagRanges(in content: String) -> [Range<String.Index>] {
     let source = content as NSString
 
@@ -1587,6 +1592,7 @@ enum NIP24 {
         .substring(with: match.range(at: 1))
         .trimmingCharacters(in: .whitespacesAndNewlines)
         .lowercased()
+        .precomposedStringWithCanonicalMapping
 
       if marker == "$", value.allSatisfy(\.isNumber) {
         continue
@@ -1602,17 +1608,21 @@ enum NIP24 {
     return hashtags
   }
 
+  /// Letters and digits of any script, so `#café` is one whole tag.
+  private static let hashtagRegex = try? NSRegularExpression(
+    pattern: #"(?<![\p{L}\p{M}\p{N}_])[$#]([\p{L}\p{N}_][\p{L}\p{M}\p{N}_-]{0,63})"#
+  )
+
   private static func hashtagMatches(in content: String) -> [NSTextCheckingResult] {
-    let pattern = "(?<![A-Za-z0-9_])[$#]([A-Za-z0-9_][A-Za-z0-9_-]{0,63})"
-    guard let regex = try? NSRegularExpression(pattern: pattern) else {
-      return []
-    }
+    guard let hashtagRegex else { return [] }
 
     let source = content as NSString
-    return regex.matches(
+    let matches = hashtagRegex.matches(
       in: content,
       range: NSRange(location: 0, length: source.length)
     )
+    guard !matches.isEmpty else { return [] }
+    return WebURLRanges.excludingURLs(matches, in: content)
   }
 }
 
@@ -2166,6 +2176,46 @@ enum NostrInlineText {
     }
 
     return host
+  }
+
+  private static let hashtagURLScheme = "land-hashtag"
+  private static let hashtagURLCharacters = CharacterSet(
+    charactersIn: "abcdefghijklmnopqrstuvwxyz0123456789-_"
+  )
+
+  /// The hashtag a post refers to, normalized (lowercase, marker-free), or
+  /// empty for anything that is not a `#`-tag. `#comment`, `#Comment` and
+  /// `comment` all normalize to `comment`.
+  static func normalizedHashtagName(_ rawHashtag: String) -> String {
+    let trimmed = rawHashtag.trimmingCharacters(in: .whitespacesAndNewlines)
+      .lowercased()
+      .precomposedStringWithCanonicalMapping
+    let stripped = trimmed.hasPrefix("#") ? String(trimmed.dropFirst()) : trimmed
+    guard !stripped.isEmpty, !stripped.contains("$"), !stripped.contains("#") else { return "" }
+    return stripped
+  }
+
+  /// The #hashtag as a link inside a post: a bare word that opens the
+  /// hashtag's feed. The tag is percent-encoded because `URL` would turn a
+  /// raw non-ASCII host such as `café` into Punycode.
+  static func hashtagURL(for rawHashtag: String) -> URL? {
+    let normalized = normalizedHashtagName(rawHashtag)
+    guard !normalized.isEmpty,
+      let host = normalized.addingPercentEncoding(withAllowedCharacters: hashtagURLCharacters)
+    else {
+      return nil
+    }
+    return URL(string: "\(hashtagURLScheme)://\(host)")
+  }
+
+  static func hashtag(from url: URL) -> String? {
+    guard url.scheme == hashtagURLScheme,
+      let host = url.host(percentEncoded: false)
+    else {
+      return nil
+    }
+    let normalized = normalizedHashtagName(host)
+    return normalized.isEmpty ? nil : normalized
   }
 
   static func resolvingProfileMentions(

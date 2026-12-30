@@ -176,7 +176,35 @@ final class NostrEventStore: @unchecked Sendable {
         DELETE FROM events WHERE kind = 3;
         """)
     }
+    migrator.registerMigration("feed-text-hashtags") { db in
+      let kinds = TextNoteFeedPolicy.rawEventKinds.filter { !NIP18.repostKinds.contains($0) }
+      let placeholders = Array(repeating: "?", count: kinds.count).joined(separator: ",")
+      let rows = try Row.fetchCursor(db, sql: """
+        SELECT rowid, kind, pubkey, created_at, json_extract(json, '$.content') AS content
+        FROM events WHERE kind IN (\(placeholders)) AND (instr(json, '#') > 0 OR instr(json, '$') > 0)
+          AND json_valid(json)
+        """, arguments: StatementArguments(kinds))
+      while let row = try rows.next() {
+        guard let content: String = row["content"] else { continue }
+        try indexFeedHashtags(
+          in: content, rowID: row["rowid"], kind: row["kind"],
+          pubkey: row["pubkey"], timestamp: row["created_at"], db: db
+        )
+      }
+    }
     return migrator
+  }
+
+  private static func indexFeedHashtags(
+    in content: String, rowID: Int64, kind: Int, pubkey: String, timestamp: Int, db: Database
+  ) throws {
+    guard content.contains("#") || content.contains("$") else { return }
+    for hashtag in NIP24.hashtagNames(in: content) {
+      try db.execute(sql: """
+        INSERT INTO tags(event, name, value, kind, pubkey, created_at)
+        VALUES (?, 'feed-hashtag', ?, ?, ?, ?)
+        """, arguments: [rowID, hashtag, kind, pubkey, timestamp])
+    }
   }
 
   // MARK: Writing
@@ -383,6 +411,12 @@ final class NostrEventStore: @unchecked Sendable {
       // Hashtags are compared without case (NIP-24 asks for lowercase).
       let indexedValue = tag.id == "t" ? value.lowercased() : value
       try insertTag.execute(arguments: [rowID, tag.id, indexedValue, kind, pubkey, event.createdAt.timestamp])
+    }
+    if TextNoteFeedPolicy.rawEventKinds.contains(kind), !NIP18.repostKinds.contains(kind) {
+      try indexFeedHashtags(
+        in: event.content, rowID: rowID, kind: kind,
+        pubkey: pubkey, timestamp: event.createdAt.timestamp, db: db
+      )
     }
 
     if kind == 5 {
@@ -625,7 +659,7 @@ final class NostrEventStore: @unchecked Sendable {
     if let hashtags = query.hashtags?.map({ $0.lowercased() }), !hashtags.isEmpty {
       matches.append("""
         SELECT DISTINCT event, created_at FROM tags
-        WHERE name = 't' AND value IN (\(list(hashtags.count))) AND \(kindFilter)
+        WHERE name IN ('t', 'feed-hashtag') AND value IN (\(list(hashtags.count))) AND \(kindFilter)
         """)
       arguments += StatementArguments(hashtags) + bounds
     }

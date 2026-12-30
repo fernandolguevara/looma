@@ -434,10 +434,9 @@ enum TextNoteFeedScope: Equatable {
       let terms = Self.normalizedTerms(hashtags)
       guard !terms.isEmpty else { return false }
 
-      let lowercasedContent = content.lowercased()
-      return terms.contains { term in
-        lowercasedContent.contains("#\(term)") || lowercasedContent.contains(term)
-      }
+      // Only a whole written tag counts: `#ai` must not select "again".
+      guard content.contains(where: { $0 == "#" || $0 == "$" }) else { return false }
+      return !Set(terms).isDisjoint(with: NIP24.hashtagNames(in: content))
     }
   }
 

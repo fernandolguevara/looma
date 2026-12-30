@@ -62,8 +62,10 @@ enum HomeLiveAdmissionDecision: Equatable, Sendable {
 
 struct HomeLiveAdmissionSnapshot: Equatable, Sendable {
   let state: HomeLiveCollectionState
-  let pendingCount: Int
+  let pendingEventIDs: Set<String>
   let latestObservedCursor: Int64?
+
+  var pendingCount: Int { pendingEventIDs.count }
 }
 
 struct HomeLiveAdmissionResult: Sendable {
@@ -315,7 +317,7 @@ final class HomeLiveEventAdmission {
   private func makeSnapshot() -> HomeLiveAdmissionSnapshot {
     HomeLiveAdmissionSnapshot(
       state: state,
-      pendingCount: pendingEventIDs.count,
+      pendingEventIDs: pendingEventIDs,
       latestObservedCursor: latestObservedCursor
     )
   }
@@ -441,6 +443,9 @@ class NostrData: ObservableObject {
   private let homeLiveAdmission = HomeLiveEventAdmission()
   private var textNoteFeedScope: TextNoteFeedScope = .global
   private var homeFeedScope: FeedScope?
+  /// The hashtag feeds on screen, by feed id, with the tags each one follows
+  /// live on every relay.
+  private var liveHashtagFeeds: [String: [String]] = [:]
   private final class LookedUpTextNote {
     let item: FeedItem
     init(_ item: FeedItem) { self.item = item }
@@ -633,7 +638,7 @@ class NostrData: ObservableObject {
             decision: .dropInactive,
             snapshot: HomeLiveAdmissionSnapshot(
               state: .inactive(needsRebase: true),
-              pendingCount: 0,
+              pendingEventIDs: [],
               latestObservedCursor: createdAt
             ),
             shouldNotifyObservers: false
@@ -641,6 +646,9 @@ class NostrData: ObservableObject {
       }
     )
     nostrRelay.setTextNoteFeedScope(textNoteFeedScope)
+    for (id, hashtags) in liveHashtagFeeds {
+      nostrRelay.openLiveHashtagFeed(id: id, hashtags: hashtags)
+    }
     nostrRelay.setZapReceiptEventIDs(currentZapReceiptEventIDs)
     nostrRelay.onActivityItemsPersisted = { [weak self] items in
       self?.notifyPersistedActivityItems(items)
@@ -2127,6 +2135,23 @@ class NostrData: ObservableObject {
     }
   }
 
+  /// Follows `hashtags` live for one hashtag feed, beside Home's subscription.
+  /// Its posts reach the feed through the event store.
+  func openLiveHashtagFeed(id: String, hashtags: [String]) {
+    guard liveHashtagFeeds[id] != hashtags else { return }
+    liveHashtagFeeds[id] = hashtags
+    for relay in nostrRelays {
+      relay.openLiveHashtagFeed(id: id, hashtags: hashtags)
+    }
+  }
+
+  func closeLiveHashtagFeed(id: String) {
+    guard liveHashtagFeeds.removeValue(forKey: id) != nil else { return }
+    for relay in nostrRelays {
+      relay.closeLiveHashtagFeed(id: id)
+    }
+  }
+
   /// Hears about each repost whose note a visible row looked up, with that
   /// note, so the row can be completed in place wherever it was read from.
   @discardableResult
@@ -2258,7 +2283,8 @@ class NostrData: ObservableObject {
     notifyHomeLiveSnapshot(homeLiveAdmission.handleMemoryWarning())
   }
 
-  private func admitHomeLiveEvent(
+  @discardableResult
+  func admitHomeLiveEvent(
     eventID: String,
     createdAt: Int64,
     item: FeedItem?

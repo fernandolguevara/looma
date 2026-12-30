@@ -205,6 +205,7 @@ struct BubblesView: View {
   let peerAvatarURL: URL?
   let onNostrEventLinkTap: (NostrEventReference) -> Void
   let onNostrProfileLinkTap: (String) -> Void
+  let onHashtagTap: (String) -> Void
   let onRetryMessage: (ChatMessage) -> Void
   let onDeleteMessage: (ChatMessage) -> Void
   let olderHistoryState: DirectConversationOlderHistoryState
@@ -297,6 +298,7 @@ struct BubblesView: View {
           peerAvatarURL: transcriptRow.peerAvatarURL,
           onNostrEventLinkTap: onNostrEventLinkTap,
           onNostrProfileLinkTap: onNostrProfileLinkTap,
+          onHashtagTap: onHashtagTap,
           onShowInfo: { selectedMessageInfo = $0 }
         )
         .environmentObject(appCoordinator)
@@ -390,6 +392,7 @@ private struct ChatBubbleRowView: View {
   let peerAvatarURL: URL?
   let onNostrEventLinkTap: (NostrEventReference) -> Void
   let onNostrProfileLinkTap: (String) -> Void
+  let onHashtagTap: (String) -> Void
   let onShowInfo: (ChatMessage) -> Void
 
   var body: some View {
@@ -408,6 +411,7 @@ private struct ChatBubbleRowView: View {
             isLastInGroup: row.isLastInGroup,
             onNostrEventLinkTap: onNostrEventLinkTap,
             onNostrProfileLinkTap: onNostrProfileLinkTap,
+            onHashtagTap: onHashtagTap,
             onShowInfo: { onShowInfo(row.message) }
           )
 
@@ -549,6 +553,7 @@ private struct ChatBubble: View {
   let isLastInGroup: Bool
   let onNostrEventLinkTap: (NostrEventReference) -> Void
   let onNostrProfileLinkTap: (String) -> Void
+  let onHashtagTap: (String) -> Void
   let onShowInfo: () -> Void
 
   @EnvironmentObject private var coordinator: Coordinator
@@ -580,6 +585,11 @@ private struct ChatBubble: View {
           .environment(\.openURL, OpenURLAction { url in
             if let publicKey = NostrInlineText.profilePublicKey(from: url) {
               onNostrProfileLinkTap(publicKey)
+              return .handled
+            }
+
+            if let hashtag = NostrInlineText.hashtag(from: url) {
+              onHashtagTap(hashtag)
               return .handled
             }
 

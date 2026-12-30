@@ -419,6 +419,12 @@ struct HomeView: View {
         feedViewportHeight = rounded
       }
     }
+    // An "Add to My Verse" done from the hashtag feed changes the owner's
+    // watchers: re-read the committed section's scope so the My Verse view
+    // reflects the change the moment this screen is back.
+    .onReceive(NotificationCenter.default.publisher(for: .verseSourceChanged)) { _ in
+      applyFeedScope()
+    }
   }
 
   /// The open section's name in the navigation bar, with a menu to pick
@@ -2192,18 +2198,23 @@ private struct VerseWatchersContent: View {
   }
 }
 
-private struct VerseWatcherRow: View {
+struct VerseWatcherRow: View {
   let watcher: VerseWatcher
   @Binding var isEnabled: Bool
-  let onEdit: () -> Void
+  let onEdit: (() -> Void)?
+  let showsPausedState: Bool
 
   /// Stored profiles of the people the card shows, so it names them.
   @Query private var profiles: [RUserProfile]
 
-  init(watcher: VerseWatcher, isEnabled: Binding<Bool>, onEdit: @escaping () -> Void) {
+  init(
+    watcher: VerseWatcher, isEnabled: Binding<Bool>, showsPausedState: Bool = false,
+    onEdit: (() -> Void)? = nil
+  ) {
     self.watcher = watcher
     _isEnabled = isEnabled
     self.onEdit = onEdit
+    self.showsPausedState = showsPausedState
 
     let publicKeys = watcher.summary.shownItems.compactMap { item -> String? in
       guard case .person(let publicKey) = item else { return nil }
@@ -2214,25 +2225,40 @@ private struct VerseWatcherRow: View {
 
   var body: some View {
     HStack(spacing: 12) {
-      Button(action: onEdit) {
-        VStack(alignment: .leading, spacing: 4) {
-          Text(watcher.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Watcher" : watcher.title)
-            .font(.body)
-            .foregroundStyle(.primary)
-
-          Text(summaryText)
-            .font(.footnote)
-            .foregroundStyle(.secondary)
-            .lineLimit(2)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
+      if let onEdit {
+        Button(action: onEdit) { label }
+          .buttonStyle(.plain)
+      } else {
+        label
       }
-      .buttonStyle(.plain)
 
       Toggle("", isOn: $isEnabled)
         .labelsHidden()
+        .accessibilityLabel(title)
     }
     .contentShape(Rectangle())
+  }
+
+  private var title: String {
+    watcher.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Watcher" : watcher.title
+  }
+
+  private var label: some View {
+    VStack(alignment: .leading, spacing: 4) {
+      Text(title)
+        .font(.body)
+        .foregroundStyle(.primary)
+      Text(summaryText)
+        .font(.footnote)
+        .foregroundStyle(.secondary)
+        .lineLimit(2)
+      if showsPausedState && !watcher.isEnabled {
+        Text("Paused")
+          .font(.caption)
+          .foregroundStyle(.secondary)
+      }
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
   }
 
   private func name(for publicKey: String) -> String? {

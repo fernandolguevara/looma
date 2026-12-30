@@ -7,6 +7,8 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		D25617FC77B38BD1BF32F556 /* HashtagTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BCF2D5F7D2881B43A45CE175 /* HashtagTests.swift */; };
+		36218A12F5B00E81F0E878C7 /* HashtagFeedView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BBF35876F76F2991D9723F70 /* HashtagFeedView.swift */; };
 		00B66C012EB70000007FF8F2 /* ThreadProtocolTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00B66C002EB70000007FF8F2 /* ThreadProtocolTests.swift */; };
 		A0C0DE000000000000000029 /* EmbeddedEventTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE000000000000000028 /* EmbeddedEventTests.swift */; };
 		A0C0DE000000000000000113 /* TransportTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE000000000000000112 /* TransportTests.swift */; };
@@ -354,6 +356,8 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		BCF2D5F7D2881B43A45CE175 /* HashtagTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HashtagTests.swift; sourceTree = "<group>"; };
+		BBF35876F76F2991D9723F70 /* HashtagFeedView.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = HashtagFeedView.swift; sourceTree = "<group>"; };
 		00B66C002EB70000007FF8F2 /* ThreadProtocolTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThreadProtocolTests.swift; sourceTree = "<group>"; };
 		00B66C022EB70000007FF8F2 /* aTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = aTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		A0C0DE000000000000000028 /* EmbeddedEventTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EmbeddedEventTests.swift; sourceTree = "<group>"; };
@@ -1075,6 +1079,7 @@
 				00B66C002EB70000007FF8F2 /* ThreadProtocolTests.swift */,
 				00B66D102EB80000007FF8F2 /* ProfileSearchTests.swift */,
 				A0C0DE000000000000000028 /* EmbeddedEventTests.swift */,
+				BCF2D5F7D2881B43A45CE175 /* HashtagTests.swift */,
 				A0C0DE000000000000000112 /* TransportTests.swift */,
 				A0C0DE000000000000000116 /* JobTests.swift */,
 				A0C0DE00000000000000011C /* EventStoreBenchmarkTests.swift */,
@@ -1250,6 +1255,7 @@
 			isa = PBXGroup;
 			children = (
 				14CDB1BB2A046377003D6787 /* HomeView.swift */,
+				BBF35876F76F2991D9723F70 /* HashtagFeedView.swift */,
 				00B66B502EB30000007FF8F2 /* HomeFeedController.swift */,
 				00C7A1042EC70000007FF8F2 /* FeedCollectionView.swift */,
 				A0C0DE0000000000000000FA /* FeedSectionPager.swift */,
@@ -1787,6 +1793,7 @@
 				00B66C012EB70000007FF8F2 /* ThreadProtocolTests.swift in Sources */,
 				00B66D112EB80000007FF8F2 /* ProfileSearchTests.swift in Sources */,
 				A0C0DE000000000000000029 /* EmbeddedEventTests.swift in Sources */,
+				D25617FC77B38BD1BF32F556 /* HashtagTests.swift in Sources */,
 				A0C0DE000000000000000113 /* TransportTests.swift in Sources */,
 				A0C0DE000000000000000117 /* JobTests.swift in Sources */,
 				A0C0DE00000000000000011B /* EventStoreBenchmarkTests.swift in Sources */,
@@ -1869,6 +1876,7 @@
 				14CDB11B2A046138003D6787 /* KeyGenView.swift in Sources */,
 				14A3D0022A20000100000001 /* KeyIdentityAvatar3DView.swift in Sources */,
 				14CDB2612A046378003D6787 /* HomeView.swift in Sources */,
+				36218A12F5B00E81F0E878C7 /* HashtagFeedView.swift in Sources */,
 				00B66B512EB30000007FF8F2 /* HomeFeedController.swift in Sources */,
 				14CDB1DE2A046377003D6787 /* ReactionsBar.swift in Sources */,
 				14CDB2512A046378003D6787 /* AnimatedBackgrounds.swift in Sources */,

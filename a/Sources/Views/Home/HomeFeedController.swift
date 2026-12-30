@@ -287,9 +287,16 @@ final class HomeFeedController: ObservableObject {
   private var storeObserverID: UUID?
   private var resolvedRepostObserverID: UUID?
   private var homeLiveObserverID: UUID?
+  private var observedHomeLiveEventIDs = Set<String>()
   /// Where feed rows are read and where new ones are announced.
   private let store: NostrEventStore
   private let ingester: RelayEventIngester
+  /// Only Home counts, consumes and resets the shared live queue. Profiles and
+  /// the hashtag feed queue every new stored post their scope shows, so an
+  /// open one never takes a post away from Home's counter.
+  private let ownsHomeLiveCollection: Bool
+  /// Names this feed's own live hashtag subscription on the relays.
+  private let liveHashtagFeedID = UUID().uuidString
   private let customOlderPageLoader: OlderPageLoader?
   private let streamingOlderPageLoader: StreamingOlderPageLoader
   private let loadLatestPage: LatestPageLoader
@@ -346,6 +353,7 @@ final class HomeFeedController: ObservableObject {
   }
 
   init(
+    ownsHomeLiveCollection: Bool = true,
     store: NostrEventStore = .shared,
     ingester: RelayEventIngester = .shared,
     loadOlderPage: OlderPageLoader? = nil,
@@ -363,6 +371,7 @@ final class HomeFeedController: ObservableObject {
       )
     }
   ) {
+    self.ownsHomeLiveCollection = ownsHomeLiveCollection
     self.store = store
     self.ingester = ingester
     self.customOlderPageLoader = loadOlderPage
@@ -505,12 +514,36 @@ final class HomeFeedController: ObservableObject {
     resolvedRepostObserverID = nostrData.observeResolvedReposts { [weak self] repostEventID, original in
       self?.completeRepost(repostEventID, with: original)
     }
-    homeLiveObserverID = nostrData.observeHomeLiveCollection { [weak self] snapshot in
-      Task { @MainActor in
-        self?.receiveHomeLiveSnapshot(snapshot)
+    if ownsHomeLiveCollection {
+      homeLiveObserverID = nostrData.observeHomeLiveCollection { [weak self] snapshot in
+        Task { @MainActor in
+          self?.receiveHomeLiveSnapshot(snapshot)
+        }
       }
+      _ = nostrData.activateHomeLiveCollection()
     }
-    _ = nostrData.activateHomeLiveCollection()
+    updateLiveHashtagSubscription()
+  }
+
+  /// While a hashtag feed is on screen its tag has its own live subscription,
+  /// so its counter does not depend on what Home's section selects.
+  private func updateLiveHashtagSubscription() {
+    guard !ownsHomeLiveCollection, let nostrData else { return }
+    if isViewportActive, case .verse(_, let hashtags) = scope, !hashtags.isEmpty {
+      nostrData.openLiveHashtagFeed(id: liveHashtagFeedID, hashtags: hashtags.sorted())
+    } else {
+      nostrData.closeLiveHashtagFeed(id: liveHashtagFeedID)
+    }
+  }
+
+  private func consumeHomeLiveBacklog(_ eventIDs: Set<String>) {
+    guard ownsHomeLiveCollection else { return }
+    nostrData?.consumeHomeLiveBacklog(eventIDs)
+  }
+
+  private func resetHomeLiveCollection() {
+    guard ownsHomeLiveCollection else { return }
+    nostrData?.resetHomeLiveCollection(collecting: true)
   }
 
   /// A later change (the setting, the account, an approval) takes effect from
@@ -549,8 +582,9 @@ final class HomeFeedController: ObservableObject {
     // Switching a profile between all its posts and its reposts leaves Home's
     // live posts alone.
     if case .profile = previousScope, case .profile = scope {} else {
-      nostrData?.resetHomeLiveCollection(collecting: true)
+      resetHomeLiveCollection()
     }
+    updateLiveHashtagSubscription()
 
     if updatingCrew {
       // Preserve the full reading window, even beyond the first cached page.
@@ -866,7 +900,7 @@ final class HomeFeedController: ObservableObject {
     isLoadingNewer = false
     loadingProgress = nil
     didFailInitialLoad = false
-    nostrData?.resetHomeLiveCollection(collecting: true)
+    resetHomeLiveCollection()
     if bootstrapImmediately {
       bootstrap()
     }
@@ -935,6 +969,7 @@ final class HomeFeedController: ObservableObject {
     guard isViewportActive != isActive else { return }
 
     isViewportActive = isActive
+    updateLiveHashtagSubscription()
     if isActive {
       startSectionPreviewWork()
     }
@@ -972,7 +1007,8 @@ final class HomeFeedController: ObservableObject {
   /// Feed events the event store has just added. A post newer than the top
   /// of the feed joins the new-posts counter when it arrived on the live
   /// subscription or was published here; any other new event (an older page,
-  /// a lookup) is already where the next page reads it. An empty feed can
+  /// a lookup) is already where the next page reads it. Outside Home every new
+  /// stored post newer than the top counts, however it arrived. An empty feed can
   /// present the eligible rows from the incoming batch immediately.
   func receiveStoredEvents(_ events: [Event]) {
     let now = Date()
@@ -1048,7 +1084,8 @@ final class HomeFeedController: ObservableObject {
     let newestTimestamp = visibleItems.first?.createdAtTimestamp ?? 0
     let pendingIDs = Set(pendingNewerItems.map(\.id))
     let liveEvents = feedEvents.filter {
-      !pendingIDs.contains($0.id) && nostrData.isLiveFeedEvent($0.id)
+      !pendingIDs.contains($0.id)
+        && (!ownsHomeLiveCollection || nostrData.isLiveFeedEvent($0.id))
     }
     guard !liveEvents.isEmpty else { return }
     let newerEvents = liveEvents.filter {
@@ -1056,7 +1093,7 @@ final class HomeFeedController: ObservableObject {
     }
     stagePendingNewerItems(FeedStoreReader.items(from: newerEvents, store: store))
     let retainedIDs = Set(pendingNewerItems.map(\.id))
-    nostrData.consumeHomeLiveBacklog(
+    consumeHomeLiveBacklog(
       pendingIDs.union(liveEvents.map(\.id)).subtracting(retainedIDs)
     )
   }
@@ -1086,7 +1123,7 @@ final class HomeFeedController: ObservableObject {
         pendingNewerItems[index] = completed
       } else {
         pendingNewerItems.remove(at: index)
-        nostrData?.consumeHomeLiveBacklog([repostEventID])
+        consumeHomeLiveBacklog([repostEventID])
       }
       changed = true
     }
@@ -1394,7 +1431,7 @@ final class HomeFeedController: ObservableObject {
     latestRefreshPresentation = refresh
     visibleItems = (visibleItems + added).sorted(by: Self.sortNewestFirst)
     visibleIds.formUnion(addedIDs)
-    nostrData?.consumeHomeLiveBacklog(addedIDs)
+    consumeHomeLiveBacklog(addedIDs)
     nostrData?.rememberFeedNotes(Array(added))
     finishRefreshPresentation(hasNewItems: true)
   }
@@ -1405,11 +1442,17 @@ final class HomeFeedController: ObservableObject {
     refresh.onReady(hasNewItems)
   }
 
-  /// Refreshes the profile and fills holes in its visible range without moving
-  /// the older-page cursor or taking over the Home feed's live admission.
+  /// Refreshes the profile (or a single-tag feed like the hashtag screen)
+  /// and fills holes in its visible range without moving the older-page
+  /// cursor or taking over the Home feed's live admission.
   @discardableResult
   func refreshProfilePosts() async -> Int {
-    guard case .profile = scope, !isLoadingNewer, let nostrData, isViewportActive else { return 0 }
+    let allowsRefresh: Bool
+    switch scope {
+    case .profile, .verse: allowsRefresh = true
+    default: allowsRefresh = false
+    }
+    guard allowsRefresh, !isLoadingNewer, let nostrData, isViewportActive else { return 0 }
 
     isLoadingNewer = true
     let generation = feedGeneration
@@ -2249,18 +2292,26 @@ final class HomeFeedController: ObservableObject {
     let displayedIDs = Set(pendingNewerItems.lazy.map(\.id).filter(visibleIds.contains))
     guard !displayedIDs.isEmpty else { return }
     pendingNewerItems.removeAll { displayedIDs.contains($0.id) }
-    nostrData?.consumeHomeLiveBacklog(displayedIDs)
+    consumeHomeLiveBacklog(displayedIDs)
   }
 
   private func receiveHomeLiveSnapshot(_ snapshot: HomeLiveAdmissionSnapshot) {
     let previousState = liveCollectionState
     liveCollectionState = snapshot.state
+    let added = snapshot.pendingEventIDs.subtracting(observedHomeLiveEventIDs)
+    observedHomeLiveEventIDs = snapshot.pendingEventIDs
 
     if case .inactive(needsRebase: true) = snapshot.state,
       previousState != snapshot.state
     {
       applyMemoryPressureReset()
     }
+    guard !visibleItems.isEmpty, let nostrData else { return }
+    let cachedIDs = Set(added.subtracting(visibleIds).subtracting(pendingNewerItems.map(\.id))
+      .filter { nostrData.isLiveFeedEvent($0) })
+    // An earlier query may already have stored the event. Its later live
+    // delivery changes admission, but will not produce a second store insert.
+    stagePendingNewerItems(FeedStoreReader.items(ids: cachedIDs, store: store))
   }
 
   private func applyMemoryPressureReset() {
@@ -2446,7 +2497,9 @@ final class HomeFeedController: ObservableObject {
     }
     let resolvedRepostObserverID = resolvedRepostObserverID
     let homeLiveObserverID = homeLiveObserverID
+    let liveHashtagFeedID = liveHashtagFeedID
     Task { @MainActor in
+      nostrData?.closeLiveHashtagFeed(id: liveHashtagFeedID)
       if let resolvedRepostObserverID {
         nostrData?.removeResolvedRepostObserver(resolvedRepostObserverID)
       }
