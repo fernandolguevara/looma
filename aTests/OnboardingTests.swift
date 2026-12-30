@@ -526,6 +526,30 @@ final class NavigationContractTests: XCTestCase {
     }
   }
 
+  /// iPad cancels an empty search when its suggestions scroll: the list stays
+  /// until it is closed. On iPhone only Cancel ends it, and the grid returns.
+  func testSuggestionsOutliveTheSearchFieldOnlyInRegularWidth() {
+    var regular = PeopleSearchPresentation()
+    regular.setFieldActive(false, isRegularWidth: true)
+    XCTAssertFalse(regular.showsPeople, "the grid is the resting screen")
+    regular.setFieldActive(true, isRegularWidth: true)
+    XCTAssertTrue(regular.showsPeople)
+    XCTAssertFalse(regular.isBrowsingSuggestions)
+    // The system reports the cancellation twice.
+    regular.setFieldActive(false, isRegularWidth: true)
+    regular.setFieldActive(false, isRegularWidth: true)
+    XCTAssertTrue(regular.showsPeople)
+    XCTAssertTrue(regular.isBrowsingSuggestions)
+    regular.close()
+    XCTAssertFalse(regular.showsPeople)
+
+    var compact = PeopleSearchPresentation()
+    compact.setFieldActive(true, isRegularWidth: false)
+    XCTAssertTrue(compact.showsPeople)
+    compact.setFieldActive(false, isRegularWidth: false)
+    XCTAssertFalse(compact.showsPeople)
+  }
+
   /// The visible search field once it holds still for five reads, or nil when
   /// it does not within sixty. Reads are counted instead of time, because the
   /// app's own launch work can hold the main thread for seconds.
