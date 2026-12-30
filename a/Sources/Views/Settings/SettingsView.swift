@@ -92,6 +92,12 @@ struct SettingsView: View {
         }
       }
 
+      Section {
+        NavigationLink(value: AppNavigation.Route.diagnostics) {
+          Label("Diagnostics", systemImage: "stethoscope")
+        }
+      }
+
       Section(
         header: Text("Storage"),
         footer: Text("Wipe Local Data clears cached events, profiles, contact lists, pending posts, and logs. Keys and relays stay saved.")
@@ -122,6 +128,12 @@ struct SettingsView: View {
           }
         }
         .disabled(isWipingLocalData)
+      }
+
+      if keyManager.canSignWithSelectedIdentity && moderation.client.configuration.isConfigured {
+        Section("Support") {
+          BugReportLink()
+        }
       }
 
       Section(header: Text("About")) {

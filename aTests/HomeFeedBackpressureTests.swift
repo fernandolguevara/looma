@@ -367,6 +367,44 @@ final class HomeFeedBackpressureTests: XCTestCase {
     }
   }
 
+  @MainActor
+  func testOutboxKeepsCompletedEmptyHistorySeparateFromATimedOutRelay() async throws {
+    let (page, _) = try await outboxPage(
+      until: Date(timeIntervalSince1970: 1_000_000),
+      outcomes: ["wss://a.example": .answered, "wss://b.example": .timedOut]
+    )
+    XCTAssertTrue(page.hasCompletedEmptyHistory)
+    XCTAssertTrue(page.hasUnansweredSources)
+    XCTAssertFalse(page.exhausted)
+    XCTAssertNil(page.cursor)
+  }
+
+  @MainActor
+  func testFeedBootstrapAndNextPostAcceptAnEmptyAnswerFromOneRelay() async throws {
+    let data = try makeOfflineFeedData(suiteName: "PartialFeedEmpty-\(UUID())")
+    let key = String(repeating: "a", count: 64)
+    let scopes: [FeedScope] = [.global, .crew(pubkeys: [key]), .verse(authors: [key], hashtags: []),
+      .profile(pubkey: key)]
+    for scope in scopes {
+      let store = try makeStore()
+      let controller = HomeFeedController(
+        store: store, ingester: RelayEventIngester(store: store),
+        loadLatestPage: { _, _, _, _, _, _ in
+          FeedPage(items: [], cursor: nil, exhausted: false, hasUnansweredSources: true,
+            answeredCoverage: .exhausted)
+        }
+      )
+      controller.configure(nostrData: data, allowsExternalRelayReads: false)
+      controller.setScope(scope, bootstrapImmediately: false)
+      await controller.bootstrapLatestPage()
+      XCTAssertTrue(controller.visibleItems.isEmpty)
+      XCTAssertFalse(controller.didFailInitialLoad)
+      XCTAssertEqual(controller.footerPageState(isEmpty: true), .reachedEnd)
+      let outcome = await controller.loadNextPost(isVisible: { _ in true })
+      XCTAssertEqual(outcome, .upToDate)
+    }
+  }
+
   func testAuthorOutboxConnectionLimitDoesNotTruncateRelayCoverage() throws {
     let authors = (0..<12).map { index in
       String(format: "%064x", index + 1)
@@ -481,6 +519,9 @@ final class HomeFeedBackpressureTests: XCTestCase {
     XCTAssertTrue(
       TextNoteFeedPolicy.accepts(content: "channel:__roster\nnot-an-encrypted-payload")
     )
+    XCTAssertFalse(
+      TextNoteFeedPolicy.isTechnicalTransportEnvelope("channel:__roster\n\(payload)\nMore context")
+    )
   }
 
   func testNetworkFeedRejectsMarkedAndLegacyReplies() throws {
@@ -568,6 +609,136 @@ final class HomeFeedBackpressureTests: XCTestCase {
     ] {
       XCTAssertEqual([post, reply, repost, mention].filter(filter.matches).count, 1)
     }
+  }
+
+  func testProfileCategoriesReuseActivityAndLeaveArticlesOutOfAll() {
+    let owner = String(repeating: "a", count: 64)
+    let activity = ProfileFeedFilter.all.scope(publicKey: owner)
+    XCTAssertEqual(ProfileFeedFilter.allCases, [.all, .posts, .replies, .reposts, .mentions, .articles, .polls, .media, .voice])
+    XCTAssertFalse(TextNoteFeedPolicy.rawEventKinds.contains(NostrAddressReference.articleKind))
+    for filter in [ProfileFeedFilter.mentions, .polls, .media, .voice] {
+      XCTAssertEqual(filter.scope(publicKey: owner), activity)
+    }
+    let photo = feedItem("A photo https://example.com/picture.jpg", at: 1)
+    let link = feedItem("A website https://example.com/page", at: 2)
+    XCTAssertTrue(ProfileFeedFilter.media.matches(photo))
+    XCTAssertFalse(ProfileFeedFilter.media.matches(link))
+    XCTAssertFalse(ProfileFeedFilter.articles.matches(photo))
+    XCTAssertTrue(ProfileFeedFilter.all.matches(photo))
+  }
+
+  @MainActor
+  func testProfileArticlesReadNewestEditionForTheViewedAuthorFromStore() async throws {
+    let authorKey = String(repeating: "1", count: 64)
+    let anotherKey = String(repeating: "2", count: 64)
+    let owner = try XCTUnwrap(privkey_to_pubkey(privkey: authorKey))
+    let store = try makeStore()
+    let data = try makeOfflineFeedData(suiteName: "ProfileArticles-\(UUID())")
+    let old = try profileArticle(by: authorKey, coordinate: "guide", title: "Old", timestamp: 100)
+    let current = try profileArticle(by: authorKey, coordinate: "guide", title: "Current", timestamp: 102)
+    let other = try profileArticle(by: anotherKey, coordinate: "guide", title: "Other", timestamp: 103)
+    try await store.insert([old, current, other])
+
+    let controller = ProfileArticlesController(store: store)
+    let scope = ProfileArticlesScope(author: owner, activeRelays: [], allowsExternalRelayReads: false,
+      canUseNetwork: false, dataEpoch: 0, viewer: nil)
+    await controller.load(scope, modelContainer: data.modelContainer)
+    XCTAssertEqual(controller.rows.map(\.article.reference.id), [current.id])
+    XCTAssertEqual(controller.rows.first?.article.article.title, "Current")
+    XCTAssertEqual(controller.rows.first?.id, "30023:\(owner):guide")
+    XCTAssertTrue(controller.rows.first?.address.isArticle == true)
+    XCTAssertFalse(controller.hasReadHistory)
+  }
+
+  func testProfileArticleCursorKeepsSameSecondAndIgnoresIncompletePages() throws {
+    let key = String(repeating: "1", count: 64)
+    let one = try profileArticle(by: key, coordinate: "one", title: "One", timestamp: 123)
+    let two = try profileArticle(by: key, coordinate: "two", title: "Two", timestamp: 123)
+    var cursor = ProfileArticleRelayCursor()
+    cursor.record(NostrOneShotResult(outcome: .timedOut, events: [one, two]), pageSize: 2)
+    XCTAssertNil(cursor.until)
+    XCTAssertFalse(cursor.finished)
+
+    cursor.record(NostrOneShotResult(outcome: .answered, events: [one, two]), pageSize: 2)
+    XCTAssertEqual(cursor.until, 123)
+    XCTAssertEqual(cursor.boundaryIDs, Set([one.id, two.id]))
+    let filter = try XCTUnwrap(cursor.filter(author: one.publicKey, pageSize: 2))
+    let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(filter.utf8)) as? [String: Any])
+    XCTAssertEqual(fields["kinds"] as? [Int], [30023])
+    XCTAssertEqual(fields["authors"] as? [String], [one.publicKey])
+    XCTAssertEqual(fields["until"] as? Int, 123)
+    XCTAssertEqual(fields["limit"] as? Int, 4)
+  }
+
+  @MainActor
+  func testProfileArticlesShowsCompletedEmptyHistoryWhenAnotherRelayTimesOut() async throws {
+    let data = try makeOfflineFeedData(suiteName: "ProfileArticlesPartial-\(UUID())")
+    let healthy = try XCTUnwrap(URL(string: "wss://answer.example"))
+    let slow = try XCTUnwrap(URL(string: "wss://timeout.example"))
+    let controller = ProfileArticlesController(store: try makeStore()) { _, relay in
+      NostrOneShotResult(outcome: relay == healthy ? .answered : .timedOut, events: [])
+    }
+    let scope = ProfileArticlesScope(author: String(repeating: "a", count: 64),
+      activeRelays: [healthy, slow], allowsExternalRelayReads: false, canUseNetwork: true,
+      dataEpoch: 0, viewer: nil)
+
+    await controller.load(scope, modelContainer: data.modelContainer)
+    XCTAssertTrue(controller.rows.isEmpty)
+    XCTAssertTrue(controller.hasReadHistory)
+    XCTAssertFalse(controller.shouldRetry)
+    XCTAssertFalse(controller.canLoadOlder)
+  }
+
+  @MainActor
+  func testProfileArticlesOffersRetryWhenNoRelayCompletes() async throws {
+    let data = try makeOfflineFeedData(suiteName: "ProfileArticlesUnavailable-\(UUID())")
+    let slow = try XCTUnwrap(URL(string: "wss://timeout.example"))
+    let offline = try XCTUnwrap(URL(string: "wss://offline.example"))
+    let controller = ProfileArticlesController(store: try makeStore()) { _, relay in
+      NostrOneShotResult(outcome: relay == slow ? .timedOut : .failed, events: [])
+    }
+    let scope = ProfileArticlesScope(author: String(repeating: "a", count: 64),
+      activeRelays: [slow, offline], allowsExternalRelayReads: false, canUseNetwork: true,
+      dataEpoch: 0, viewer: nil)
+
+    await controller.load(scope, modelContainer: data.modelContainer)
+    XCTAssertFalse(controller.hasReadHistory)
+    XCTAssertTrue(controller.shouldRetry)
+    XCTAssertTrue(controller.canLoadOlder)
+  }
+
+  @MainActor
+  func testProfileArticlesKeepsHistoryWhenAnEarlierPageNeedsRetry() async throws {
+    let data = try makeOfflineFeedData(suiteName: "ProfileArticlesEarlier-\(UUID())")
+    let relay = try XCTUnwrap(URL(string: "wss://answer.example"))
+    let authorKey = String(repeating: "1", count: 64)
+    let page = try (1...24).map {
+      try profileArticle(by: authorKey, coordinate: "article-\($0)", title: "Article \($0)", timestamp: $0)
+    }
+    let controller = ProfileArticlesController(store: try makeStore()) { filter, _ in
+      if filter.contains("\"until\"") {
+        return NostrOneShotResult(outcome: .timedOut, events: [])
+      }
+      return NostrOneShotResult(outcome: .answered, events: page)
+    }
+    let owner = try XCTUnwrap(page.first?.publicKey)
+    let scope = ProfileArticlesScope(author: owner, activeRelays: [relay], allowsExternalRelayReads: false,
+      canUseNetwork: true, dataEpoch: 0, viewer: nil)
+
+    await controller.load(scope, modelContainer: data.modelContainer)
+    XCTAssertTrue(controller.canLoadOlder)
+    XCTAssertFalse(controller.shouldRetry)
+
+    await controller.loadOlder()
+    XCTAssertEqual(controller.rows.count, 24)
+    XCTAssertTrue(controller.hasReadHistory)
+    XCTAssertTrue(controller.shouldRetry)
+  }
+
+  private func profileArticle(by key: String, coordinate: String, title: String, timestamp: Int) throws -> Event {
+    try NostrEventFactory.signedEvent(privateKeyHex: key, kind: .custom(NostrAddressReference.articleKind),
+      tags: [EventTag(id: "d", otherInformation: coordinate), EventTag(id: "title", otherInformation: title)],
+      content: "Article body", createdAt: Timestamp(date: Date(timeIntervalSince1970: TimeInterval(timestamp))))
   }
 
   func testEventMentionAndQuoteRemainEligibleForFeed() throws {
@@ -1898,16 +2069,20 @@ final class HomeFeedBackpressureTests: XCTestCase {
 
   func testIncomingSectionStaysExactlyBesideTheSelectedPage() {
     let width: CGFloat = 400
-    XCTAssertEqual(FeedSectionPaging.incomingOffset(translation: -200, width: width), 200)
-    XCTAssertEqual(FeedSectionPaging.incomingOffset(translation: -width, width: width), 0)
-    XCTAssertEqual(FeedSectionPaging.incomingOffset(translation: 200, width: width), -200)
-    XCTAssertEqual(FeedSectionPaging.incomingOffset(translation: width, width: width), 0)
+    let next = FeedSectionPaging.Side.next
+    let previous = FeedSectionPaging.Side.previous
+    XCTAssertEqual(next.incomingOffset(translation: -200, width: width), 200)
+    XCTAssertEqual(next.incomingOffset(translation: -width, width: width), 0)
+    XCTAssertEqual(previous.incomingOffset(translation: 200, width: width), -200)
+    XCTAssertEqual(previous.incomingOffset(translation: width, width: width), 0)
+    XCTAssertEqual(next.incomingOffset(translation: 0, width: width), width)
+    XCTAssertEqual(previous.incomingOffset(translation: 0, width: width), -width)
   }
 
-  func testIncomingSectionBlurClearsWithTheSwipe() {
-    XCTAssertEqual(FeedSectionPaging.incomingBlur(progress: 0), FeedSectionPaging.maximumBlur)
-    XCTAssertEqual(FeedSectionPaging.incomingBlur(progress: 0.5), FeedSectionPaging.maximumBlur / 2)
-    XCTAssertEqual(FeedSectionPaging.incomingBlur(progress: 1), 0)
+  func testIncomingSectionBlurClearsAsItsOffsetReachesZero() {
+    XCTAssertEqual(FeedSectionPaging.blur(offset: 400, width: 400), FeedSectionPaging.maximumBlur)
+    XCTAssertEqual(FeedSectionPaging.blur(offset: -200, width: 400), FeedSectionPaging.maximumBlur / 2)
+    XCTAssertEqual(FeedSectionPaging.blur(offset: 0, width: 400), 0)
   }
 
   func testHomeFeedPresentationCacheIsBoundedAndKeepsRecentlyUsedScopes() {
@@ -1925,6 +2100,36 @@ final class HomeFeedBackpressureTests: XCTestCase {
     XCTAssertNil(cache.value(for: crew))
     XCTAssertEqual(cache.value(for: .global), "global")
     XCTAssertEqual(cache.value(for: verse), "verse")
+  }
+
+  @MainActor
+  func testHomeSectionReadingPositionExpiresAndBelongsToTheAccount() {
+    let controller = HomeFeedController()
+    let began = ContinuousClock().now
+    let crew = FeedScope.crew(pubkeys: ["friend"])
+    let verse = FeedScope.verse(authors: [], hashtags: ["design"])
+    let position = FeedReadingPosition(rowID: "global-post", offsetFromViewportTop: -41)
+    controller.setScope(.global, owner: "alice", bootstrapImmediately: false, now: began)
+    controller.recordReadingPosition(position, for: controller.listIdentity)
+    controller.setScope(crew, owner: "alice", bootstrapImmediately: false, now: began)
+    let crewPosition = FeedReadingPosition(rowID: "crew-post", offsetFromViewportTop: -23)
+    controller.recordReadingPosition(crewPosition, for: controller.listIdentity)
+    controller.setScope(verse, owner: "alice", bootstrapImmediately: false, now: began)
+    let resume = began.advanced(by: .seconds(60))
+
+    XCTAssertEqual(controller.recentReadingPosition(for: .global, owner: "alice", now: resume), position)
+    XCTAssertEqual(controller.recentReadingPosition(for: crew, owner: "alice", now: resume), crewPosition)
+    XCTAssertNil(controller.recentReadingPosition(for: .global, owner: "bob", now: resume))
+    controller.setScope(.global, owner: "alice", bootstrapImmediately: false, now: resume)
+    XCTAssertEqual(controller.readingPosition, position)
+
+    let expired = began.advanced(by: HomeFeedController.readingPositionLifetime)
+    XCTAssertNil(controller.recentReadingPosition(for: crew, owner: "alice", now: expired))
+    controller.setScope(crew, owner: "alice", bootstrapImmediately: false, now: expired)
+    XCTAssertNil(controller.readingPosition)
+
+    controller.resetForIdentityChange()
+    XCTAssertNil(controller.recentReadingPosition(for: .global, owner: "alice", now: resume))
   }
 
   func testHomeFeedBootstrapQueueRunsOneRequestAndKeepsOnlyLatestPendingScope() {
@@ -3126,6 +3331,143 @@ final class FeedCollectionScrollingTests: XCTestCase {
       collectionView.layoutAttributesForItem(at: IndexPath(item: index, section: 0))?.frame
     )
     return frame.minY - collectionView.contentOffset.y
+  }
+
+  private struct SectionReadingHarness: View {
+    let section: String
+    let rows: [Row]
+    let position: FeedReadingPosition?
+    let onPosition: (FeedReadingPosition?) -> Void
+
+    var body: some View {
+      FeedCollectionView(
+        rows: rows, footer: 0, contentIdentity: section, initialReadingPosition: position,
+        rowSpacing: 20, contentInsets: .zero, registersAsContentScrollView: false,
+        rowContent: { row in Color.blue.frame(height: row.height) },
+        footerContent: { _ in Color.clear.frame(height: 44) },
+        onNearEnd: {}, onReadingPositionChange: onPosition
+      )
+    }
+  }
+
+  func testSectionOpeningRestoresTheSamePartOfThePostInPreviewAndLiveList() async throws {
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+    let window = UIWindow(windowScene: scene)
+    let global = Self.rows("global", count: 32)
+    var lastPosition: FeedReadingPosition?
+    func section(_ name: String, rows: [Row], position: FeedReadingPosition? = nil) -> SectionReadingHarness {
+      SectionReadingHarness(section: name, rows: rows, position: position) { lastPosition = $0 }
+    }
+    let host = UIHostingController(rootView: section("global", rows: global))
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer { window.isHidden = true }
+    try await settle()
+    let live = try XCTUnwrap(host.view.firstFeedSubview(ofType: UICollectionView.self))
+    live.scrollToItem(at: IndexPath(item: 15, section: 0), at: .top, animated: false)
+    try await settle()
+    live.contentOffset.y += 36
+    try await settle()
+    let saved = try XCTUnwrap(lastPosition)
+    XCTAssertEqual(saved.rowID, "global-15")
+    XCTAssertEqual(saved.offsetFromViewportTop, -36, accuracy: 1)
+
+    host.rootView = section("crew", rows: Self.rows("crew", count: 20))
+    try await settle()
+    XCTAssertEqual(live.contentOffset.y, -live.adjustedContentInset.top, accuracy: 1)
+    lastPosition = nil
+    host.rootView = section("global", rows: global, position: saved)
+    try await settle()
+    try assertPosition(lastPosition, equals: saved)
+
+    lastPosition = nil
+    let preview = UIHostingController(rootView: section("global", rows: global, position: saved))
+    window.rootViewController = preview
+    try await settle()
+    try assertPosition(lastPosition, equals: saved)
+  }
+
+  private func assertPosition(_ actual: FeedReadingPosition?, equals expected: FeedReadingPosition) throws {
+    let actual = try XCTUnwrap(actual)
+    XCTAssertEqual(actual.rowID, expected.rowID)
+    XCTAssertEqual(actual.offsetFromViewportTop, expected.offsetFromViewportTop, accuracy: 1)
+  }
+
+  private struct MountedSectionHarness: View {
+    let selected: String
+    let incoming: String?
+    let rows: [Row]
+    let pullRefresh: FeedPullRefresh
+
+    var body: some View {
+      FeedSectionPages(
+        selection: selected, incoming: incoming, translation: incoming == nil ? 0 : 390,
+        incomingOffset: 0, width: 390, safeAreaInsets: EdgeInsets()
+      ) { section, isActive in
+        FeedRefreshContainer(pullRefresh: pullRefresh, isActive: isActive) {
+          FeedCollectionView(
+            rows: rows, footer: 0, contentIdentity: section,
+            initialReadingPosition: section == "global"
+              ? FeedReadingPosition(rowID: "post-15", offsetFromViewportTop: -36) : nil,
+            rowSpacing: 20, contentInsets: .zero, isInteractive: isActive, registersAsContentScrollView: isActive,
+            rowContent: { row in Color.blue.frame(height: row.height) },
+            footerContent: { _ in Color.clear.frame(height: 44) },
+            onNearEnd: {}
+          )
+        }
+      }
+    }
+  }
+
+  func testPromotingAnIncomingSectionKeepsItsCollectionAndReadingPosition() async throws {
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+    let window = UIWindow(windowScene: scene)
+    let rows = Self.rows("post", count: 32)
+    let pullRefresh = FeedPullRefresh()
+    let host = UIHostingController(rootView: MountedSectionHarness(
+      selected: "crew", incoming: "global", rows: rows, pullRefresh: pullRefresh
+    ))
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer { window.isHidden = true }
+    try await settle()
+
+    func collections(in view: UIView) -> [UICollectionView] {
+      if let list = view as? UICollectionView { return [list] }
+      return view.subviews.flatMap(collections(in:))
+    }
+
+    let before = collections(in: host.view)
+    XCTAssertEqual(before.count, 2)
+    let destination = try XCTUnwrap(before.first { !$0.isScrollEnabled })
+    let index = IndexPath(item: 15, section: 0)
+    func postOffset() throws -> CGFloat {
+      let frame = try XCTUnwrap(destination.layoutAttributesForItem(at: index)).frame
+      return frame.minY - destination.contentOffset.y - destination.adjustedContentInset.top
+    }
+    let initialOffset = try postOffset()
+    XCTAssertEqual(initialOffset, -36, accuracy: 1)
+    let originalSize = destination.bounds.size
+
+    host.rootView = MountedSectionHarness(selected: "global", incoming: nil, rows: rows, pullRefresh: pullRefresh)
+    try await settle()
+
+    let after = collections(in: host.view)
+    XCTAssertEqual(after.count, 1)
+    XCTAssertTrue(after.first === destination)
+    XCTAssertTrue(destination.isScrollEnabled)
+    XCTAssertEqual(destination.bounds.size, originalSize)
+    XCTAssertEqual(try postOffset(), initialOffset, accuracy: 1)
+
+    host.rootView = MountedSectionHarness(selected: "global", incoming: "crew", rows: rows, pullRefresh: pullRefresh)
+    try await settle()
+    XCTAssertEqual(collections(in: host.view).count, 2)
+
+    host.rootView = MountedSectionHarness(selected: "global", incoming: nil, rows: rows, pullRefresh: pullRefresh)
+    try await settle()
+    XCTAssertEqual(collections(in: host.view).count, 1)
+    XCTAssertTrue(collections(in: host.view).first === destination)
+    XCTAssertEqual(try postOffset(), initialOffset, accuracy: 1)
   }
 
   func testPullIndicatorsKeepTheFirstRowAtTheDraggedPosition() async throws {

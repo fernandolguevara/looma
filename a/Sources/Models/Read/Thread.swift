@@ -199,6 +199,7 @@ struct ThreadPage<Item: Sendable>: Sendable {
   let cursor: ThreadCursor?
   let exhausted: Bool
   var isIncomplete = false
+  var hasCompletedEmptyRead = false
 }
 
 struct ThreadItem: Identifiable, Hashable, Sendable {
@@ -1029,6 +1030,7 @@ struct ThreadProcessedRelayPage {
   let nextCursor: ThreadCursor?
   let rawExhausted: Bool
   let isIncomplete: Bool
+  var hasCompletedEmptyRead = false
 }
 
 struct ThreadRelayPage {
@@ -1282,7 +1284,8 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
           items: processed.directItems.sorted(by: Self.oldestItemFirst),
           cursor: processed.nextCursor,
           exhausted: processed.rawExhausted,
-          isIncomplete: processed.isIncomplete
+          isIncomplete: processed.isIncomplete,
+          hasCompletedEmptyRead: processed.hasCompletedEmptyRead
         )
         completion(.success(page))
       }
@@ -1370,13 +1373,13 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
       directItems: directItems,
       nextCursor: incomplete ? cursor : nextCursor,
       rawExhausted: !incomplete && boundary == nil,
-      isIncomplete: incomplete
+      isIncomplete: incomplete,
+      hasCompletedEmptyRead: uniqueEvents.isEmpty && hasAnsweredSource
     )
   }
 
-  /// Thread pages from relays outside the shared connections (author outbox,
-  /// relay hints) reach the event store here; the shared connections store
-  /// what they receive themselves.
+  /// Thread pages reach the event store through the ingester, like everything
+  /// the relays send, so screens counting these replies hear about them.
   private func persist(_ items: [ThreadItem]) {
     guard !items.isEmpty else { return }
     nostrData.nostrRelays.forEach { $0.subscribeProfiles() }
@@ -1385,11 +1388,7 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
     let events = items.compactMap { item in
       item.rawEventJSON.flatMap { try? decoder.decode(Event.self, from: Data($0.utf8)) }
     }
-    if !events.isEmpty {
-      Task.detached(priority: .utility) {
-        _ = try? await NostrEventStore.shared.insert(events)
-      }
-    }
+    events.forEach { RelayEventIngester.shared.submit($0) }
   }
 
   private func aggregateRelayEvents<Page>(
@@ -1742,7 +1741,9 @@ final class ThreadController: ObservableObject {
   private func updateReplyPagination(_ page: ThreadPage<ThreadItem>) {
     cursor = page.cursor ?? cursor
     didReachReplyRepositoryEnd = page.exhausted
-    if page.isIncomplete { errorMessage = "Couldn’t finish loading replies." }
+    if page.isIncomplete && !(directReplies.isEmpty && page.items.isEmpty && page.hasCompletedEmptyRead) {
+      errorMessage = "Couldn’t finish loading replies."
+    }
   }
 
   private func appendInitial(_ items: [ThreadItem]) {

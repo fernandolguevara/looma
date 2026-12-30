@@ -68,23 +68,33 @@ struct VideoSourcePills: View {
         }
 
         ForEach(sources) { source in
-          let isSelected = source.id == selectedID
-          Button {
+          FilterPill(title: source.title, isSelected: source.id == selectedID) {
             selectedID = source.id
-          } label: {
-            Text(source.title)
-              .font(.subheadline.weight(isSelected ? .semibold : .regular))
-              .lineLimit(1)
           }
-          .buttonStyle(.bordered)
-          .buttonBorderShape(.capsule)
-          .tint(isSelected ? .accentColor : .secondary)
-          .accessibilityAddTraits(isSelected ? .isSelected : [])
         }
       }
       .padding(.horizontal, 16)
     }
     .scrollIndicators(.hidden)
+  }
+}
+
+/// One capsule of a row of filters, filled with the accent when chosen.
+struct FilterPill: View {
+  let title: String
+  let isSelected: Bool
+  let action: () -> Void
+
+  var body: some View {
+    Button(action: action) {
+      Text(title)
+        .font(.subheadline.weight(isSelected ? .semibold : .regular))
+        .lineLimit(1)
+    }
+    .buttonStyle(.bordered)
+    .buttonBorderShape(.capsule)
+    .tint(isSelected ? .accentColor : .secondary)
+    .accessibilityAddTraits(isSelected ? .isSelected : [])
   }
 }
 
@@ -108,6 +118,9 @@ struct VideoGridView: View {
   @StateObject private var pullRefresh = FeedPullRefresh()
   @State private var pullDistance: CGFloat = 0
   @State private var isScrollInteracting = false
+  @State private var isHistoryButtonVisible = false
+  @State private var canAutoLoadOnScroll = false
+  @State private var isScrollingOlder = false
 
   init(
     sources: [VideoFeedSource],
@@ -168,7 +181,8 @@ struct VideoGridView: View {
         }
 
         let items = visibleItems
-        if items.isEmpty {
+        let loading = controller.isLoading || controller.outcome == .none
+        if items.isEmpty && !loading {
           emptyContent
         } else {
           LazyVGrid(columns: Self.columns, spacing: 2) {
@@ -183,10 +197,26 @@ struct VideoGridView: View {
               }
               .buttonStyle(.plain)
             }
+
+            if loading && (items.isEmpty || !pullRefresh.isRefreshing) {
+              let placeholders = Self.placeholderCount(after: items.count, target: controller.loadingTargetCount)
+              ForEach(0..<placeholders, id: \.self) { index in
+                VideoGridTileSkeleton()
+                  .accessibilityHidden(index > 0)
+                  .accessibilityLabel("Loading videos")
+              }
+            }
           }
-          if controller.canLoadMore {
+          if !loading && controller.canLoadMore {
             historyButton
               .padding(.vertical, 8)
+              .onScrollVisibilityChange(threshold: 0.25) { visible in
+                isHistoryButtonVisible = visible
+                loadOlderOnScroll()
+              }
+              .onDisappear { isHistoryButtonVisible = false }
+          } else if controller.outcome == .reachedEnd && !loading {
+            endOfVideos
           }
         }
       }
@@ -209,13 +239,24 @@ struct VideoGridView: View {
     // The pull is read from the scroll view itself: how far it is pulled past
     // the top, and whether a finger is still on it.
     .onScrollGeometryChange(for: CGFloat.self) { geometry in
-      max(0, -(geometry.contentOffset.y + geometry.contentInsets.top))
-    } action: { _, distance in
-      pullDistance = distance
-      pullRefresh.updatePull(distance: distance, isTracking: isScrollInteracting)
+      geometry.contentOffset.y + geometry.contentInsets.top
+    } action: { previous, offset in
+      let distance = max(0, -offset)
+      if distance != pullDistance {
+        pullDistance = distance
+        pullRefresh.updatePull(distance: distance, isTracking: isScrollInteracting)
+      }
+      if canAutoLoadOnScroll {
+        isScrollingOlder = offset > max(0, previous)
+        loadOlderOnScroll()
+      }
     }
     .onScrollPhaseChange { oldPhase, newPhase in
       isScrollInteracting = newPhase == .interacting
+      if newPhase == .interacting || newPhase == .idle {
+        canAutoLoadOnScroll = newPhase == .interacting
+        isScrollingOlder = false
+      }
       pullRefresh.updatePull(distance: pullDistance, isTracking: isScrollInteracting)
       if oldPhase == .interacting, newPhase != .interacting, pullRefresh.dragEnded() == .refresh {
         startRefresh()
@@ -229,82 +270,94 @@ struct VideoGridView: View {
     }
   }
 
+  private func loadOlderOnScroll() {
+    guard canAutoLoadOnScroll, isScrollingOlder, isHistoryButtonVisible,
+      controller.canLoadMore, controller.canLoadAutomatically, !pullRefresh.isRefreshing
+    else { return }
+    canAutoLoadOnScroll = false
+    controller.loadMore()
+  }
+
+  static func placeholderCount(after items: Int, target: Int) -> Int {
+    let columnCount = columns.count
+    let lastRowEnd = ((target + columnCount - 1) / columnCount) * columnCount
+    return max(0, lastRowEnd - items)
+  }
+
   @ViewBuilder
   private var emptyContent: some View {
-    // Before the first load answers, the grid is still on its way: skeletons,
-    // never an empty state.
-    if controller.isLoading || controller.outcome == .none {
-      LazyVGrid(columns: Self.columns, spacing: 2) {
-        ForEach(0..<12, id: \.self) { _ in
-          VideoGridTileSkeleton()
-        }
-      }
-      .accessibilityElement(children: .ignore)
-      .accessibilityLabel("Loading videos")
-    } else {
-      switch controller.outcome {
-      case .unavailable:
-        if !nostrData.isNetworkEnabled {
-          ContentUnavailableView(
-            "Offline",
-            systemImage: "wifi.slash",
-            description: Text("Turn network access on to see videos.")
-          )
-        } else {
-          ContentUnavailableView(
-            "No Read Relays",
-            systemImage: "network.slash",
-            description: Text("Enable reading on a relay to see videos.")
-          )
-        }
-      case .noneInRecentPosts:
-        ContentUnavailableView {
-          Label("No Videos in These Posts", systemImage: "play.rectangle")
-        } description: {
-          Text("Search farther back for videos on your relays.")
-        } actions: {
-          historyButton
-        }
-      case .incomplete:
-        ContentUnavailableView {
-          Label("Couldn’t Search for Videos", systemImage: "wifi.exclamationmark")
-        } description: {
-          Text("Some relays didn’t finish responding.")
-        } actions: {
-          historyButton
-        }
-      case .reachedEnd:
-        if controller.source.isVerse {
-          ContentUnavailableView {
-            Label("No Videos in This Verse", systemImage: "play.rectangle")
-          } description: {
-            Text("No posts from this watcher's people or hashtags have a video.")
-          } actions: {
-            if let editVerse {
-              Button("Edit My Verse", systemImage: "slider.horizontal.3", action: editVerse)
-                .buttonStyle(.inlineAction)
-            }
-          }
-        } else {
-          ContentUnavailableView(
-            "No Videos on Your Relays",
-            systemImage: "play.rectangle",
-            description: Text("Posts with videos will show here when your relays have them.")
-          )
-        }
-      case .none, .found:
-        // Everything found is hidden by the safety settings.
+    switch controller.outcome {
+    case .unavailable:
+      if !nostrData.isNetworkEnabled {
         ContentUnavailableView(
-          "No Videos to Show",
-          systemImage: "play.rectangle",
-          description: Text("Videos you hid or that have content warnings are not shown.")
+          "Offline",
+          systemImage: "wifi.slash",
+          description: Text("Turn network access on to see videos.")
         )
+      } else {
+        ContentUnavailableView(
+          "No Read Relays",
+          systemImage: "network.slash",
+          description: Text("Enable reading on a relay to see videos.")
+        )
+      }
+    case .noneInRecentPosts:
+      ContentUnavailableView {
+        Label("No Videos in These Posts", systemImage: "play.rectangle")
+      } description: {
+        Text("Search farther back for videos on your relays.")
+      } actions: {
+        historyButton
+      }
+    case .incomplete:
+      ContentUnavailableView {
+        Label("Couldn’t Search for Videos", systemImage: "wifi.exclamationmark")
+      } description: {
+        Text("Some relays didn’t finish responding.")
+      } actions: {
+        historyButton
+      }
+    case .reachedEnd:
+      if controller.source.isVerse {
+        ContentUnavailableView {
+          Label("No Videos in This Verse", systemImage: "play.rectangle")
+        } description: {
+          Text("No posts from this watcher's people or hashtags have a video.")
+        } actions: {
+          if let editVerse {
+            Button("Edit My Verse", systemImage: "slider.horizontal.3", action: editVerse)
+              .buttonStyle(.inlineAction)
+          }
+        }
+      } else {
+        endOfVideos
+      }
+    case .none, .found:
+      ContentUnavailableView {
+        Label("No Videos to Show", systemImage: "play.rectangle")
+      } actions: {
+        if controller.canLoadMore { historyButton }
       }
     }
   }
 
+  private var endOfVideos: some View {
+    VStack(spacing: 8) {
+      Text("No more videos for now.")
+        .foregroundStyle(.secondary)
+      if controller.source == .forYou, sources.count == 1, let editVerse {
+        Button("Edit My Verse", action: editVerse)
+          .buttonStyle(.inlineAction)
+      }
+    }
+    .font(.subheadline)
+    .multilineTextAlignment(.center)
+    .padding()
+    .frame(maxWidth: .infinity)
+  }
+
   private var historyButton: some View {
-    let retrying = controller.outcome == .incomplete
+    let retrying = controller.outcome == .incomplete || controller.outcome == .unavailable
     return Button(
       retrying ? "Try Again" : "Search Older Posts",
       systemImage: retrying ? "arrow.clockwise" : "clock.arrow.circlepath"

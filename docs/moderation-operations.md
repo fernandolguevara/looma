@@ -205,6 +205,32 @@ its own notices. The report retention target is not an implemented automatic
 cleanup for the new delivery tables; define linked retention/deletion before
 promising a fixed lifetime for official chat history.
 
+## Technical Bug Reports
+
+Signed-in accounts that can sign may submit a technical report from
+**Settings > Support** or a post's overflow menu. The form sends the description,
+app version and build, and an optional public event ID. It sends no diagnostics,
+device identifier, relay hints, or copies of the post. The service attaches the
+public key from the signed request. The application owner can read the report.
+
+The existing Pages service handles `POST /api/moderation/bug-reports` and the
+owner-only routes under `/api/moderation/admin/bug-reports`. The submission ID
+makes a retry with the same payload safe. **Moderation > Bug Reports** has Open
+and Resolved lists. Closing a report can record the fix build and a note. It
+does not create enforcement records or change the moderation policy revision.
+
+The principal can preview and edit an optional reply when resolving a report.
+Resolution records the pending reply before the app attempts delivery. If either
+the signing or upload fails, the case stays resolved and the reply can be retried
+from its detail. As with other official notices, the principal's device signs
+and seals the envelopes locally. Both inbox copies and the receipt commit
+together. A reporter who is also the principal does not receive a self-notice.
+
+Apply `web/migrations/0007_bug_reports.sql` to `REPORTS_DB` before deploying
+this API, then release the app with the new UI. The migration preserves existing
+official envelopes and their sequence. Both sources use the same recipient
+cursor, so the app does not need another inbox or polling loop.
+
 ## Distribution and Caching
 
 `GET /api/moderation/policy` returns signed NIP-78 application data (kind 30078,

@@ -7,6 +7,14 @@ import UIKit
 
 private extension EnvironmentValues {
   @Entry var feedIsShowingPullStatus = false
+  @Entry var feedUsesSharedTopEdge = false
+}
+
+/// The first row intersecting the reading area and its position relative to
+/// the viewport, independent of estimated heights of the rows above it.
+struct FeedReadingPosition: Equatable {
+  let rowID: String
+  let offsetFromViewportTop: CGFloat
 }
 
 /// The feed is a collection view because its rows are tall, self-sizing and
@@ -25,6 +33,7 @@ struct FeedCollectionView<
   FooterContent: View
 >: UIViewRepresentable where Row.ID == String {
   @Environment(\.feedIsShowingPullStatus) private var isShowingPullStatus
+  @Environment(\.feedUsesSharedTopEdge) private var usesSharedTopEdge
   /// Cells are reconfigured only when these values change, so they must carry
   /// everything their content reads.
   let header: Header?
@@ -33,18 +42,21 @@ struct FeedCollectionView<
   /// Each new value scrolls the feed back to its first row.
   let scrollToTopRequest: Int
   /// Which list the rows belong to. Rows under a new identity are another
-  /// list, not an update of this one: they show from the first row, at once,
-  /// and the reading position of the old list is not carried over.
+  /// list, not an update of this one.
   let contentIdentity: AnyHashable?
+  /// Where to place a newly opened list, including an inert swipe preview.
+  let initialReadingPosition: FeedReadingPosition?
   let animatedInsertionID: String?
   let rowSpacing: CGFloat
   let contentInsets: NSDirectionalEdgeInsets
+  let isInteractive: Bool
   let registersAsContentScrollView: Bool
   let headerContent: ((Header) -> HeaderContent)?
   let rowContent: (Row) -> RowContent
   let footerContent: (Footer) -> FooterContent
   let onNearEnd: () -> Void
   let onScrollOffsetChange: (CGFloat) -> Void
+  let onReadingPositionChange: ((FeedReadingPosition?) -> Void)?
   /// How far the list is pulled past its top, and whether a finger is on it.
   let onPull: (_ distance: CGFloat, _ isTracking: Bool) -> Void
   let onDragEnded: () -> Void
@@ -58,15 +70,18 @@ struct FeedCollectionView<
     footer: Footer,
     scrollToTopRequest: Int = 0,
     contentIdentity: AnyHashable? = nil,
+    initialReadingPosition: FeedReadingPosition? = nil,
     animatedInsertionID: String? = nil,
     rowSpacing: CGFloat,
     contentInsets: NSDirectionalEdgeInsets,
+    isInteractive: Bool = true,
     registersAsContentScrollView: Bool = true,
     @ViewBuilder headerContent: @escaping (Header) -> HeaderContent,
     @ViewBuilder rowContent: @escaping (Row) -> RowContent,
     @ViewBuilder footerContent: @escaping (Footer) -> FooterContent,
     onNearEnd: @escaping () -> Void,
     onScrollOffsetChange: @escaping (CGFloat) -> Void = { _ in },
+    onReadingPositionChange: ((FeedReadingPosition?) -> Void)? = nil,
     onPull: @escaping (_ distance: CGFloat, _ isTracking: Bool) -> Void = { _, _ in },
     onDragEnded: @escaping () -> Void = {},
     onPrefetchRows: @escaping ([Row]) -> Void = { _ in }
@@ -76,15 +91,18 @@ struct FeedCollectionView<
     self.footer = footer
     self.scrollToTopRequest = scrollToTopRequest
     self.contentIdentity = contentIdentity
+    self.initialReadingPosition = initialReadingPosition
     self.animatedInsertionID = animatedInsertionID
     self.rowSpacing = rowSpacing
     self.contentInsets = contentInsets
+    self.isInteractive = isInteractive
     self.registersAsContentScrollView = registersAsContentScrollView
     self.headerContent = headerContent
     self.rowContent = rowContent
     self.footerContent = footerContent
     self.onNearEnd = onNearEnd
     self.onScrollOffsetChange = onScrollOffsetChange
+    self.onReadingPositionChange = onReadingPositionChange
     self.onPull = onPull
     self.onDragEnded = onDragEnded
     self.onPrefetchRows = onPrefetchRows
@@ -103,6 +121,8 @@ struct FeedCollectionView<
     )
     let collectionView = FeedHostingCollectionView(frame: .zero, collectionViewLayout: layout)
     collectionView.registersAsContentScrollView = registersAsContentScrollView
+    collectionView.topEdgeEffect.isHidden = usesSharedTopEdge
+    collectionView.isScrollEnabled = isInteractive
     collectionView.backgroundColor = .clear
     collectionView.alwaysBounceVertical = true
     collectionView.keyboardDismissMode = .interactive
@@ -111,16 +131,23 @@ struct FeedCollectionView<
     collectionView.delegate = coordinator
     collectionView.prefetchDataSource = coordinator
     coordinator.attach(to: collectionView)
+    collectionView.onLayout = { [weak coordinator] in
+      coordinator?.placeOpeningReadingPosition()
+    }
     return collectionView
   }
 
   func updateUIView(_ collectionView: UICollectionView, context: Context) {
-    if let hostingCollectionView = collectionView as? FeedHostingCollectionView {
-      hostingCollectionView.registersAsContentScrollView = registersAsContentScrollView
-      hostingCollectionView.syncContentScrollViewRegistration()
-    }
     context.coordinator.performUIViewUpdate {
       context.coordinator.parent = self
+      collectionView.topEdgeEffect.isHidden = usesSharedTopEdge
+      if collectionView.isScrollEnabled != isInteractive {
+        collectionView.isScrollEnabled = isInteractive
+      }
+      if let hostingCollectionView = collectionView as? FeedHostingCollectionView {
+        hostingCollectionView.registersAsContentScrollView = registersAsContentScrollView
+        hostingCollectionView.syncContentScrollViewRegistration()
+      }
       context.coordinator.apply(
         header: header,
         rows: rows,
@@ -173,6 +200,7 @@ struct FeedCollectionView<
     private var isUpdatingUIView = false
     private var hasDeferredReport = false
     private var pendingApply: PendingApply?
+    private var openingReadingPosition: FeedReadingPosition?
 
     private struct PendingApply {
       let header: Header?
@@ -193,6 +221,7 @@ struct FeedCollectionView<
     }
 
     func collectionView(_ collectionView: UICollectionView, prefetchItemsAt indexPaths: [IndexPath]) {
+      guard parent.isInteractive else { return }
       let rows = indexPaths.compactMap { indexPath -> Row? in
         guard case .row(let id) = dataSource?.itemIdentifier(for: indexPath) else { return nil }
         return rowsByID[id]
@@ -204,7 +233,7 @@ struct FeedCollectionView<
     func attach(to collectionView: UICollectionView) {
       self.collectionView = collectionView
 
-      let headerRegistration = UICollectionView.CellRegistration<UICollectionViewCell, Header?> {
+      let headerRegistration = UICollectionView.CellRegistration<FeedCell, Header?> {
         [unowned self] cell, _, header in
         cell.contentConfiguration = UIHostingConfiguration {
           if let header, let headerContent = parent.headerContent {
@@ -215,20 +244,23 @@ struct FeedCollectionView<
         cell.backgroundConfiguration = .clear()
       }
 
-      let rowRegistration = UICollectionView.CellRegistration<UICollectionViewCell, Row?> {
+      let rowRegistration = UICollectionView.CellRegistration<FeedCell, Row?> {
         [unowned self] cell, _, row in
         // Cells are reused across posts; the identity keeps per-post state
         // (expansion, blur, pending reactions) from leaking into the next row.
         cell.contentConfiguration = UIHostingConfiguration {
           if let row {
+            // A row changing height grows or shrinks at the bottom; centred,
+            // the default, its content would drift while the cell catches up.
             parent.rowContent(row).id(row.id)
+              .frame(maxHeight: .infinity, alignment: .top)
           }
         }
         .margins(.all, 0)
         cell.backgroundConfiguration = .clear()
       }
 
-      let footerRegistration = UICollectionView.CellRegistration<UICollectionViewCell, Footer?> {
+      let footerRegistration = UICollectionView.CellRegistration<FeedCell, Footer?> {
         [unowned self] cell, _, footer in
         cell.contentConfiguration = UIHostingConfiguration {
           if let footer {
@@ -274,7 +306,8 @@ struct FeedCollectionView<
       guard let collectionView, let dataSource else { return }
 
       let isNewList = hasApplied && contentIdentity != self.contentIdentity
-      let isScrollToTop = hasApplied && self.scrollToTopRequest != scrollToTopRequest
+      let isOpeningList = !hasApplied || isNewList
+      let isScrollToTop = parent.isInteractive && hasApplied && self.scrollToTopRequest != scrollToTopRequest
       if hasApplied,
         !isNewList,
         !isScrollToTop,
@@ -299,6 +332,16 @@ struct FeedCollectionView<
 
       let newIDs = rows.map(\.id)
       let newRowsByID = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
+      let positionToOpen = parent.initialReadingPosition.flatMap {
+        !isScrollToTop && newRowsByID[$0.rowID] != nil ? $0 : nil
+      }
+      if isOpeningList {
+        openingReadingPosition = nil
+        nearEndReportedRowCount = nil
+        reportedScrollOffset = nil
+      } else if isScrollToTop {
+        openingReadingPosition = nil
+      }
       let reconfiguredIDs = newIDs.filter { id in
         guard let previous = rowsByID[id] else { return false }
         return previous != newRowsByID[id]
@@ -327,7 +370,7 @@ struct FeedCollectionView<
           nearEndReportedRowCount = nil
         }
 
-        if isNewList {
+        if isNewList, positionToOpen == nil {
           showFirstRow()
         }
 
@@ -353,14 +396,22 @@ struct FeedCollectionView<
         }
       }
 
-      if isNewList {
-        showFirstRow()
+      if isOpeningList {
+        // Install after the snapshot so a layout pass inside apply cannot
+        // consume the anchor against the outgoing section's rows.
+        openingReadingPosition = positionToOpen
+        if openingReadingPosition != nil {
+          isScrollingToTop = false
+          placeOpeningReadingPosition()
+        } else if isNewList {
+          showFirstRow()
+        }
         if collectionView.window != nil, collectionView.bounds.width > 0 {
           collectionView.setNeedsLayout()
         }
       }
 
-      if let previousRequest = self.scrollToTopRequest, previousRequest != scrollToTopRequest {
+      if isScrollToTop {
         isScrollingToTop = true
         scrollTowardTop()
       }
@@ -371,9 +422,21 @@ struct FeedCollectionView<
 
     // MARK: Anchoring
 
-    private struct Anchor {
-      let item: Item
-      let offsetFromViewportTop: CGFloat
+    func placeOpeningReadingPosition() {
+      guard let position = openingReadingPosition, let collectionView,
+        collectionView.window != nil,
+        collectionView.bounds.width > 0, collectionView.bounds.height > 0
+      else { return }
+      // Clear first because forcing layout may call this hook again.
+      openingReadingPosition = nil
+      UIView.performWithoutAnimation {
+        restore(position, stopsScrolling: true)
+        collectionView.layoutIfNeeded()
+        // The first placement materializes the saved row. Use its measured
+        // geometry before UIKit draws, since the rows above may be estimates.
+        restore(position)
+      }
+      scheduleScrollStateReport()
     }
 
     private var isAtTop: Bool {
@@ -381,7 +444,7 @@ struct FeedCollectionView<
       return collectionView.contentOffset.y + collectionView.adjustedContentInset.top <= 1
     }
 
-    private func visibleAnchor(surviving rows: [String: Row]) -> Anchor? {
+    private func visibleAnchor(surviving rows: [String: Row]) -> FeedReadingPosition? {
       guard let collectionView, let dataSource else { return nil }
       let viewportTop = collectionView.contentOffset.y + collectionView.adjustedContentInset.top
       for indexPath in collectionView.indexPathsForVisibleItems.sorted() {
@@ -392,14 +455,14 @@ struct FeedCollectionView<
         else {
           continue
         }
-        return Anchor(item: item, offsetFromViewportTop: attributes.frame.minY - viewportTop)
+        return FeedReadingPosition(rowID: id, offsetFromViewportTop: attributes.frame.minY - viewportTop)
       }
       return nil
     }
 
-    private func restore(_ anchor: Anchor) {
+    private func restore(_ anchor: FeedReadingPosition, stopsScrolling: Bool = false) {
       guard let collectionView, let dataSource,
-        let indexPath = dataSource.indexPath(for: anchor.item)
+        let indexPath = dataSource.indexPath(for: .row(anchor.rowID))
       else {
         return
       }
@@ -413,7 +476,12 @@ struct FeedCollectionView<
       )
       let targetY = attributes.frame.minY - anchor.offsetFromViewportTop
         - collectionView.adjustedContentInset.top
-      collectionView.contentOffset.y = min(max(targetY, minimumY), maximumY)
+      let offsetY = min(max(targetY, minimumY), maximumY)
+      if stopsScrolling {
+        collectionView.setContentOffset(CGPoint(x: collectionView.contentOffset.x, y: offsetY), animated: false)
+      } else {
+        collectionView.contentOffset.y = offsetY
+      }
     }
 
     /// Shows the first row at once, ending any scroll still moving.
@@ -537,17 +605,21 @@ struct FeedCollectionView<
     }
 
     private func reportScrollState(isEndingDrag: Bool = false) {
+      guard parent.isInteractive else { return }
       guard !isApplyingUpdate else {
         scheduleScrollStateReport()
         return
       }
 
-      guard let collectionView, collectionView.bounds.height > 0 else { return }
+      guard let collectionView, collectionView.bounds.height > 0, openingReadingPosition == nil else { return }
 
       let offset = collectionView.contentOffset.y + collectionView.adjustedContentInset.top
       if offset != reportedScrollOffset {
         reportedScrollOffset = offset
         parent.onScrollOffsetChange(offset)
+      }
+      if let onReadingPositionChange = parent.onReadingPositionChange {
+        onReadingPositionChange(isAtTop ? nil : visibleAnchor(surviving: rowsByID))
       }
 
       let isTrackingPull = minimumOffsetWhileShowingPullStatus == nil
@@ -577,14 +649,17 @@ extension FeedCollectionView where Header == Never, HeaderContent == EmptyView {
     footer: Footer,
     scrollToTopRequest: Int = 0,
     contentIdentity: AnyHashable? = nil,
+    initialReadingPosition: FeedReadingPosition? = nil,
     animatedInsertionID: String? = nil,
     rowSpacing: CGFloat,
     contentInsets: NSDirectionalEdgeInsets,
+    isInteractive: Bool = true,
     registersAsContentScrollView: Bool = true,
     @ViewBuilder rowContent: @escaping (Row) -> RowContent,
     @ViewBuilder footerContent: @escaping (Footer) -> FooterContent,
     onNearEnd: @escaping () -> Void,
     onScrollOffsetChange: @escaping (CGFloat) -> Void = { _ in },
+    onReadingPositionChange: ((FeedReadingPosition?) -> Void)? = nil,
     onPull: @escaping (_ distance: CGFloat, _ isTracking: Bool) -> Void = { _, _ in },
     onDragEnded: @escaping () -> Void = {},
     onPrefetchRows: @escaping ([Row]) -> Void = { _ in }
@@ -594,15 +669,18 @@ extension FeedCollectionView where Header == Never, HeaderContent == EmptyView {
     self.footer = footer
     self.scrollToTopRequest = scrollToTopRequest
     self.contentIdentity = contentIdentity
+    self.initialReadingPosition = initialReadingPosition
     self.animatedInsertionID = animatedInsertionID
     self.rowSpacing = rowSpacing
     self.contentInsets = contentInsets
+    self.isInteractive = isInteractive
     self.registersAsContentScrollView = registersAsContentScrollView
     self.headerContent = nil
     self.rowContent = rowContent
     self.footerContent = footerContent
     self.onNearEnd = onNearEnd
     self.onScrollOffsetChange = onScrollOffsetChange
+    self.onReadingPositionChange = onReadingPositionChange
     self.onPull = onPull
     self.onDragEnded = onDragEnded
     self.onPrefetchRows = onPrefetchRows
@@ -1023,17 +1101,20 @@ struct FeedRefreshIndicator: View {
 struct FeedRefreshContainer<Content: View>: View {
   @ObservedObject var pullRefresh: FeedPullRefresh
   @ScaledMetric(relativeTo: .subheadline) private var statusLineHeight: CGFloat = 24
+  private let isActive: Bool
   private let refreshStatus: Text?
   private let nextPostStatus: Text?
   private let content: Content
 
   init(
     pullRefresh: FeedPullRefresh,
+    isActive: Bool = true,
     refreshStatus: Text? = nil,
     nextPostStatus: Text? = nil,
     @ViewBuilder content: () -> Content
   ) {
     self.pullRefresh = pullRefresh
+    self.isActive = isActive
     self.refreshStatus = refreshStatus
     self.nextPostStatus = nextPostStatus
     self.content = content()
@@ -1061,7 +1142,7 @@ struct FeedRefreshContainer<Content: View>: View {
   }
 
   private var isShowingLoad: Bool {
-    pullRefresh.isRefreshing || nextPostStatus != nil
+    isActive && (pullRefresh.isRefreshing || nextPostStatus != nil)
   }
 
   private var additionalSpace: CGFloat {
@@ -1079,17 +1160,19 @@ struct FeedRefreshContainer<Content: View>: View {
         .offset(y: additionalSpace)
         .animation(.easeOut(duration: 0.18), value: isShowingLoad)
 
-      Group {
-        if let nextPostStatus {
-          FeedPullStatusLabel(message: nextPostStatus)
-            .padding(.horizontal)
-        } else {
-          FeedRefreshIndicator(pullRefresh: pullRefresh, refreshStatus: refreshStatus)
+      if isActive {
+        Group {
+          if let nextPostStatus {
+            FeedPullStatusLabel(message: nextPostStatus)
+              .padding(.horizontal)
+          } else {
+            FeedRefreshIndicator(pullRefresh: pullRefresh, refreshStatus: refreshStatus)
+          }
         }
+        .frame(maxWidth: .infinity)
+        .frame(height: indicatorHeight)
+        .allowsHitTesting(false)
       }
-      .frame(maxWidth: .infinity)
-      .frame(height: indicatorHeight)
-      .allowsHitTesting(false)
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
   }
@@ -1128,15 +1211,28 @@ private struct FeedCellEnvironmentModifier: ViewModifier {
 }
 
 extension View {
+  func feedUsesSharedTopEdge(_ enabled: Bool) -> some View {
+    environment(\.feedUsesSharedTopEdge, enabled)
+  }
+
   func feedCellEnvironment(_ environment: FeedCellEnvironment) -> some View {
     modifier(FeedCellEnvironmentModifier(environment: environment, coordinator: environment.coordinator))
   }
+}
+
+/// Rows scroll under the bars, and the list's content inset already accounts for
+/// them. Without this, a hosted row overlapping a bar adds that safe area to its
+/// own height and shrinks again once it moves. Restoring a reading position then
+/// never settles.
+private final class FeedCell: UICollectionViewCell {
+  override var safeAreaInsets: UIEdgeInsets { .zero }
 }
 
 /// Bridges a UIKit `UICollectionView` hosted inside SwiftUI back to its
 /// screen and selected tab. SwiftUI's tab and navigation containers can
 /// host the UIKit list at different levels; both bars need its scroll view.
 private final class FeedHostingCollectionView: UICollectionView {
+  var onLayout: (() -> Void)?
   var registersAsContentScrollView = true {
     didSet {
       guard oldValue != registersAsContentScrollView else { return }
@@ -1155,6 +1251,7 @@ private final class FeedHostingCollectionView: UICollectionView {
   override func layoutSubviews() {
     super.layoutSubviews()
     if registersAsContentScrollView { syncContentScrollViewRegistration() }
+    onLayout?()
   }
 
   func syncContentScrollViewRegistration() {

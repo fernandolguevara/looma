@@ -14,6 +14,10 @@ people keeps working as before.
   grid back, at the same scroll position and source.
 - The search field is the system `.searchable` field, so focus, cancel, keyboard
   and VoiceOver behave like every Apple app.
+- Suggested Accounts are read and ranked only while the active scene shows
+  the empty people search. The read uses a worker-owned SwiftData context and
+  is cancelled when that view is dismissed, the query changes, or the app
+  leaves the foreground.
 
 ## Sources (pills)
 
@@ -30,43 +34,42 @@ people keeps working as before.
 
 ## What counts as a video note
 
-A kind 1 note whose rendered presentation has a video (`EventPresentationModel.videoUrl`,
-the same value the feed card plays), so the grid never lists a note the reel
-cannot play. A cheap first pass (`VideoNoteDetection.mayContainVideo`: an
+A NIP-71 short video (kind 22) uses the URL from its typed video metadata.
+The grid also shows the videos it already finds in ordinary posts. A cheap
+first pass (`VideoNoteDetection.mayContainVideo`: an
 `imeta` that declares `video/*`, or a link with a video extension) avoids
-rendering notes that cannot have one. The event store preserves `imeta`,
-including for videos without a file extension. Reposts are shown as their
-original note. NIP-71 video events still need the full checklist for adding
-a direct event kind.
+rendering ordinary posts that cannot have one. The event store preserves
+`imeta`, including for videos without a file extension. Reposts are shown
+as their original post.
 
 ## Loading and "no videos"
 
-Relays cannot filter by "has a video", so video notes are found by reading
-ordinary feed pages.
+Search's existing relay pages already include kind 22. These pages also
+carry ordinary posts, which Search checks for video attachments.
 
 1. The cache answers first: cached notes of the source that have a video show
    immediately.
 2. Then Search reads ordinary pages on the enabled read relays in bounded
    groups and picks videos from every relay's page. Each relay advances only
    after a completed page. One load reads up to its round budget and stops
-   when the grid fills. An unanswered relay holds its position and is
+   when the current batch fills. An unanswered relay holds its position and is
    skipped for the rest of that load, so the relays that answered can keep
    moving.
-3. The grid shows at most 15 tiles (`VideoFeedController.maximumItems`), like
-   other video grids: a front page, not the whole list. Opening it rebuilds it
-   from the newest posts. Pull to refresh starts a new scan and merges the
-   results into the existing grid so a sparse page never replaces cached
-   videos. **Search Older Posts** is also available below a partially filled
-   grid when older pages remain.
-4. When a load ends without videos:
-   - the scan advanced without filling the grid: **Search Older Posts** runs
-     one more bounded load from each relay's saved position.
-   - no relay could advance: **Try Again** retries the incomplete reads.
-   - relays are exhausted: "No videos on your relays yet" for For you, or "No
-     videos in this Verse yet" with Edit My Verse.
-   - no relays or the network is off: the same states the Home feed uses.
-5. Pull to refresh reloads the source from the newest posts, with the feed's own
-   branded pull (`FeedPullRefresh`, the logo), not the system spinner.
+3. The initial batch shows up to 15 videos. Older batches append up to 12
+   videos in the same grid. Candidates beyond a batch stay available for
+   the next batch, even after their relay advances its cursor. Skeletons fill
+   the trailing grid rows as results arrive. A forward scroll to the footer
+   after a filled batch starts one older load per gesture; sparse batches
+   offer **Search Older Posts**.
+4. An incomplete read with no usable results offers **Try Again**. When the
+   relays have finished and the buffered candidates are consumed, the grid
+   shows its end message. For you offers **Edit My Verse** when the selected
+   account has no enabled watchers with interests. Offline and missing read
+   relays have their own states.
+5. Pulling from the top shows the branded refresh logo under the source pills.
+   The recent scan prepends new tiles and keeps the loaded grid and older
+   relay positions. It stops scanning a relay after reaching the previous
+   grid head or the refresh budget.
 
 ## Videos that do not play
 
@@ -136,35 +139,24 @@ again for a while.
 
 ## Reel
 
-- Tapping a tile pushes a reel screen (typed route) on the current navigation
-  stack. **Each tile opens its own reel** (`VideoReelFeedController`): the
-  tapped video first, then, in stages:
-  1. videos that share its hashtags, asked for by `#t` on the relays; within
-     each batch those sharing more of its hashtags come first, then newest;
-  2. the author's other videos;
-  3. more videos of the grid's source.
-  Videos the grid shows are left out, so every tile brings new ones. Only exact
-  hashtags relate videos: nothing guesses that two different tags mean the
-  same. A stage moves on when its relays have no older posts; when all are
-  done the reel ends. Each video is checked like the grid's before it is
-  listed.
-- **Never waiting on an empty second page**: when the reel opens, every stage
-  first reads the cache. Cached videos already checked (poster on disk) join
-  at once; the rest, and relay results, are checked four at a time and each
-  group joins as soon as it passes.
-- **Order**: pages not seen yet are kept ordered by `VideoReelRank` (earlier
-  stage, then more shared hashtags, then newest), so a better match that
-  arrives late goes ahead of weaker ones still to come. The pages already
-  seen and the next one (the prepared video) never move.
-- The last four reels are kept for the session (`VideoFeedStore`), so going
-  back to one from a post finds it where it was.
-- Vertical paging (`ScrollView` with `.scrollTargetBehavior(.paging)`), one
-  video per page. The next bounded load starts as the end comes near. After the
-  last available video there is one full-size page shared by the loading and
-  end states. It shows a skeleton during a load and a short message when the
-  load ends without another video. If a new video arrives while that page is
-  visible, the reel selects the first arriving video. The skeleton and video
-  share the same avatar size, caption area and safe-area insets.
+- Tapping a tile pushes a typed Reel route. The tapped video begins a group
+  of up to ten videos, prioritized by shared hashtags, then author, then the
+  grid source. Each stage checks the cache first and can request one bounded
+  recent page from the read relays. Stalled relays are skipped for the
+  remaining stages of that group. The poster checks are shared with the grid.
+- The next unseen tile from the grid snapshot starts the next group
+  automatically. Videos in the grid are reserved for their place in the
+  queue; already listed events cannot appear twice. Only future, unprepared
+  pages within an active group can change order.
+- The last four reels are kept for the session (`VideoFeedStore`). Native
+  vertical paging retains one full-size tail page. It uses the same avatar
+  anchor and caption area as the video pages, and slides the first arriving
+  video into place when the placeholder is visible.
+- At the end of the grid snapshot, **Load More Videos** appends the next
+  grid batch to the queue on request. An incomplete scan offers **Try
+  Again**. A completed history shows a short end message, with **Edit My
+  Verse** for For you when the selected account has no enabled watchers
+  with interests.
 - The next page's video is prepared while the current one plays
   (`EventVideoSessionStore.prepare`): one paused, muted player that buffers the
   first `preparedBufferDuration` seconds (4 s) and prerolls, so the swipe starts
@@ -180,8 +172,11 @@ again for a while.
   feed); the others are paused. It plays even when feed autoplay is off: opening
   a video is the request to watch it. Leaving the screen stops it.
 - Each page is the feed card in a reel layout (`FeedEventView`, `.reel`): the
-  video fills the page (fit, never cropped), the author and two lines of text
-  at the bottom, and the same actions as the feed in a column on the right:
+  video fills the page width and is vertically centered on the full viewport,
+  including the area behind the navigation bar. Landscape videos retain their
+  composition; a video taller than the viewport is cropped evenly at the top
+  and bottom. The poster and skeleton use the same geometry. The author and
+  two lines of text are at the bottom, with the feed actions on the right:
   like, comments (opens the thread), repost and quote, zaps, share and the
   event menu. Same code paths, so publishing, safety and reports behave
   identically.
@@ -198,7 +193,7 @@ again for a while.
 | State | Owner |
 | --- | --- |
 | Grid tiles, cursors, load phase per source | `VideoFeedController` (one per source, kept by `VideoFeedStore` for the session) |
-| A tile's reel: its stages, cursor and pages | `VideoReelFeedController` (one per opened tile; the last four kept by `VideoFeedStore`) |
+| A tile's reel: its grid snapshot, related groups and pages | `VideoReelFeedController` (one per opened tile; the last four kept by `VideoFeedStore`) |
 | Session like counts | `VideoLikeCounter` |
 | Selected pill, search activity | `SearchView` |
 | Playing page | `EventVideoPlaybackCenter`, as for every inline video |
@@ -209,7 +204,11 @@ again for a while.
   and text notes.
 - A load stops at its page budget and at its target, keeps the cursor, and
   never advances past an incomplete relay page.
-- Empty load: "search further" while not exhausted, final empty when exhausted.
+- Sparse load: "search further" while history remains, final empty when exhausted.
+- Grid placeholders complete partially loaded rows. Unconsumed candidates are
+  available for the next older batch.
+- Reel groups continue down the snapshot; explicit extension adds only tiles
+  after the previous boundary and skips ineligible or already played IDs.
 - Like counting: distinct likers only, non-like reactions ignored, cache and
   fetched likers merged.
 - Verse pills: one per enabled watcher of the active identity, in order.

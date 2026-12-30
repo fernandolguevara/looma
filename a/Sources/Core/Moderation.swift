@@ -280,12 +280,16 @@ struct ModerationClient {
   }
 
   func deliverOfficialNotification(_ notification: ModerationOfficialNotification, privateKey: String) async throws {
+    try await deliverOfficialNotification(notification, to: "admin/notifications/\(notification.id)", privateKey: privateKey)
+  }
+
+  func deliverOfficialNotification(_ notification: ModerationOfficialNotification, to path: String, privateKey: String) async throws {
     let owner = configuration.ownerPublicKey
     let body = try await Task.detached(priority: .userInitiated) {
       try notification.encryptedBody(privateKey: privateKey, ownerPublicKey: owner)
     }.value
     let _: ModerationAcknowledgement = try await request(
-      "admin/notifications/\(notification.id)", privateKey: privateKey, method: "POST", body: body
+      path, privateKey: privateKey, method: "POST", body: body
     )
   }
 

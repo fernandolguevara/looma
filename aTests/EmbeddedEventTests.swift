@@ -539,6 +539,21 @@ final class EmbeddedEventTests: XCTestCase {
     XCTAssertEqual(article.publicKey, alice)
   }
 
+  func testArticleExcerptIsTheSummaryOrTheStartOfTheText() {
+    let body = """
+      # Heading
+
+      ![cover](https://example.com/a.png)
+
+      A **bold** start with a [link](https://example.com).
+
+      - and a list
+      """
+    XCTAssertEqual(NostrArticle.excerpt(summary: "Short", body: body), "Short")
+    XCTAssertEqual(
+      NostrArticle.excerpt(summary: "", body: body), "A bold start with a link. and a list")
+  }
+
   func testArticleFallsBackWhenTagsAreMissingAndRejectsOtherKinds() throws {
     let bare = try XCTUnwrap(
       NostrArticle(event: try event(kind: 30023, publicKey: alice, createdAt: 1_700_000_000))
@@ -549,6 +564,19 @@ final class EmbeddedEventTests: XCTestCase {
 
     XCTAssertNil(NostrArticle(event: try event(kind: 1, publicKey: alice)))
     XCTAssertNil(NostrArticle(event: try event(kind: 30024, publicKey: alice)))
+  }
+
+  func testReferencedArticleKeepsEditionAndWarningForPreviewPermissions() throws {
+    let entry = try event(
+      kind: 30023, publicKey: alice,
+      tags: [["d", "shared"], ["content-warning", "Spoilers"], ["expiration", "1700000100"]]
+    )
+    let article = try XCTUnwrap(ReferencedArticle(event: entry, relayHints: []))
+
+    XCTAssertEqual(article.reference.id, entry.id)
+    XCTAssertEqual(article.expiresAt, Date(timeIntervalSince1970: 1_700_000_100))
+    XCTAssertEqual(article.contentPresentation(hideGeneralWarnings: true), .sensitiveUnavailable)
+    XCTAssertEqual(article.contentPresentation(hideGeneralWarnings: false), .display)
   }
 
   // MARK: Other addressable events
@@ -758,6 +786,64 @@ final class EmbeddedEventTests: XCTestCase {
     )
     XCTAssertEqual(reply.kind.integerValue, 1111)
     XCTAssertTrue(reply.tags.contains { $0.id == "K" && $0.otherInformation.first == "20" })
+  }
+
+  func testPublishedReelSurvivesStorageAndJoinsVideosFromOrdinaryNotes() async throws {
+    let reelURL = try XCTUnwrap(URL(string: "https://media.example/reel"))
+    let upload = FileCloudUploadResult(
+      url: reelURL,
+      metadataTags: [["m", "video/mp4"], ["dim", "1080x1920"], ["duration", "14.5"]]
+    )
+    XCTAssertNil(NIP71.shortVideo(title: " ", description: "Missing title", upload: upload))
+    XCTAssertNil(NIP71.shortVideo(
+      title: "Audio", description: "",
+      upload: FileCloudUploadResult(url: reelURL, metadataTags: [["m", "audio/mp4"]])
+    ))
+
+    let draft = try XCTUnwrap(NIP71.shortVideo(
+      title: " Quick tour ", description: "Here we go #travel", upload: upload,
+      coverURL: URL(string: "https://media.example/cover.jpg"),
+      isSensitive: true, sensitiveReason: "Spoilers"
+    ))
+    let timestamp = Timestamp(date: Date().addingTimeInterval(-1))
+    let signedReel = try NostrEventFactory.signedEvent(
+      privateKeyHex: String(repeating: "2", count: 64),
+      kind: draft.kind, tags: draft.tags, content: draft.content, createdAt: timestamp
+    )
+    let note = NIP01.textNote(content: "From a normal note https://media.example/clip.mp4 #travel")
+    let signedNote = try NostrEventFactory.signedEvent(
+      privateKeyHex: String(repeating: "2", count: 64),
+      kind: note.kind, tags: note.tags, content: note.content, createdAt: timestamp
+    )
+    XCTAssertEqual(signedReel.kind.integerValue, 22)
+    XCTAssertEqual(signedNote.kind.integerValue, 1)
+    XCTAssertTrue(TextNoteFeedPolicy.homeRawEventKinds.contains(22))
+    XCTAssertTrue(draft.nips.contains(.nip71))
+
+    let store = try NostrEventStore(writer: DatabaseQueue())
+    try await store.insert([signedReel, signedNote])
+    let items = FeedStoreReader.items(
+      scope: .verse(authors: [], hashtags: ["travel"]), through: Date(), limit: 10, store: store
+    )
+    let reel = try XCTUnwrap(items.first { $0.eventId == signedReel.id })
+    guard case .video(let video) = reel.typedContent else {
+      return XCTFail("Expected a typed video post")
+    }
+    XCTAssertTrue(video.isShort)
+    XCTAssertEqual(video.title, "Quick tour")
+    XCTAssertEqual(video.description, "Here we go #travel")
+    XCTAssertEqual(video.url, reelURL)
+    XCTAssertEqual(video.previewImageURL?.absoluteString, "https://media.example/cover.jpg")
+    XCTAssertEqual(video.width, 1080)
+    XCTAssertEqual(video.height, 1920)
+    XCTAssertEqual(video.duration, 14.5)
+    XCTAssertEqual(reel.sensitiveContentReason, "Spoilers")
+    let thread = try XCTUnwrap(ThreadItem(event: signedReel))
+    XCTAssertEqual(thread.target.commentProtocol, .nip22)
+    XCTAssertEqual(
+      Set(VideoNoteDetection.videoItems(in: items).map(\.id)),
+      Set([signedReel.id, signedNote.id])
+    )
   }
 
   func testPublishedVoiceMessageSurvivesFeedStorageAndPreservesWaveformAndNIP22() async throws {
@@ -1968,6 +2054,30 @@ final class EmbeddedEventTests: XCTestCase {
     )
   }
 
+  func testChatSharedReferencesKeepFeedOrderAndTheMessageCaption() throws {
+    let repost = NostrEventReference(id: pollID, kind: 16, publicKey: alice)
+    let poll = NostrEventReference(id: bob, kind: 1068, publicKey: carol)
+    let articleToken = try naddr(kind: 30023, publicKey: alice, identifier: "post")
+    let otherToken = try naddr(kind: 30311, publicKey: bob, identifier: "stream")
+    let article = try XCTUnwrap(NostrAddressReference(rawValue: articleToken))
+    let other = try XCTUnwrap(NostrAddressReference(rawValue: otherToken))
+    let body = "Take a look\n\(repost.canonicalLink)\nnostr:\(articleToken)\n\(poll.canonicalLink)\nnostr:\(otherToken)"
+    let message = ChatMessage(id: UUID().uuidString, authorPublicKey: alice, content: body, createdAt: .now)
+    let text = ChatMessageTextCache.shared.text(for: message, isFromCurrentUser: false)
+
+    XCTAssertEqual(text.presentation.referenceEmbeds, [.event(repost), .event(poll), .article(article), .address(other)])
+    XCTAssertEqual(String(text.attributedContent.characters), "Take a look")
+    XCTAssertTrue(text.hasVisibleText)
+    XCTAssertNil(text.presentation.linkPreview)
+
+    let linkOnly = ChatMessage(
+      id: UUID().uuidString, authorPublicKey: alice, content: "nostr:\(articleToken)", createdAt: .now
+    )
+    let articleOnly = ChatMessageTextCache.shared.text(for: linkOnly, isFromCurrentUser: false)
+    XCTAssertEqual(articleOnly.presentation.referenceEmbeds, [.article(article)])
+    XCTAssertFalse(articleOnly.hasVisibleText)
+  }
+
   func testEventPublicationTimeShowsYearOnlyForPastYears() throws {
     var calendar = Calendar(identifier: .gregorian)
     calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
@@ -2013,6 +2123,22 @@ final class VideoFeedTests: XCTestCase {
     let updated = ["first", "last", "next", "later"]
     XCTAssertEqual(VideoReelPage.tail.fillingTail(previousIDs: previous, updatedIDs: updated), .video("next"))
     XCTAssertEqual(VideoReelPage.video("last").fillingTail(previousIDs: previous, updatedIDs: updated), .video("last"))
+  }
+
+  func testReelMediaFillsWidthAndCentersInTheFullViewport() {
+    let viewport = CGSize(width: 400, height: 866)
+    let landscape = VideoReelMediaLayout.frame(in: viewport, aspectRatio: 16.0 / 9.0)
+    let tall = VideoReelMediaLayout.frame(in: viewport, aspectRatio: 1.0 / 3.0)
+    let skeleton = VideoReelMediaLayout.frame(in: viewport, aspectRatio: VideoReelMediaLayout.fallbackAspectRatio)
+
+    for frame in [landscape, tall, skeleton] {
+      XCTAssertEqual(frame.minX, 0)
+      XCTAssertEqual(frame.maxX, viewport.width)
+      XCTAssertEqual(frame.midY, viewport.height / 2, accuracy: 0.01)
+    }
+    XCTAssertEqual(landscape.height, 225, accuracy: 0.01)
+    XCTAssertEqual(-tall.minY, tall.maxY - viewport.height, accuracy: 0.01)
+    XCTAssertGreaterThan(skeleton.minY, 0)
   }
 
   @MainActor
@@ -2083,19 +2209,67 @@ final class VideoFeedTests: XCTestCase {
 
   func testLoadStopsAtItsTargetItsPageBudgetOrTheRelaysEnd() {
     var budget = VideoFeedLoadBudget(pagesPerLoad: 3, targetPerLoad: 5)
-    budget.record(videosAdded: 2)
+    budget.recordPage()
+    budget.recordVideos(2)
     XCTAssertTrue(budget.shouldContinue(hasMoreHistory: true))
     XCTAssertFalse(budget.shouldContinue(hasMoreHistory: false))
 
-    budget.record(videosAdded: 3)
+    budget.recordVideos(3)
     XCTAssertFalse(budget.shouldContinue(hasMoreHistory: true), "target reached")
 
     var empty = VideoFeedLoadBudget(pagesPerLoad: 2, targetPerLoad: 5)
-    empty.record(videosAdded: 0)
+    empty.recordPage()
     XCTAssertTrue(empty.shouldContinue(hasMoreHistory: true))
-    empty.record(videosAdded: 0)
+    empty.recordPage()
     XCTAssertFalse(empty.shouldContinue(hasMoreHistory: true), "page budget")
     XCTAssertEqual(empty.videosAdded, 0)
+  }
+
+  func testGridKeepsUnconsumedVideosWhenABatchFills() {
+    let videos = videoTiles("one", "two", "three", "four", "five")
+    var backlog = VideoGridBacklog()
+    backlog.enqueue(videos)
+    let firstBatch = backlog.next(limit: 3)
+    XCTAssertEqual(firstBatch.map(\.id), ["one", "two", "three"])
+
+    // An interrupted check can peek again before committing the group.
+    XCTAssertEqual(backlog.next(limit: 3), firstBatch)
+    backlog.consume(firstBatch.count)
+    backlog.enqueue([videos[3]])
+    XCTAssertEqual(backlog.next(limit: 3).map(\.id), ["four", "five"])
+  }
+
+  @MainActor
+  func testGridPlaceholdersCompletePartialRowsWhileLoading() {
+    for count in [0, 2, 3, 14, 15] {
+      let placeholders = VideoGridView.placeholderCount(after: count, target: 15)
+      XCTAssertEqual(count + placeholders, 15)
+    }
+    // Twelve more videos after a sparse batch of fourteen means the loader
+    // needs one extra slot to keep the last row whole until completion.
+    XCTAssertEqual(VideoGridView.placeholderCount(after: 14, target: 26), 13)
+  }
+
+  func testReelWalksItsSnapshotAndOnlyExtendsPastTheOriginalGrid() {
+    let grid = videoTiles("before", "tapped", "hidden", "next", "last")
+    var queue = VideoReelSeedQueue(grid: grid, startingAt: 1)
+    let eligible: (VideoFeedItem) -> Bool = { !["hidden", "already-played"].contains($0.id) }
+    XCTAssertEqual(queue.popNext(where: eligible)?.id, "next")
+    XCTAssertEqual(queue.popNext(where: eligible)?.id, "last")
+    XCTAssertFalse(queue.hasNext(where: eligible))
+
+    let updatedGrid = videoTiles("refreshed") + grid + videoTiles("already-played", "older")
+    XCTAssertEqual(queue.additionalSeeds(in: updatedGrid).map(\.id), ["already-played", "older"])
+    XCTAssertNil(queue.popNext(where: eligible))
+    queue.extend(from: updatedGrid)
+    XCTAssertEqual(queue.popNext(where: eligible)?.id, "older")
+    XCTAssertTrue(queue.additionalSeeds(in: updatedGrid).isEmpty)
+  }
+
+  private func videoTiles(_ ids: String...) -> [VideoFeedItem] {
+    VideoNoteDetection.videoItems(in: ids.enumerated().map { offset, id in
+      note(id, at: Int64(ids.count - offset), content: "https://cdn.example.com/\(id).mp4")
+    })
   }
 
   func testVideoHistorySearchesFartherOnHealthyRelaysAndRetriesAStallInPlace() {

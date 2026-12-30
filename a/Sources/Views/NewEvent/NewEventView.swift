@@ -1,4 +1,5 @@
 import AVFoundation
+import AVKit
 import CoreTransferable
 import Foundation
 import ImageIO
@@ -616,6 +617,7 @@ enum ComposerRelaySelection {
 private enum ComposerFormat: CaseIterable, Hashable {
     case note
     case picture
+    case reel
     case voice
     case poll
 
@@ -623,6 +625,7 @@ private enum ComposerFormat: CaseIterable, Hashable {
         switch self {
         case .note: String(localized: "Note")
         case .picture: String(localized: "Picture")
+        case .reel: String(localized: "Reel")
         case .voice: String(localized: "Voice")
         case .poll: String(localized: "Poll")
         }
@@ -632,8 +635,244 @@ private enum ComposerFormat: CaseIterable, Hashable {
         switch self {
         case .note: "text.alignleft"
         case .picture: "photo"
+        case .reel: "film"
         case .voice: "mic"
         case .poll: "chart.bar"
+        }
+    }
+}
+
+/// The picture a Reel shows before it plays: a frame of the video or a photo,
+/// kept as a file so it uploads like any other attachment.
+private struct ReelCover {
+    static let maximumSide: CGFloat = 1280
+
+    let image: UIImage
+    var attachment: ComposerAttachment
+    /// Where in the video the frame is, or was last, taken from.
+    let time: Double
+
+    init(image: UIImage, time: Double) throws {
+        let scale = min(1, Self.maximumSide / max(image.size.width, image.size.height, 1))
+        let size = CGSize(width: image.size.width * scale, height: image.size.height * scale)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        // Redrawing also leaves the original photo's metadata behind.
+        let data = UIGraphicsImageRenderer(size: size, format: format).jpegData(withCompressionQuality: 0.85) { _ in
+            image.draw(in: CGRect(origin: .zero, size: size))
+        }
+        let url = try ComposerAttachmentFileStore.outputURL(fileName: "cover.jpg")
+        try data.write(to: url)
+        attachment = try ComposerAttachment(sourceURL: url)
+        self.image = UIImage(data: data) ?? image
+        self.time = time
+    }
+
+    static func frame(of videoURL: URL, at seconds: Double) async -> UIImage? {
+        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: videoURL))
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: maximumSide, height: maximumSide)
+        let tolerance = CMTime(seconds: 0.1, preferredTimescale: 600)
+        generator.requestedTimeToleranceBefore = tolerance
+        generator.requestedTimeToleranceAfter = tolerance
+        let time = CMTime(seconds: seconds, preferredTimescale: 600)
+        guard let image = try? await generator.image(at: time).image else { return nil }
+        return UIImage(cgImage: image)
+    }
+}
+
+private struct ReelPreview: View {
+    let cover: UIImage?
+    let hasVideo: Bool
+    @Binding var includesCaptureLocation: Bool
+    let onAdd: () -> Void
+    let onPlay: () -> Void
+    let onEditCover: () -> Void
+    let onRemove: () -> Void
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: EmbedCardChrome.cornerRadius, style: .continuous)
+        ZStack {
+            Color.secondary.opacity(0.08)
+            if let cover {
+                Image(uiImage: cover)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: 162, height: 288)
+                    .accessibilityHidden(true)
+            }
+        }
+        .frame(width: 162, height: 288)
+        .clipShape(shape)
+        .mediaBorder(cornerRadius: EmbedCardChrome.cornerRadius)
+        .overlay {
+            if hasVideo {
+                Button(action: onPlay) {
+                    Image(systemName: "play.fill")
+                        .font(.title2)
+                        .frame(width: 32, height: 32)
+                }
+                .buttonStyle(.glass)
+                .buttonBorderShape(.circle)
+                .tint(.primary)
+                .accessibilityLabel("Play Video")
+            } else {
+                Button(action: onAdd) {
+                    VStack(spacing: 8) {
+                        Image(systemName: "film").font(.title)
+                        Text("Add Video").font(.subheadline.weight(.medium))
+                    }
+                    .frame(width: 162, height: 288)
+                    .contentShape(shape)
+                }
+                .buttonStyle(.borderless)
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if hasVideo {
+                Button("Edit Cover", action: onEditCover)
+                    .font(.footnote.weight(.semibold))
+                    .buttonStyle(.glass)
+                    .tint(.primary)
+                    .padding(.bottom, 10)
+            }
+        }
+        .contentShape(shape)
+        .contextMenu {
+            if hasVideo {
+                Toggle(isOn: $includesCaptureLocation) {
+                    Label("Include Capture Location", systemImage: "location")
+                }
+                Button(role: .destructive, action: onRemove) {
+                    Label("Remove Video", systemImage: "trash")
+                }
+            }
+        }
+    }
+}
+
+private struct ReelPlayerSheet: View {
+    @State private var player: AVPlayer
+    @Environment(\.dismiss) private var dismiss
+
+    init(videoURL: URL) {
+        _player = State(initialValue: AVPlayer(url: videoURL))
+    }
+
+    var body: some View {
+        NavigationStack {
+            VideoPlayer(player: player)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") { dismiss() }
+                    }
+                }
+        }
+        .onAppear { player.play() }
+        .onDisappear { player.pause() }
+    }
+}
+
+/// Chooses a Reel's cover: any frame of the video, or a photo.
+private struct ReelCoverPicker: View {
+    let videoURL: URL
+    let onSelect: (ReelCover) -> Void
+
+    @State private var time: Double
+    @State private var duration: Double = 0
+    @State private var image: UIImage?
+    @State private var photoItem: PhotosPickerItem?
+    @State private var errorMessage: String?
+    @Environment(\.dismiss) private var dismiss
+
+    init(videoURL: URL, cover: ReelCover?, onSelect: @escaping (ReelCover) -> Void) {
+        self.videoURL = videoURL
+        self.onSelect = onSelect
+        _time = State(initialValue: cover?.time ?? 0)
+        _image = State(initialValue: cover?.image)
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 20) {
+                Group {
+                    if let image {
+                        Image(uiImage: image)
+                            .resizable()
+                            .scaledToFit()
+                            .clipShape(RoundedRectangle(cornerRadius: EmbedCardChrome.cornerRadius, style: .continuous))
+                    } else {
+                        ProgressView()
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                if duration > 0 {
+                    Slider(value: scrubTime, in: 0...duration)
+                        .accessibilityLabel("Cover Frame")
+                }
+                PhotosPicker(selection: $photoItem, matching: .images) {
+                    Label("Choose from Library", systemImage: "photo")
+                }
+                if let errorMessage {
+                    Text(errorMessage).font(.footnote).foregroundStyle(.red)
+                }
+            }
+            .padding()
+            .navigationTitle("Cover")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done", action: save)
+                        .disabled(image == nil)
+                }
+            }
+        }
+        .task {
+            let length = try? await AVURLAsset(url: videoURL).load(.duration)
+            duration = max(0, length?.seconds ?? 0)
+        }
+        .onChange(of: photoItem) { _, item in
+            guard let item else { return }
+            Task {
+                guard let data = try? await item.loadTransferable(type: Data.self),
+                      let photo = UIImage(data: data)
+                else {
+                    errorMessage = "Couldn't load that photo."
+                    return
+                }
+                errorMessage = nil
+                image = photo
+            }
+        }
+    }
+
+    /// Only a moving slider replaces the picture, so a chosen photo stays.
+    private var scrubTime: Binding<Double> {
+        Binding(
+            get: { time },
+            set: { newTime in
+                time = newTime
+                photoItem = nil
+                Task {
+                    let frame = await ReelCover.frame(of: videoURL, at: newTime)
+                    // A later position of the slider wins.
+                    if time == newTime, let frame { image = frame }
+                }
+            }
+        )
+    }
+
+    private func save() {
+        guard let image else { return }
+        do {
+            onSelect(try ReelCover(image: image, time: time))
+            dismiss()
+        } catch {
+            errorMessage = "Couldn't save the cover."
         }
     }
 }
@@ -654,6 +893,7 @@ struct NewEventView: View {
     @State private var selectedUploadProviderID = ""
     @State private var newEvent = ""
     @State private var pictureTitle = ""
+    @State private var reelTitle = ""
     @State private var contentWarning: ComposerContentWarning = .none
 
     private var includeSensitiveContent: Bool { contentWarning.isSensitive }
@@ -662,18 +902,26 @@ struct NewEventView: View {
     @State private var isImportingAttachments = false
     @State private var isPhotoPickerPresented = false
     @State private var isPicturePickerPresented = false
+    @State private var isReelPickerPresented = false
     @State private var isFileImporterPresented = false
     @State private var isVoiceFileImporterPresented = false
     @State private var photoPickerItems: [PhotosPickerItem] = []
     @State private var picturePickerItems: [PhotosPickerItem] = []
+    @State private var reelPickerItem: PhotosPickerItem?
     @State private var attachments: [ComposerAttachment] = []
     @State private var pictureAttachments: [ComposerAttachment] = []
+    @State private var reelAttachments: [ComposerAttachment] = []
+    @State private var reelCover: ReelCover?
+    @State private var isReelCoverPickerPresented = false
+    @State private var isReelPlayerPresented = false
     @State private var voiceAttachment: ComposerAttachment?
     @State private var voicePreviewWaveform: VoiceMessageWaveform?
     @StateObject private var voiceRecorder = VoiceMessageRecorder()
     @State private var isPreparingVoiceRecording = false
     @State private var voiceStartTask: Task<Void, Never>?
     @State private var postingStatus: String?
+    @State private var presentedArticle: ArticleComposerModel?
+    private let articleWorkspace: ArticleComposerModel?
     @State private var composerAlert: ComposerAlert?
     @State private var composerSelection = NSRange(location: 0, length: 0)
     @State private var activeMentionQuery: ComposerMentionQuery?
@@ -695,9 +943,10 @@ struct NewEventView: View {
     @EnvironmentObject private var contentSafety: ContentSafetyStore
     @Query(sort: \RUserProfile.createdAt, order: .reverse) private var userProfiles: [RUserProfile]
 
-    init(quoteContext: QuoteComposerContext? = nil, focusesOnOpen: Bool = false) {
+    init(quoteContext: QuoteComposerContext? = nil, focusesOnOpen: Bool = false, articleWorkspace: ArticleComposerModel? = nil) {
         self.quoteContext = quoteContext
         self.focusesOnOpen = focusesOnOpen
+        self.articleWorkspace = articleWorkspace
     }
 
     var body: some View {
@@ -734,6 +983,15 @@ struct NewEventView: View {
                     ToolbarItem(placement: .principal) { formatMenu }
                 }
             }
+            // Full screen: an article needs the width this sheet does not have.
+            .fullScreenCover(isPresented: Binding(
+                get: { presentedArticle != nil },
+                set: { if !$0 { presentedArticle = nil } }
+            )) {
+                if let presentedArticle {
+                    NavigationStack { ArticleComposerView(model: presentedArticle) }
+                }
+            }
         }
         .sheet(isPresented: $isPostingRelaysPresented) {
             PostingOn(addresses: availablePostingRelays, selectedOptions: postingRelayBinding)
@@ -752,6 +1010,25 @@ struct NewEventView: View {
             matching: .images,
             preferredItemEncoding: .current
         )
+        .photosPicker(
+            isPresented: $isReelPickerPresented,
+            selection: $reelPickerItem,
+            matching: .videos,
+            preferredItemEncoding: .current
+        )
+        .sheet(isPresented: $isReelPlayerPresented) {
+            if let video = reelAttachments.first {
+                ReelPlayerSheet(videoURL: video.sourceURL)
+            }
+        }
+        .sheet(isPresented: $isReelCoverPickerPresented) {
+            if let video = reelAttachments.first {
+                ReelCoverPicker(videoURL: video.sourceURL, cover: reelCover) { cover in
+                    removeReelCover()
+                    reelCover = cover
+                }
+            }
+        }
         .fileImporter(
             isPresented: $isFileImporterPresented,
             allowedContentTypes: [.data, .audio],
@@ -774,6 +1051,12 @@ struct NewEventView: View {
             guard !items.isEmpty else { return }
             Task {
                 await importPhotoPickerItems(items, target: .picture)
+            }
+        }
+        .onChange(of: reelPickerItem) { _, item in
+            guard let item else { return }
+            Task {
+                await importPhotoPickerItems([item], target: .reel)
             }
         }
         .onChange(of: activeMentionQuery) { _, _ in
@@ -821,6 +1104,9 @@ struct NewEventView: View {
         case .picture:
             return !pictureAttachments.isEmpty
                 && pictureAttachments.allSatisfy { $0.kind == .image }
+        case .reel:
+            return !reelTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && reelAttachments.first?.kind == .video
         case .voice:
             return voiceAttachment != nil && !isVoiceInteractionActive
         case .poll:
@@ -874,6 +1160,14 @@ struct NewEventView: View {
                     Label(format.title, systemImage: format.systemImage).tag(format)
                 }
             }
+            if keyManager.canSignWithSelectedIdentity {
+                Button("Article", systemImage: "doc.richtext") {
+                    if let owner = keyManager.selectedPublicKeyHex {
+                        presentedArticle = articleWorkspace?.owner == owner
+                            ? articleWorkspace : ArticleComposerModel.workspace(owner: owner)
+                    }
+                }
+            }
         } label: {
             MenuTitle(title: format.title, titles: ComposerFormat.allCases.map(\.title))
         }
@@ -884,7 +1178,16 @@ struct NewEventView: View {
         .disabled(isPosting || isImportingAttachments || isVoiceInteractionActive)
     }
 
+    @ViewBuilder
     private var composerHeader: some View {
+        if format == .reel {
+            reelComposer
+        } else {
+            postComposer
+        }
+    }
+
+    private var postComposer: some View {
         HStack(alignment: .top, spacing: avatarSpacing) {
             AvatarView(publicKey: composerPublicKey, url: composerAvatarURL, size: avatarSize)
             VStack(alignment: .leading, spacing: 12) {
@@ -913,6 +1216,9 @@ struct NewEventView: View {
                         )
                     }
                     pictureControls
+                case .reel:
+                    // Laid out by `reelComposer`, at the full width.
+                    EmptyView()
                 case .voice:
                     voiceComposerContent
                 case .poll:
@@ -1073,7 +1379,7 @@ struct NewEventView: View {
             }
 
             ComposerMentionPreviewList(publicKeys: detectedMentionPublicKeys, profile: profile)
-            if format == .note || format == .picture {
+            if format == .note || format == .picture || format == .reel {
                 ComposerQuotedReferenceList(content: newEvent)
             }
             if let quoteContext {
@@ -1090,7 +1396,7 @@ struct NewEventView: View {
         switch format {
         case .poll:
             return "Ask a question"
-        case .picture:
+        case .picture, .reel:
             return "Add a caption"
         case .note, .voice:
             return quoteContext == nil ? "What's up?" : "Add a comment"
@@ -1176,6 +1482,68 @@ struct NewEventView: View {
         }
         .buttonStyle(.borderless)
         .disabled(isPosting || isImportingAttachments)
+    }
+
+    /// A Reel leads with its video, so it takes the full width under the
+    /// author instead of the column beside the avatar.
+    private var reelComposer: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: avatarSpacing) {
+                AvatarView(publicKey: composerPublicKey, url: composerAvatarURL, size: avatarSize)
+                composerIdentity
+            }
+
+            VStack(spacing: 4) {
+                ReelPreview(
+                    cover: reelCover?.image,
+                    hasVideo: !reelAttachments.isEmpty,
+                    includesCaptureLocation: reelCaptureLocation,
+                    onAdd: { isReelPickerPresented = true },
+                    onPlay: { isReelPlayerPresented = true },
+                    onEditCover: { isReelCoverPickerPresented = true },
+                    onRemove: removeReelAttachment
+                )
+                if !reelAttachments.isEmpty {
+                    Button("Replace Video") { isReelPickerPresented = true }
+                        .font(.subheadline.weight(.medium))
+                        .frame(minHeight: 44)
+                        .buttonStyle(.borderless)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .disabled(isPosting || isImportingAttachments)
+
+            TextField("Title", text: $reelTitle)
+                .font(.headline)
+                .textFieldStyle(.plain)
+            composerEditor
+
+            if !fileCloudProviders.enabledProviders.isEmpty {
+                Divider()
+                HStack {
+                    Label("Media Server", systemImage: "externaldrive")
+                        .font(.subheadline)
+                    Spacer()
+                    uploadServicePicker(
+                        providers: fileCloudProviders.enabledProviders,
+                        selectionTitle: selectedUploadProvider?.title
+                    )
+                }
+                .disabled(isPosting || isImportingAttachments)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var reelCaptureLocation: Binding<Bool> {
+        Binding(
+            get: { reelAttachments.first?.includesCaptureLocation ?? false },
+            set: { includes in
+                guard !reelAttachments.isEmpty else { return }
+                reelAttachments[0].includesCaptureLocation = includes
+                reelAttachments[0].uploadResult = nil
+            }
+        )
     }
 
     @ViewBuilder
@@ -1626,6 +1994,49 @@ struct NewEventView: View {
                         parseProfileMentions: false
                     )
                     : nil
+            case .reel:
+                let uploadedVideos = try await uploadAttachments(
+                    reelAttachments,
+                    provider: selectedUploadProvider,
+                    privateKeyHex: privateKeyHex,
+                    attemptID: attemptID
+                ) { index, uploaded in
+                    if reelAttachments.indices.contains(index) {
+                        reelAttachments[index].uploadResult = uploaded
+                    }
+                }
+                var coverURL: URL?
+                if let cover = reelCover {
+                    coverURL = try await uploadAttachments(
+                        [cover.attachment],
+                        provider: selectedUploadProvider,
+                        privateKeyHex: privateKeyHex,
+                        attemptID: attemptID
+                    ) { _, uploaded in
+                        reelCover?.attachment.uploadResult = uploaded
+                    }.first?.url
+                }
+                guard let video = uploadedVideos.first,
+                      let reelDraft = NIP71.shortVideo(
+                        title: reelTitle, description: newEvent, upload: video, coverURL: coverURL,
+                        isSensitive: includeSensitiveContent, sensitiveReason: sensitiveContentReason
+                      )
+                else {
+                    isPosting = false
+                    postingStatus = nil
+                    presentComposerAlert(title: "Couldn't Post", message: "A Reel needs a title and a playable video.")
+                    return
+                }
+                pendingContent = reelDraft.content
+                mediaMetadata = [video.metadataTags]
+                draft = reelDraft
+                fallbackDraft = reelDraft.nips.contains(.nip27)
+                    ? NIP71.shortVideo(
+                        title: reelTitle, description: newEvent, upload: video, coverURL: coverURL,
+                        isSensitive: includeSensitiveContent, sensitiveReason: sensitiveContentReason,
+                        parseProfileMentions: false
+                    )
+                    : nil
             case .voice:
                 guard let attachment = voiceAttachment else {
                     isPosting = false
@@ -1811,6 +2222,7 @@ struct NewEventView: View {
         cleanupAllMedia()
         newEvent = ""
         pictureTitle = ""
+        reelTitle = ""
         contentWarning = .none
         dismiss()
     }
@@ -1952,6 +2364,12 @@ struct NewEventView: View {
     private enum PhotoImportTarget {
         case note
         case picture
+        case reel
+
+        func accepts(_ type: UTType) -> Bool {
+            if type.conforms(to: .image) { return self != .reel }
+            return self != .picture && (type.conforms(to: .movie) || type.conforms(to: .video))
+        }
     }
 
     @MainActor
@@ -1963,6 +2381,7 @@ struct NewEventView: View {
             switch target {
             case .note: photoPickerItems = []
             case .picture: picturePickerItems = []
+            case .reel: reelPickerItem = nil
             }
         }
 
@@ -1975,9 +2394,7 @@ struct NewEventView: View {
                     throw ComposerAttachmentError.couldNotPrepare("Attachment")
                 }
                 importedURL = transferredFile.url
-                let suggestedType = item.supportedContentTypes.first {
-                    $0.conforms(to: .image) || (target == .note && ($0.conforms(to: .movie) || $0.conforms(to: .video)))
-                }
+                let suggestedType = item.supportedContentTypes.first(where: target.accepts)
                 let attachment = try await Task.detached(priority: .userInitiated) {
                     try ComposerAttachment(
                         sourceURL: transferredFile.url,
@@ -1989,6 +2406,16 @@ struct NewEventView: View {
                     try addAttachment(attachment)
                 case .picture:
                     try addPictureAttachment(attachment)
+                case .reel:
+                    guard attachment.kind == .video else {
+                        throw ComposerAttachmentError.incompatibleSelection
+                    }
+                    removeReelAttachment()
+                    reelAttachments = [attachment]
+                    // The first frame is the cover until another is chosen.
+                    if let frame = await ReelCover.frame(of: attachment.sourceURL, at: 0) {
+                        reelCover = try ReelCover(image: frame, time: 0)
+                    }
                 }
                 MediaUploadDebug.log(
                     "COMPOSER",
@@ -2111,6 +2538,21 @@ struct NewEventView: View {
         )
     }
 
+    private func removeReelAttachment() {
+        if let attachment = reelAttachments.first {
+            ComposerAttachmentFileStore.remove(attachment.sourceURL)
+        }
+        reelAttachments.removeAll()
+        removeReelCover()
+    }
+
+    private func removeReelCover() {
+        if let reelCover {
+            ComposerAttachmentFileStore.remove(reelCover.attachment.sourceURL)
+        }
+        reelCover = nil
+    }
+
     @MainActor
     private func startVoiceRecording() {
         guard !isVoiceInteractionActive, !isPosting, !isImportingAttachments else { return }
@@ -2188,6 +2630,7 @@ struct NewEventView: View {
         attachments.removeAll(keepingCapacity: false)
         pictureAttachments.forEach { ComposerAttachmentFileStore.remove($0.sourceURL) }
         pictureAttachments.removeAll(keepingCapacity: false)
+        removeReelAttachment()
         removeVoiceAttachment()
     }
 

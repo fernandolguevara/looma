@@ -357,12 +357,23 @@ struct SoundCloudEmbed: Hashable, Sendable {
 struct SoundCloudEventPlayer: View {
   let embed: SoundCloudEmbed
 
+  @EnvironmentObject private var coordinator: Coordinator
+  @State private var approvedPlayerURL: URL?
+
   var body: some View {
-    SoundCloudPlayer(embed: embed)
-      .frame(maxWidth: .infinity)
-      .frame(height: embed.displayHeight)
-      .accessibilityLabel("SoundCloud")
-      .accessibilityHint("Plays this track")
+    if coordinator.selectedAttachmentLoadingMode == .automatically || approvedPlayerURL == embed.playerURL {
+      SoundCloudPlayer(embed: embed)
+        .frame(maxWidth: .infinity)
+        .frame(height: embed.displayHeight)
+        .accessibilityLabel("SoundCloud")
+        .accessibilityHint("Plays this track")
+    } else {
+      Button("Load SoundCloud", systemImage: "play.circle") {
+        approvedPlayerURL = embed.playerURL
+      }
+      .buttonStyle(.inlineAction)
+      .frame(minHeight: 44)
+    }
   }
 }
 

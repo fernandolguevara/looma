@@ -282,6 +282,7 @@ struct BubblesView: View {
     let appContentSafety = contentSafety
     let appMediaPresenter = mediaPresenter
     let appNostrData = nostrData
+    let appKeyManager = keyManager
     let openAttachment: (URL) -> Void = { previewedAttachmentURL = $0 }
 
     ChatTranscriptView(
@@ -303,6 +304,7 @@ struct BubblesView: View {
         .environmentObject(appContentSafety)
         .environmentObject(appMediaPresenter)
         .environmentObject(appNostrData)
+        .environmentObject(appKeyManager)
         .environment(\.openChatAttachment, openAttachment)
         .tint(accentColor)
         .accentColor(accentColor)
@@ -376,7 +378,8 @@ private struct ChatTranscriptRow: Identifiable, Equatable {
   var id: String { row.id }
 
   static func == (lhs: ChatTranscriptRow, rhs: ChatTranscriptRow) -> Bool {
-    lhs.row == rhs.row && lhs.peerAvatarURL == rhs.peerAvatarURL
+    lhs.row == rhs.row && lhs.text.attributedContent == rhs.text.attributedContent
+      && lhs.peerAvatarURL == rhs.peerAvatarURL
   }
 }
 
@@ -468,10 +471,9 @@ private struct ChatBubbleRowView: View {
 /// attributed string is too costly to repeat on every render of a visible row.
 struct ChatMessageText {
   let attributedContent: AttributedString
-  let hasVisibleText: Bool
-  let eventReference: NostrEventReference?
-  let isOnlyEventLink: Bool
-  let linkPreview: LinkPreviewDescriptor?
+  let presentation: EventPresentationModel
+
+  var hasVisibleText: Bool { !attributedContent.characters.isEmpty }
 }
 
 final class ChatMessageTextCache: @unchecked Sendable {
@@ -534,12 +536,7 @@ final class ChatMessageTextCache: @unchecked Sendable {
 
     return ChatMessageText(
       attributedContent: attributedContent,
-      hasVisibleText: !String(attributedContent.characters)
-        .trimmingCharacters(in: .whitespacesAndNewlines)
-        .isEmpty,
-      eventReference: NostrEventLinks.firstReference(in: message.content),
-      isOnlyEventLink: NostrEventLinks.isOnlyEventLink(message.content),
-      linkPreview: presentation.linkPreview
+      presentation: presentation
     )
   }
 }
@@ -554,6 +551,7 @@ private struct ChatBubble: View {
   let onNostrProfileLinkTap: (String) -> Void
   let onShowInfo: () -> Void
 
+  @EnvironmentObject private var coordinator: Coordinator
   @State private var attachmentDisplaysVisualMedia = false
 
   var body: some View {
@@ -565,7 +563,7 @@ private struct ChatBubble: View {
       }
     }
     .frame(maxWidth: 280, alignment: isFromCurrentUser ? .trailing : .leading)
-    .accessibilityElement(children: text.eventReference == nil ? .combine : .contain)
+    .accessibilityElement(children: text.presentation.referenceEmbeds.isEmpty ? .combine : .contain)
     .onPreferenceChange(ChatAttachmentDisplaysVisualMediaKey.self) { isDisplayed in
       guard attachmentDisplaysVisualMedia != isDisplayed else { return }
       attachmentDisplaysVisualMedia = isDisplayed
@@ -594,20 +592,10 @@ private struct ChatBubble: View {
           })
       }
 
-      if let reference = text.eventReference {
-        EventReferencePreview(
-          reference: reference,
-          sourceEventID: message.id,
-          missingTitle: "Shared post not found.",
-          unavailableTitle: "Shared post unavailable.",
-          loadingTitle: "Loading shared post",
-          accessibilityNoun: "shared post"
-        )
-        .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 8))
-      }
+      EventEmbeddedReferences(presentation: text.presentation, sourceEventID: message.id, style: .message)
 
-      if text.eventReference == nil,
-        let linkPreview = text.linkPreview
+      if coordinator.selectedAttachmentLoadingMode == .automatically,
+        let linkPreview = text.presentation.linkPreview
       {
         LinkPreviewCard(descriptor: linkPreview)
       }
@@ -751,10 +739,6 @@ private struct ChatBubble: View {
 
   private var shouldShowMessageText: Bool {
     if message.attachment != nil || message.localAttachment != nil {
-      return false
-    }
-
-    if text.eventReference != nil && text.isOnlyEventLink {
       return false
     }
 
@@ -1465,7 +1449,7 @@ private struct ChatAttachmentImage: View {
           .fill(Color(.tertiarySystemFill))
       }
     }
-    .aspectRatio(pixelSize.width / pixelSize.height, contentMode: .fit)
+    .mediaShape(pixelSize.width / pixelSize.height)
     .frame(
       maxWidth: min(
         ChatAttachmentImageStore.maximumDisplayWidth,
@@ -1692,7 +1676,7 @@ private struct ChatVideoPlayer: View {
 
   var body: some View {
     posterView
-      .aspectRatio(aspectRatio, contentMode: .fit)
+      .mediaShape(aspectRatio)
       .frame(maxWidth: EventMediaLayout.maximumWidth(aspectRatio: aspectRatio))
       .task(id: url) {
         if let derived = await ChatMediaDerivativeStore.shared.poster(
@@ -1781,7 +1765,7 @@ struct VoiceMessagePlayer: View {
         Group {
           if playback.isLoading {
             ProgressView()
-              .tint(controlColor)
+              .tint(.primary)
           } else {
             Image(systemName: playButtonSymbol)
               .font(.system(size: 20, weight: .semibold))
@@ -1791,8 +1775,7 @@ struct VoiceMessagePlayer: View {
         .contentShape(Circle())
       }
       .buttonStyle(.plain)
-      // Retry keeps the theme color; only an unplayable format is grayed out.
-      .foregroundStyle(playback.failure?.canRetry == false ? Color.secondary : controlColor)
+      .foregroundStyle(playback.failure?.canRetry == false ? Color.secondary : Color.primary)
       .disabled(playback.failure?.canRetry == false)
       .accessibilityLabel(playButtonAccessibilityLabel)
       .alignmentGuide(.voiceWaveformCenter) { $0[VerticalAlignment.center] }
@@ -1956,32 +1939,52 @@ private struct VoiceMessageWaveformView: View {
   let onSeek: (Double) -> Void
 
   var body: some View {
-    GeometryReader { proxy in
+    GeometryReader { _ in
+      let playedProgress = min(max(progress, 0), 1)
+      let knobDiameter: CGFloat = 11
+      let knobRadius = knobDiameter / 2
+
       Canvas { context, size in
         let spacing: CGFloat = 2
+        let trackWidth = max(0, size.width - knobDiameter)
         let count = max(samples.count, 1)
-        let availableWidth = max(0, size.width - (CGFloat(count - 1) * spacing))
+        let availableWidth = max(0, trackWidth - (CGFloat(count - 1) * spacing))
         let barWidth = max(1.5, availableWidth / CGFloat(count))
-        let playedProgress = min(max(progress, 0), 1)
+        let playheadX = knobRadius + playedProgress * trackWidth
 
+        var waveformPath = Path()
         for (index, sample) in samples.enumerated() {
           let amplitude = min(max(CGFloat(sample), 0.12), 1)
           let barHeight = max(3, size.height * amplitude)
-          let x = CGFloat(index) * (barWidth + spacing)
+          let x = knobRadius + CGFloat(index) * (barWidth + spacing)
           let rect = CGRect(
             x: x,
             y: (size.height - barHeight) / 2,
             width: barWidth,
             height: barHeight
           )
-          let barProgress = CGFloat(index + 1) / CGFloat(count)
-          let barColor = barProgress <= playedProgress ? color : color.opacity(0.32)
-
-          context.fill(
-            Path(roundedRect: rect, cornerRadius: barWidth / 2),
-            with: .color(barColor)
+          waveformPath.addRoundedRect(
+            in: rect,
+            cornerSize: CGSize(width: barWidth / 2, height: barWidth / 2)
           )
         }
+
+        context.fill(waveformPath, with: .color(Color.primary.opacity(0.28)))
+
+        if playedProgress > 0 {
+          context.drawLayer { layerContext in
+            layerContext.clip(to: Path(CGRect(x: 0, y: 0, width: playheadX, height: size.height)))
+            layerContext.fill(waveformPath, with: .color(Color.primary))
+          }
+        }
+
+        let knobRect = CGRect(
+          x: playheadX - knobRadius,
+          y: (size.height - knobDiameter) / 2,
+          width: knobDiameter,
+          height: knobDiameter
+        )
+        context.fill(Path(ellipseIn: knobRect), with: .color(color))
       }
       .contentShape(Rectangle())
       .overlay {
@@ -2024,13 +2027,19 @@ private struct VoiceMessageHorizontalSeekGesture: UIViewRepresentable {
     view.isOpaque = false
     view.isAccessibilityElement = false
 
-    let recognizer = UIPanGestureRecognizer(
+    let pan = UIPanGestureRecognizer(
       target: context.coordinator,
       action: #selector(Coordinator.handlePan(_:))
     )
-    recognizer.delegate = context.coordinator
-    HorizontalPanPolicy.seek.configure(recognizer)
-    view.addGestureRecognizer(recognizer)
+    pan.delegate = context.coordinator
+    HorizontalPanPolicy.seek.configure(pan)
+    view.addGestureRecognizer(pan)
+
+    let tap = UITapGestureRecognizer(
+      target: context.coordinator,
+      action: #selector(Coordinator.handleTap(_:))
+    )
+    view.addGestureRecognizer(tap)
     return view
   }
 
@@ -2065,13 +2074,17 @@ private struct VoiceMessageHorizontalSeekGesture: UIViewRepresentable {
     }
 
     @objc func handlePan(_ recognizer: UIPanGestureRecognizer) {
-      guard recognizer.state == .began || recognizer.state == .changed,
-        let view = recognizer.view,
-        view.bounds.width > 0
-      else {
-        return
-      }
+      guard recognizer.state == .began || recognizer.state == .changed else { return }
+      seek(using: recognizer)
+    }
 
+    @objc func handleTap(_ recognizer: UITapGestureRecognizer) {
+      guard recognizer.state == .ended else { return }
+      seek(using: recognizer)
+    }
+
+    private func seek(using recognizer: UIGestureRecognizer) {
+      guard let view = recognizer.view, view.bounds.width > 0 else { return }
       let location = recognizer.location(in: view)
       onSeek(min(max(location.x / view.bounds.width, 0), 1))
     }

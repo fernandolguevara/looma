@@ -182,6 +182,7 @@ struct NostrWriteEventDraft {
     case nip09 = "NIP-09"
     case nip10 = "NIP-10"
     case nip22 = "NIP-22"
+    case nip23 = "NIP-23"
     case nip24 = "NIP-24"
     case nip27 = "NIP-27"
     case nip92 = "NIP-92"
@@ -191,6 +192,7 @@ struct NostrWriteEventDraft {
     case nip51 = "NIP-51"
     case nip56 = "NIP-56"
     case nip68 = "NIP-68"
+    case nip71 = "NIP-71"
     case nip88 = "NIP-88"
     case nipA0 = "NIP-A0"
   }
@@ -2392,6 +2394,48 @@ enum NIP68 {
   }
 }
 
+enum NIP71 {
+  static func shortVideo(
+    title: String,
+    description: String,
+    upload: FileCloudUploadResult,
+    coverURL: URL? = nil,
+    isSensitive: Bool = false,
+    sensitiveReason: String? = nil,
+    parseProfileMentions: Bool = true
+  ) -> NostrWriteEventDraft? {
+    let title = title.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !title.isEmpty,
+      let scheme = upload.url.scheme?.lowercased(),
+      ["http", "https"].contains(scheme),
+      upload.url.host?.isEmpty == false,
+      let mimeType = upload.metadataTags.first(where: { $0.first == "m" })?.dropFirst().first,
+      mimeType.lowercased().hasPrefix("video/")
+    else { return nil }
+
+    var videoMetadata = [["url", upload.url.absoluteString]]
+      + upload.metadataTags.filter { !$0.isEmpty && $0.first != "url" }
+    if let coverURL {
+      videoMetadata.removeAll { $0.first == "image" }
+      videoMetadata.append(["image", coverURL.absoluteString])
+    }
+    let enriched = NIP01.socialContentTags(
+      content: description.trimmingCharacters(in: .whitespacesAndNewlines),
+      isSensitive: isSensitive,
+      sensitiveReason: sensitiveReason,
+      mediaMetadata: [videoMetadata],
+      parseProfileMentions: parseProfileMentions,
+      baseNIP: .nip71
+    )
+    return NostrWriteEventDraft(
+      kind: .custom(LookupOnlyEventKind.shortVideo),
+      tags: [EventTag(id: "title", otherInformation: title)] + enriched.tags,
+      content: enriched.content,
+      nips: enriched.nips
+    )
+  }
+}
+
 enum NIPA0 {
   /// Converts normalized bars (`0...1`) and duration into NIP-A0 `imeta` fields.
   static func imetaMetadataTags(samples: [Double], duration: TimeInterval) -> [[String]] {
@@ -3297,6 +3341,19 @@ class PostEventContent {
       event: event,
       relayURL: relayUrl,
       completion: { [event] result in
+        Task { @MainActor in
+          // Only the person's saved relays have a health record.
+          guard NostrData.shared.storedRelays.relayItems.contains(where: {
+            RelayHealthLog.key($0.address) == RelayHealthLog.key(relayUrl.absoluteString)
+          }) else { return }
+          var failure: Error?
+          if case .failure(let error) = result {
+            // An expired post is refused here, not by the relay.
+            if error is NIP18.RepostError { return }
+            failure = error
+          }
+          RelayHealthStore.shared.recordPublication(to: relayUrl.absoluteString, error: failure)
+        }
         guard case .success = result, NIP09.supports(kind: event.kind.integerValue) else {
           completion?(result)
           return

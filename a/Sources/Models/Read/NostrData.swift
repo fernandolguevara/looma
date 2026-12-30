@@ -332,6 +332,7 @@ final class HomeLiveEventAdmission {
 enum CachedQuote: Equatable {
   case note(FeedItem)
   case lookupOnly(LookupOnlyEvent)
+  case zap(ReferencedZap)
 }
 
 /// The keys whose followers are being scanned right now. Observed on its
@@ -1087,6 +1088,9 @@ class NostrData: ObservableObject {
   /// reference names no kind and no note is remembered, a lookup-only event.
   @MainActor
   func cachedQuote(for reference: NostrEventReference) -> CachedQuote? {
+    if reference.kind == ZapReceiptParser.kind {
+      return EmbeddedEventLookup.cachedZap(for: reference).map(CachedQuote.zap)
+    }
     if let kind = reference.kind, LookupOnlyEventKind.contains(kind) {
       return EmbeddedEventLookup.cachedLookupOnlyEvent(for: reference).map(CachedQuote.lookupOnly)
     }
@@ -1099,7 +1103,36 @@ class NostrData: ObservableObject {
       return .note(item)
     }
     guard reference.kind == nil else { return nil }
+    if let zap = EmbeddedEventLookup.cachedZap(for: reference) { return .zap(zap) }
     return EmbeddedEventLookup.cachedLookupOnlyEvent(for: reference).map(CachedQuote.lookupOnly)
+  }
+
+  /// Checks a shown receipt against its recipient's Lightning provider. Stores
+  /// nothing: only the relay pipeline records receipts that count as payments.
+  @MainActor
+  func verify(_ zap: ReferencedZap, allowsExternalRelayReads: Bool) async -> ReferencedZap {
+    guard let recipient = zap.contents?.targetPublicKey else { return zap }
+    var checked = zap
+    let eventID = zap.eventID
+    var stored = FetchDescriptor<RZapReceipt>(predicate: #Predicate { $0.eventId == eventID })
+    stored.fetchLimit = 1
+    if (try? ModelContext(modelContainer).fetchCount(stored)) == 1 {
+      checked.verification = .verified
+    } else {
+      var outcome = await zapReceiptValidator.validate(encodedReceipt: zap.encodedReceipt)
+      // The provider is found through the recipient's profile, which may not
+      // be on this device yet.
+      if case .deferred = outcome {
+        await ProfileMetadataHydrator.shared.hydrate(
+          publicKeys: [recipient], nostrData: self,
+          fallsBackToAuthorWriteRelays: allowsExternalRelayReads
+        )
+        outcome = await zapReceiptValidator.validate(encodedReceipt: zap.encodedReceipt)
+      }
+      checked.verification = ZapVerification(outcome)
+    }
+    EmbeddedEventLookup.remember(checked)
+    return checked
   }
 
   /// A note by id: the session cache, the device's event store, then this
@@ -1688,6 +1721,7 @@ class NostrData: ObservableObject {
     private var relayCursors: [FeedCursor] = []
     private var allRelaysExhausted = true
     private var hasUnansweredSources = false
+    private var answeredCoverage = FeedAnsweredCoverage.none
     private var continuation: CheckedContinuation<FeedPage<FeedItem>, Never>?
     private var rememberFeedNotes: (@MainActor @Sendable ([FeedItem]) -> Void)?
 
@@ -1758,6 +1792,7 @@ class NostrData: ObservableObject {
       }
       allRelaysExhausted = allRelaysExhausted && relayPage.exhausted
       hasUnansweredSources = hasUnansweredSources || relayPage.hasUnansweredSources
+      answeredCoverage.merge(relayPage.completedCoverage)
       completedCount += 1
       if countsTowardFastSources {
         settledFastCount += 1
@@ -1783,6 +1818,7 @@ class NostrData: ObservableObject {
       let cursors = shouldComplete ? relayCursors : []
       let exhausted = allRelaysExhausted
       let unanswered = hasUnansweredSources
+      let coverage = answeredCoverage
       lock.unlock()
 
       NostrData.reportFeedProgress(
@@ -1813,8 +1849,9 @@ class NostrData: ObservableObject {
       let page = FeedPage(
         items: pageItems,
         cursor: nextCursor,
-        exhausted: exhausted,
-        hasUnansweredSources: unanswered
+        exhausted: exhausted && coverage == .exhausted,
+        hasUnansweredSources: unanswered,
+        answeredCoverage: coverage
       )
 
       DispatchQueue.main.async {
@@ -1898,6 +1935,7 @@ class NostrData: ObservableObject {
         var relayCursors: [FeedCursor] = []
         var allRelaysExhausted = true
         var hasUnansweredSources = false
+        var answeredCoverage = FeedAnsweredCoverage.none
         let expectedPageCount = relays.count + (usesAuthorOutbox ? 1 : 0)
 
         Self.reportFeedProgress(
@@ -1916,6 +1954,7 @@ class NostrData: ObservableObject {
           }
           allRelaysExhausted = allRelaysExhausted && relayPage.exhausted
           hasUnansweredSources = hasUnansweredSources || relayPage.hasUnansweredSources
+          answeredCoverage.merge(relayPage.completedCoverage)
           completedCount += 1
           if isConfigured { settledConfiguredCount += 1 }
           let configuredSettled = isConfigured && settledConfiguredCount == relays.count
@@ -1953,8 +1992,9 @@ class NostrData: ObservableObject {
           let page = FeedPage(
             items: pageItems,
             cursor: nextCursor,
-            exhausted: allRelaysExhausted,
-            hasUnansweredSources: hasUnansweredSources
+            exhausted: allRelaysExhausted && answeredCoverage == .exhausted,
+            hasUnansweredSources: hasUnansweredSources,
+            answeredCoverage: answeredCoverage
           )
 
           DispatchQueue.main.async {
@@ -2302,6 +2342,7 @@ class NostrData: ObservableObject {
     lastActivityFetch = nil
     NostrRelay.resetIngestionGate()
     RemoteVideoCache.shared.removeAll()
+    Task { @MainActor in RelayHealthStore.shared.reset() }
     notifyHomeLiveSnapshot(homeLiveAdmission.reset(collecting: false))
 
     let context = ModelContext(modelContainer)

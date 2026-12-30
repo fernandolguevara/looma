@@ -1,7 +1,7 @@
 import NostrKit
 import SwiftUI
 
-private struct ModerationResourceView<Value: Decodable, Content: View>: View {
+struct ModerationResourceView<Value: Decodable, Content: View>: View {
   @EnvironmentObject private var keys: KeyManager
   @EnvironmentObject private var moderation: ModerationStore
   let path: String
@@ -66,6 +66,9 @@ struct ModerationView: View {
             Text("All").tag("all")
           }.pickerStyle(.segmented)
           if moderation.role == .owner {
+            NavigationLink(value: AppNavigation.Route.bugReports) {
+              Label("Bug Reports", systemImage: "ladybug")
+            }
             Button("Official Messages", systemImage: "envelope") { showOfficialMessages = true }
             NavigationLink(value: AppNavigation.Route.officialRecommendedRelays) {
               Label("Official Recommended Relays", systemImage: "antenna.radiowaves.left.and.right")

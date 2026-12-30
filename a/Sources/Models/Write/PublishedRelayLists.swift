@@ -1038,7 +1038,8 @@ enum PublishedRelayListHarvester {
   static func harvest(
     publicKey: String,
     relayURLs: [URL],
-    modelContainer: ModelContainer
+    modelContainer: ModelContainer,
+    kinds: [Int] = [PublishedRelayListPolicy.outboxKind, PublishedRelayListPolicy.inboxKind]
   ) async -> PublishedRelayHarvestResult {
     let urls = PublishedRelayListPolicy.uniqueURLs(relayURLs)
     guard !urls.isEmpty else {
@@ -1049,7 +1050,7 @@ enum PublishedRelayListHarvester {
       group in
       for relayURL in urls {
         group.addTask {
-          await fetchRelayLists(from: relayURL, publicKey: publicKey)
+          await fetchRelayLists(from: relayURL, publicKey: publicKey, kinds: kinds)
         }
       }
 
@@ -1076,21 +1077,19 @@ enum PublishedRelayListHarvester {
 
   private static func fetchRelayLists(
     from relayURL: URL,
-    publicKey: String
+    publicKey: String,
+    kinds: [Int]
   ) async -> (didComplete: Bool, events: [PublishedRelayListEvent]) {
     let result = await NostrOneShotQuery.events(
       matching: EventFilter(
         authors: [publicKey],
-        eventKinds: [
-          .custom(PublishedRelayListPolicy.outboxKind),
-          .custom(PublishedRelayListPolicy.inboxKind),
-        ]
+        eventKinds: kinds.map { .custom($0) }
       ),
       from: relayURL,
       timeout: requestTimeout
     )
     let events = result.events
-      .filter { $0.publicKey == publicKey }
+      .filter { $0.publicKey == publicKey && kinds.contains($0.kind.integerValue) }
       .compactMap(PublishedRelayListPolicy.parsedEvent(from:))
     return (result.didComplete || !events.isEmpty, events)
   }
@@ -1104,6 +1103,8 @@ struct NostrOneShotResult {
   /// `"does not accept REQs"`), so asking again gives the same answer. A
   /// write-only relay refuses every read this way.
   var deniesReads = false
+  /// What the relay said when it closed the request.
+  var closedReason: String? = nil
 
   static func deniesReads(closedMessage values: [String]) -> Bool {
     guard values.count > 2 else { return false }
@@ -1123,7 +1124,9 @@ enum NostrOneShotQuery {
   static func events(
     matching filter: EventFilter,
     from relayURL: URL,
-    timeout: TimeInterval
+    timeout: TimeInterval,
+    ingestReceivedEvents: Bool = true,
+    authPrivateKeyHex: String? = nil
   ) async -> NostrOneShotResult {
     let subscription = Subscription(filters: [filter])
     guard let requestMessage = try? ClientMessage.subscribe(subscription).string(),
@@ -1137,7 +1140,9 @@ enum NostrOneShotQuery {
         closeMessage: closeMessage,
         subscriptionID: subscription.id,
         relayURL: relayURL,
-        timeout: timeout
+        timeout: timeout,
+        ingestReceivedEvents: ingestReceivedEvents,
+        authPrivateKeyHex: authPrivateKeyHex
       )
     )
   }
@@ -1149,6 +1154,7 @@ enum NostrOneShotQuery {
     from relayURL: URL,
     timeout: TimeInterval,
     ingestReceivedEvents: Bool = true,
+    authPrivateKeyHex: String? = nil,
     finishWhen: (@Sendable (Event) -> Bool)? = nil
   ) async -> NostrOneShotResult {
     let subscriptionID = UUID().uuidString
@@ -1160,6 +1166,7 @@ enum NostrOneShotQuery {
         relayURL: relayURL,
         timeout: timeout,
         ingestReceivedEvents: ingestReceivedEvents,
+        authPrivateKeyHex: authPrivateKeyHex,
         finishWhen: finishWhen
       )
     )
@@ -1184,6 +1191,7 @@ private final class NostrOneShotRequest: @unchecked Sendable {
   private let relayURL: URL
   private let timeout: TimeInterval
   private let ingestReceivedEvents: Bool
+  private let authPrivateKeyHex: String?
   private let finishWhen: (@Sendable (Event) -> Bool)?
   private let queue = DispatchQueue(label: "nostr.one-shot.\(UUID().uuidString)")
 
@@ -1192,6 +1200,9 @@ private final class NostrOneShotRequest: @unchecked Sendable {
   private var eventsByID: [String: Event] = [:]
   private var finishedOutcome: SourceOutcome?
   private var deniesReads = false
+  private var closedReason: String?
+  private var authEventID: String?
+  private var didAuthenticate = false
 
   init(
     requestMessage: String,
@@ -1200,6 +1211,7 @@ private final class NostrOneShotRequest: @unchecked Sendable {
     relayURL: URL,
     timeout: TimeInterval,
     ingestReceivedEvents: Bool = true,
+    authPrivateKeyHex: String? = nil,
     finishWhen: (@Sendable (Event) -> Bool)? = nil
   ) {
     self.requestMessage = requestMessage
@@ -1208,6 +1220,7 @@ private final class NostrOneShotRequest: @unchecked Sendable {
     self.relayURL = relayURL
     self.timeout = timeout
     self.ingestReceivedEvents = ingestReceivedEvents
+    self.authPrivateKeyHex = authPrivateKeyHex
     self.finishWhen = finishWhen
   }
 
@@ -1229,12 +1242,7 @@ private final class NostrOneShotRequest: @unchecked Sendable {
         self?.handle(socketEvent)
       }
       self.socket = socket
-      socket.send(requestMessage) { [weak self] error in
-        guard error != nil, let self else { return }
-        self.queue.async {
-          self.finish(.failed)
-        }
-      }
+      send(requestMessage)
     }
   }
 
@@ -1250,6 +1258,7 @@ private final class NostrOneShotRequest: @unchecked Sendable {
     case .receiveFailed, .closed, .failed:
       finish(.failed)
     case .frame(.text(let text)):
+      if handleAuthentication(text) { return }
       guard let relayMessage = try? RelayMessage(text: text) else { return }
       switch relayMessage {
       case .event(let eventSubscriptionID, let event):
@@ -1266,9 +1275,12 @@ private final class NostrOneShotRequest: @unchecked Sendable {
         }
       case .other(let values):
         if values.count >= 2, values[1] == subscriptionID, values[0] == "EOSE" {
-          finish(.answered)
+          if authEventID == nil || didAuthenticate { finish(.answered) }
         } else if values.count >= 2, values[1] == subscriptionID, values[0] == "CLOSED" {
+          if authPrivateKeyHex != nil, !didAuthenticate,
+            values.count >= 3, values[2].hasPrefix("auth-required:") { return }
           deniesReads = NostrOneShotResult.deniesReads(closedMessage: values)
+          if values.count >= 3 { closedReason = values[2] }
           finish(.refused)
         }
       case .notice:
@@ -1279,6 +1291,39 @@ private final class NostrOneShotRequest: @unchecked Sendable {
     }
   }
 
+  private func send(_ message: String) {
+    socket?.send(message) { [weak self] error in
+      guard error != nil, let self else { return }
+      self.queue.async { self.finish(.failed) }
+    }
+  }
+
+  private func handleAuthentication(_ text: String) -> Bool {
+    guard let authPrivateKeyHex else { return false }
+    if let challenge = MessagingRelayAuthChallenge(text: text), authEventID == nil {
+      do {
+        let auth = try NostrRelayAuth(
+          challenge: challenge.challenge, relayURL: relayURL, privateKeyHex: authPrivateKeyHex
+        )
+        authEventID = auth.event.id
+        send(try auth.messageString())
+      } catch {
+        finish(.failed)
+      }
+      return true
+    }
+    guard let reply = MessagingRelayOK(text: text), reply.eventId == authEventID else { return false }
+    if reply.accepted {
+      if !didAuthenticate {
+        didAuthenticate = true
+        send(requestMessage)
+      }
+    } else {
+      finish(.refused)
+    }
+    return true
+  }
+
   private func finish(_ outcome: SourceOutcome) {
     guard finishedOutcome == nil else { return }
     finishedOutcome = outcome
@@ -1287,7 +1332,8 @@ private final class NostrOneShotRequest: @unchecked Sendable {
     socket = nil
     continuation?.resume(
       returning: NostrOneShotResult(
-        outcome: outcome, events: Array(eventsByID.values), deniesReads: deniesReads
+        outcome: outcome, events: Array(eventsByID.values), deniesReads: deniesReads,
+        closedReason: closedReason
       )
     )
     continuation = nil
@@ -1566,7 +1612,7 @@ enum AuthorOutboxFeed {
   ) async -> FeedPage<FeedItem> {
     let authors = authors(for: scope, allowsExternalRelayReads: allowsExternalRelayReads)
     guard !authors.isEmpty else {
-      return FeedPage(items: [], cursor: nil, exhausted: true)
+      return FeedPage(items: [], cursor: nil, exhausted: true, answeredCoverage: FeedAnsweredCoverage.none)
     }
 
     var groups = storedRelayGroups(
@@ -1605,7 +1651,7 @@ enum AuthorOutboxFeed {
       return FeedPage(items: [], cursor: nil, exhausted: false, hasUnansweredSources: true)
     }
     guard !groups.isEmpty else {
-      return FeedPage(items: [], cursor: nil, exhausted: true)
+      return FeedPage(items: [], cursor: nil, exhausted: true, answeredCoverage: FeedAnsweredCoverage.none)
     }
 
     let timestamp = until.map(Timestamp.init(date:))
@@ -1672,7 +1718,7 @@ enum AuthorOutboxFeed {
     let cursor = coverage.isPending ? nil : oldestCovered.map { FeedCursor(until: max(0, $0 - 1)) }
     return FeedPage(
       items: pageItems, cursor: cursor, exhausted: !coverage.hasUnanswered && items.isEmpty,
-      hasUnansweredSources: coverage.hasUnanswered
+      hasUnansweredSources: coverage.hasUnanswered, answeredCoverage: coverage.answeredCoverage
     )
   }
 
@@ -1696,11 +1742,15 @@ enum AuthorOutboxFeed {
     private(set) var isPending = false
     /// The oldest item from a relay that finished its answer.
     private(set) var oldestAnswered: Int64?
+    private(set) var answeredCoverage = FeedAnsweredCoverage.none
 
-    mutating func add(_ outcome: SourceOutcome, items: [FeedItem] = [], deniesReads: Bool = false) {
+    mutating func add(
+      _ outcome: SourceOutcome, items: [FeedItem] = [], deniesReads: Bool = false, rawEmpty: Bool = true
+    ) {
       switch outcome {
       case .answered:
         hasAnswer = true
+        answeredCoverage.merge(rawEmpty ? .exhausted : .page)
         let oldest = items.map(\.createdAtTimestamp).min()
         oldestAnswered = [oldestAnswered, oldest].compactMap { $0 }.min()
       case .refused where deniesReads:
@@ -1718,6 +1768,7 @@ enum AuthorOutboxFeed {
       hasDeniedReads = hasDeniedReads || other.hasDeniedReads
       hasFailure = hasFailure || other.hasFailure
       isPending = isPending || other.isPending
+      answeredCoverage.merge(other.answeredCoverage)
       oldestAnswered = [oldestAnswered, other.oldestAnswered].compactMap { $0 }.min()
     }
   }
@@ -1749,7 +1800,7 @@ enum AuthorOutboxFeed {
       let items = result.events
         .filter { expectedAuthors.contains($0.publicKey.lowercased()) }
         .compactMap { FeedItem(networkEvent: $0, includeReplies: includeReplies) }
-      coverage.add(result.outcome, items: items, deniesReads: result.deniesReads)
+      coverage.add(result.outcome, items: items, deniesReads: result.deniesReads, rawEmpty: result.events.isEmpty)
       for item in items { itemsByID[item.id] = item }
     }
     return RelayPageResult(items: Array(itemsByID.values), coverage: coverage)

@@ -930,7 +930,8 @@ final class RMessagingRelayCheckpoint {
   }
 
   static func checkpointID(recipientPublicKey: String, relayURL: String) -> String {
-    "\(recipientPublicKey.lowercased())|\(relayURL)"
+    // Earlier cursors could record a refusal as successful coverage.
+    "eose|\(recipientPublicKey.lowercased())|\(relayURL)"
   }
 }
 
@@ -956,7 +957,7 @@ final class RMessagingHistoryCursor {
   }
 
   static func cursorID(recipientPublicKey: String, relayURL: String) -> String {
-    "\(recipientPublicKey.lowercased())|\(relayURL)"
+    "eose|\(recipientPublicKey.lowercased())|\(relayURL)"
   }
 }
 

@@ -3,6 +3,64 @@
 import SwiftData
 import SwiftUI
 
+/// The lists of the Messages screen. An archived chat shows only under
+/// Archived, also after a new message.
+enum ConversationFilter: String, CaseIterable, Identifiable {
+  case all = "All"
+  case following = "Following"
+  case others = "Others"
+  case archived = "Archived"
+
+  var id: String { rawValue }
+
+  /// Notes to yourself count as followed. Until the follow list is known,
+  /// neither Following nor Others can claim a chat.
+  func includes(
+    _ peerPublicKey: String,
+    ownerPublicKey: String,
+    following: AccountFollowing?,
+    archived: Set<String>
+  ) -> Bool {
+    let isArchived = archived.contains(peerPublicKey)
+    switch self {
+    case .all:
+      return !isArchived
+    case .archived:
+      return isArchived
+    case .following, .others:
+      guard !isArchived, let following, following.isResolved,
+        following.ownerPublicKey == ownerPublicKey
+      else { return false }
+      let isFollowed = peerPublicKey == ownerPublicKey || following.follows(peerPublicKey)
+      return isFollowed == (self == .following)
+    }
+  }
+}
+
+/// The chats each account archived, saved on this device only.
+struct ArchivedConversationStore {
+  var defaults: UserDefaults = .standard
+
+  func peers(for ownerPublicKey: String) -> Set<String> {
+    Set(defaults.stringArray(forKey: key(ownerPublicKey)) ?? [])
+  }
+
+  /// Archives or restores `peers` and returns the account's archive.
+  @discardableResult
+  func setArchived(
+    _ isArchived: Bool, peers changed: Set<String>, for ownerPublicKey: String
+  ) -> Set<String> {
+    let current = peers(for: ownerPublicKey)
+    let updated = isArchived ? current.union(changed) : current.subtracting(changed)
+    defaults.set(updated.sorted(), forKey: key(ownerPublicKey))
+    return updated
+  }
+
+  private func key(_ ownerPublicKey: String) -> String {
+    "messages.archived.\(ownerPublicKey)"
+  }
+}
+
 struct MessagesView: View {
   var onMenuTap: (() -> Void)? = nil
 
@@ -11,22 +69,30 @@ struct MessagesView: View {
   @EnvironmentObject private var messagingInboxCoordinator: MessagingInboxCoordinator
   @EnvironmentObject private var outbox: DirectMessageOutbox
   @EnvironmentObject private var nostrData: NostrData
+  @EnvironmentObject private var navigation: AppNavigation
 
   @State private var searchText = ""
   @State private var showKeyGenerator = false
   @StateObject private var inboxController = MessagingInboxController()
+  @State private var filter = ConversationFilter.all
+  @State private var archivedPeers = Set<String>()
+  @State private var following: AccountFollowing?
+  @State private var editMode = EditMode.inactive
+  @State private var selectedPeers = Set<String>()
 
   var body: some View {
-    List {
+    List(selection: $selectedPeers) {
+      if activePublicKey != nil {
+        filterSection
+      }
+
       if activePublicKey == nil {
-        noKeySection
+        EmptyView()
       } else if inboxController.isLoadingInitial {
         searchingHistorySection
       } else if filteredConversationSummaries.isEmpty {
-        if searchText.isEmpty, messagingInboxCoordinator.isBackfillingHistory(for: activePublicKey) {
+        if isAwaitingFirstChats {
           searchingHistorySection
-        } else {
-          emptyMessagesSection
         }
       } else {
         conversationsSection
@@ -36,23 +102,20 @@ struct MessagesView: View {
       }
     }
     .listStyle(.insetGrouped)
+    .environment(\.editMode, $editMode)
+    .overlay { placeholder }
+    .listSectionSpacing(.compact)
     .searchable(text: $searchText, prompt: "Search messages")
-    .navigationTitle("Messages")
-    .toolbar {
-      if let onMenuTap {
-        ToolbarItem(placement: .topBarLeading) {
-          AccountMenuToolbarButton(action: onMenuTap)
-        }
-        .sharedBackgroundVisibility(.hidden)
-      }
-
-      ToolbarItem(placement: .topBarTrailing) {
-        NavigationLink(value: AppNavigation.Route.newChat) {
-          Image(systemName: "square.and.pencil")
-        }
-        .disabled(activePublicKey == nil)
-        .accessibilityLabel("New Message")
-      }
+    .navigationTitle(isSelecting ? "\(selectedPeers.count) Selected" : "Messages")
+    .toolbar { toolbarContent }
+    // The selection bar takes the tab bar's place.
+    .toolbar(isSelecting ? .hidden : .automatic, for: .tabBar)
+    .observingFollowing(of: activePublicKey, into: $following)
+    .onChange(of: filter) { _, _ in
+      selectedPeers = []
+    }
+    .onChange(of: searchText) { _, _ in
+      selectedPeers = []
     }
     .sheet(isPresented: $showKeyGenerator) {
       NavigationStack {
@@ -61,6 +124,8 @@ struct MessagesView: View {
       }
     }
     .task(id: activePublicKey) {
+      endSelection()
+      archivedPeers = activePublicKey.map(ArchivedConversationStore().peers(for:)) ?? []
       configureInboxController()
       guard let activePublicKey else { return }
       messagingInboxCoordinator.refreshIfNeeded(for: activePublicKey)
@@ -73,6 +138,143 @@ struct MessagesView: View {
     }
   }
 
+  /// Why the list is empty, centered in the screen as the feed's placeholders
+  /// are. Loading keeps its skeleton rows.
+  @ViewBuilder
+  private var placeholder: some View {
+    if activePublicKey == nil {
+      PlaceholderStatusView(
+        message: Text(
+          "Messages need a saved private key so they can be encrypted and opened on this device."),
+        action: PlaceholderAction(title: "Add Key") { showKeyGenerator = true }
+      )
+    } else if inboxController.isLoadingInitial || !filteredConversationSummaries.isEmpty
+      || isAwaitingFirstChats
+    {
+      EmptyView()
+    } else if !conversationSummaries.isEmpty || filter != .all {
+      PlaceholderStatusView(message: Text(filteredEmptyMessage))
+    } else {
+      PlaceholderStatusView(
+        message: Text(
+          "Start a private conversation from a profile. Earlier messages appear here as they are found on your relays."
+        ),
+        action: PlaceholderAction(title: "New Message") { navigation.push(.newChat) }
+      )
+    }
+  }
+
+  private var filteredEmptyMessage: String {
+    if !searchText.isEmpty { return "No chats match your search." }
+    switch filter {
+    case .all: return "All your chats are archived."
+    case .following, .others:
+      if following?.isResolved != true { return "Loading who you follow…" }
+      return filter == .following
+        ? "No chats with people you follow." : "No chats with people you don’t follow."
+    case .archived: return "No archived chats."
+    }
+  }
+
+  private var isSelecting: Bool { editMode.isEditing }
+
+  /// Nothing stored yet and the relays' history is still being read.
+  private var isAwaitingFirstChats: Bool {
+    searchText.isEmpty && conversationSummaries.isEmpty
+      && messagingInboxCoordinator.isBackfillingHistory(for: activePublicKey)
+  }
+
+  /// The filters lead the list and scroll with it, so the large title above
+  /// them stays the system's.
+  private var filterSection: some View {
+    Section {
+      filterPills
+        .listRowInsets(EdgeInsets())
+        .listRowBackground(Color.clear)
+        .selectionDisabled()
+    }
+  }
+
+  private var filterPills: some View {
+    ScrollView(.horizontal) {
+      HStack(spacing: 8) {
+        ForEach(ConversationFilter.allCases) { option in
+          FilterPill(title: option.rawValue, isSelected: option == filter) {
+            filter = option
+          }
+        }
+      }
+    }
+    .scrollIndicators(.hidden)
+  }
+
+  @ToolbarContentBuilder
+  private var toolbarContent: some ToolbarContent {
+    if isSelecting {
+      ToolbarItem(placement: .topBarLeading) {
+        Button("Done", systemImage: "checkmark", action: endSelection)
+      }
+
+      ToolbarItem(placement: .bottomBar) {
+        Button(filter == .archived ? "Unarchive" : "Archive") {
+          setArchived(filter != .archived, peers: selectedPeers)
+          endSelection()
+        }
+        .disabled(selectedPeers.isEmpty)
+      }
+    } else {
+      if let onMenuTap {
+        ToolbarItem(placement: .topBarLeading) {
+          AccountMenuToolbarButton(action: onMenuTap)
+        }
+        .sharedBackgroundVisibility(.hidden)
+      }
+
+      ToolbarItem(placement: .topBarTrailing) {
+        Menu {
+          Button("Select Chats", systemImage: "checkmark.circle") {
+            withAnimation { editMode = .active }
+          }
+          .disabled(filteredConversationSummaries.isEmpty)
+        } label: {
+          Image(systemName: "ellipsis")
+        }
+        .accessibilityLabel("More")
+      }
+
+      ToolbarItem(placement: .topBarTrailing) {
+        NavigationLink(value: AppNavigation.Route.newChat) {
+          Image(systemName: "square.and.pencil")
+        }
+        .disabled(activePublicKey == nil)
+        .accessibilityLabel("New Message")
+      }
+    }
+  }
+
+  private func endSelection() {
+    withAnimation { editMode = .inactive }
+    selectedPeers = []
+  }
+
+  private func setArchived(_ isArchived: Bool, peers: Set<String>) {
+    guard let activePublicKey else { return }
+    withAnimation {
+      archivedPeers = ArchivedConversationStore().setArchived(
+        isArchived, peers: peers, for: activePublicKey)
+    }
+  }
+
+  private func archiveButton(for peerPublicKey: String) -> some View {
+    let isArchived = archivedPeers.contains(peerPublicKey)
+    return Button(
+      isArchived ? "Unarchive" : "Archive",
+      systemImage: isArchived ? "tray.and.arrow.up" : "archivebox"
+    ) {
+      setArchived(!isArchived, peers: [peerPublicKey])
+    }
+  }
+
   private var activePublicKey: String? {
     guard let privateKeyHex = keyManager.selectedPrivateKeyHex else { return nil }
     return privkey_to_pubkey(privkey: privateKeyHex)
@@ -80,9 +282,15 @@ struct MessagesView: View {
 
   private var filteredConversationSummaries: [DirectConversationItem] {
     let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    guard !query.isEmpty else { return conversationSummaries }
+    guard let activePublicKey else { return [] }
+    let listed = conversationSummaries.filter {
+      filter.includes(
+        $0.peerPublicKey, ownerPublicKey: activePublicKey, following: following,
+        archived: archivedPeers)
+    }
+    guard !query.isEmpty else { return listed }
 
-    return conversationSummaries.filter { summary in
+    return listed.filter { summary in
       let profile = inboxController.profile(for: summary.peerPublicKey)
       let displayName = MessagingProfileText.displayName(for: profile, publicKey: summary.peerPublicKey)
       let npub = bech32_pubkey(summary.peerPublicKey) ?? summary.peerPublicKey
@@ -98,62 +306,6 @@ struct MessagesView: View {
     return inboxController.visibleConversations.filter {
       !contentSafety.isBlocked($0.peerPublicKey)
     }
-  }
-
-  private var noKeySection: some View {
-    Section {
-      VStack(spacing: 14) {
-        Image(systemName: "key")
-          .font(.system(size: 36, weight: .regular))
-          .foregroundColor(.secondary)
-
-        Text("Add a Key")
-          .font(.title3.weight(.semibold))
-
-        Text("Messages need a saved private key so they can be encrypted and opened on this device.")
-          .font(.subheadline)
-          .foregroundColor(.secondary)
-          .multilineTextAlignment(.center)
-          .frame(maxWidth: 300)
-
-        Button("Add Key") {
-          showKeyGenerator = true
-        }
-        .buttonStyle(.inlineAction)
-        .padding(.top, 4)
-      }
-      .frame(maxWidth: .infinity)
-      .padding(.vertical, 34)
-    }
-    .listRowBackground(Color.clear)
-  }
-
-  private var emptyMessagesSection: some View {
-    Section {
-      VStack(spacing: 14) {
-        Image(systemName: "lock.shield")
-          .font(.system(size: 36, weight: .regular))
-          .foregroundColor(.secondary)
-
-        Text("No Messages")
-          .font(.title3.weight(.semibold))
-
-        Text("Start a private conversation from a profile. Earlier messages appear here as they are found on your relays.")
-          .font(.subheadline)
-          .foregroundColor(.secondary)
-          .multilineTextAlignment(.center)
-          .frame(maxWidth: 300)
-
-        NavigationLink(value: AppNavigation.Route.newChat) {
-          Text("New Message")
-        }
-        .buttonStyle(.inlineAction)
-        .padding(.top, 4)
-      }
-      .frame(maxWidth: .infinity)
-      .padding(.vertical, 34)
-    }
-    .listRowBackground(Color.clear)
   }
 
   private var searchingHistorySection: some View {
@@ -197,6 +349,12 @@ struct MessagesView: View {
           )
         }
         .accessibilityHint("Opens the conversation")
+        .swipeActions(edge: .trailing) {
+          archiveButton(for: summary.peerPublicKey)
+        }
+        .contextMenu {
+          archiveButton(for: summary.peerPublicKey)
+        }
       }
     }
   }
@@ -393,6 +551,7 @@ struct MessagesView_Previews: PreviewProvider {
         .environmentObject(KeyManager())
         .environmentObject(safety)
         .environmentObject(NostrData.shared)
+        .environmentObject(AppNavigation())
         .environmentObject(
           MessagingInboxCoordinator(modelContainer: NostrData.shared.modelContainer)
         )

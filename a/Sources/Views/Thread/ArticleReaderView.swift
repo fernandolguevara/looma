@@ -178,12 +178,19 @@ struct ArticleDocumentView: View {
   let allowsExternalRelayReads: Bool
   let onOpenAuthor: () -> Void
   let onOpenComments: () -> Void
+  var isPreview = false
+  var localCover: UIImage?
 
   private static let readingWidth: CGFloat = 680
 
   var body: some View {
     VStack(alignment: .leading, spacing: 20) {
-      if let imageURL = document.imageURL {
+      if let localCover {
+        Image(uiImage: localCover)
+          .resizable()
+          .scaledToFit()
+          .accessibilityLabel(document.title)
+      } else if let imageURL = document.imageURL {
         ArticleImageView(url: imageURL, alt: document.title, loadsImage: loadsImages)
       }
 
@@ -202,7 +209,7 @@ struct ArticleDocumentView: View {
         }
       }
 
-      byline
+      if !isPreview { byline }
 
       Divider()
 
@@ -210,15 +217,16 @@ struct ArticleDocumentView: View {
         ArticleBlockView(block: block, loadsImages: loadsImages)
       }
 
-      Divider().padding(.top, 8)
-
-      Button(action: onOpenComments) {
-        Label("Comments", systemImage: "bubble.left")
-          .font(.headline)
-          .frame(maxWidth: .infinity)
+      if !isPreview {
+        Divider().padding(.top, 8)
+        Button(action: onOpenComments) {
+          Label("Comments", systemImage: "bubble.left")
+            .font(.headline)
+            .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.large)
       }
-      .buttonStyle(.bordered)
-      .controlSize(.large)
     }
     .frame(maxWidth: Self.readingWidth, alignment: .leading)
     .padding(.horizontal, 20)
@@ -307,7 +315,14 @@ private struct ArticleBlockView: View {
       .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
     case .image(let url, let alt):
-      ArticleImageView(url: url, alt: alt, loadsImage: loadsImages)
+      if url.isFileURL, let image = UIImage(contentsOfFile: url.path) {
+        Image(uiImage: image)
+          .resizable()
+          .scaledToFit()
+          .accessibilityLabel(alt)
+      } else {
+        ArticleImageView(url: url, alt: alt, loadsImage: loadsImages)
+      }
 
     case .rule:
       Divider()
@@ -338,7 +353,7 @@ enum ArticleInline {
 
 /// A picture of the article. It loads only when attachment loading is
 /// automatic; otherwise the reader chooses to load each one.
-private struct ArticleImageView: View {
+struct ArticleImageView: View {
   let url: URL
   let alt: String
   let loadsImage: Bool

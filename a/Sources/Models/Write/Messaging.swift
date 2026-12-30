@@ -1155,7 +1155,7 @@ struct NostrMessagingTransport: MessagingTransport {
     }
 
     for target in targets {
-      publish(
+      NostrAuthenticatedPublisher.publish(
         target.route.envelope.event,
         to: target.relayURL,
         authPrivateKeyHex: authPrivateKeyHex
@@ -1205,6 +1205,9 @@ struct NostrMessagingTransport: MessagingTransport {
     return error.localizedDescription
   }
 
+}
+
+enum NostrAuthenticatedPublisher {
   private static func relayAlreadyHasEvent(_ message: String) -> Bool {
     let normalized = message.lowercased()
     return normalized.contains("duplicate")
@@ -1212,7 +1215,7 @@ struct NostrMessagingTransport: MessagingTransport {
       || normalized.contains("have this event")
   }
 
-  private func publish(
+  static func publish(
     _ event: Event,
     to relayURL: URL,
     authPrivateKeyHex: String?,
@@ -2059,16 +2062,30 @@ enum MessagingHistoryCursorPolicy {
   /// Only an empty page closed by EOSE proves a relay holds nothing older: relays
   /// silently cap `limit` below what was requested, so a short page is not an end.
   static func outcome(pageTimestamps: [Int], completedByEOSE: Bool) -> PageOutcome {
+    guard completedByEOSE else { return .unchanged }
     if let oldestTimestamp = pageTimestamps.min() {
       return .advanced(until: oldestTimestamp - 1)
     }
-    return completedByEOSE ? .reachedHistoryStart : .unchanged
+    return .reachedHistoryStart
   }
 }
 
 private struct MessagingGiftWrapPage {
   let events: [Event]
   let completedByEOSE: Bool
+}
+
+enum ConversationInboxRelayPolicy {
+  static func supplementalURLs(
+    advertised: [URL],
+    configuredRelays: [URL],
+    allowsExternalRelayReads: Bool
+  ) -> [URL] {
+    let advertised = PublishedRelayListPolicy.uniqueURLs(advertised)
+    guard !allowsExternalRelayReads else { return advertised }
+    let configured = Set(configuredRelays.map(PublishedRelayListPolicy.normalizedString))
+    return advertised.filter { configured.contains(PublishedRelayListPolicy.normalizedString($0)) }
+  }
 }
 
 private struct MessagingRelayGiftWrapBatch {
@@ -2098,6 +2115,82 @@ struct MessagingInboxSync {
     self.cryptoProvider = cryptoProvider
     self.store = store
     self.ingester = ingester
+  }
+
+  /// Gift wraps can only be filtered by their recipient on the relay. Open
+  /// the returned envelopes locally and retain only this conversation.
+  func recoverConversation(
+    peerPublicKey: String,
+    recipientPublicKey: String,
+    recipientPrivateKeyHex: String,
+    relayURLs: [URL],
+    modelContainer: ModelContainer,
+    onMessagesRecovered: @MainActor (Int) -> Void
+  ) async {
+    // Keep this one-shot work separate from the account inbox and its cursors.
+    // Every advertised relay can run, with a small batch of sockets at a time.
+    for start in stride(from: 0, to: relayURLs.count, by: PublishedRelayListPolicy.maxInboxRelays) {
+      guard !Task.isCancelled else { return }
+      let end = min(start + PublishedRelayListPolicy.maxInboxRelays, relayURLs.count)
+      await withTaskGroup(of: MessagingGiftWrapPage.self) { group in
+        for url in relayURLs[start..<end] {
+          group.addTask {
+            await queryGiftWrapPage(
+              from: url,
+              recipientPublicKey: recipientPublicKey,
+              authPrivateKeyHex: recipientPrivateKeyHex
+            )
+          }
+        }
+        for await page in group {
+          guard !Task.isCancelled else { return }
+          guard !page.events.isEmpty else { continue }
+          let inserted = await persistConversationPage(
+            page.events,
+            peerPublicKey: peerPublicKey,
+            recipientPublicKey: recipientPublicKey,
+            recipientPrivateKeyHex: recipientPrivateKeyHex,
+            modelContainer: modelContainer
+          )
+          if inserted > 0 { await onMessagesRecovered(inserted) }
+        }
+      }
+    }
+  }
+
+  private func persistConversationPage(
+    _ events: [Event],
+    peerPublicKey: String,
+    recipientPublicKey: String,
+    recipientPrivateKeyHex: String,
+    modelContainer: ModelContainer
+  ) async -> Int {
+    await withCheckedContinuation { continuation in
+      Self.persistenceQueue.async {
+        let context = ModelContext(modelContainer)
+        do {
+          let stored = try Self.persistGiftWraps(
+            batches: [],
+            storedEvents: events,
+            recipientPrivateKeyHex: recipientPrivateKeyHex,
+            recipientPublicKey: recipientPublicKey,
+            context: context,
+            cryptoProvider: cryptoProvider,
+            peerPublicKey: peerPublicKey
+          )
+          try context.save()
+          // These relays were contacted for this conversation only. They
+          // must not become account inbox routes through gift-wrap receipts.
+          events.filter { stored.openedWrapIDs.contains($0.id) }.forEach(ingester.submit)
+          continuation.resume(returning: stored.insertedMessageCount)
+        } catch {
+          #if DEBUG
+            print("[Messaging][Conversation] Could not save recovered wraps")
+          #endif
+          continuation.resume(returning: 0)
+        }
+      }
+    }
   }
 
   func officialCursor(publicKey: String, endpoint: URL, modelContainer: ModelContainer) async throws -> Int64 {
@@ -2370,7 +2463,7 @@ struct MessagingInboxSync {
                   cryptoProvider: cryptoProvider
                 )
                 let stalledRelayURLs = results
-                  .filter { $0.page.events.isEmpty && !$0.page.completedByEOSE }
+                  .filter { !$0.page.completedByEOSE }
                   .map(\.relayURL)
                 summary.failedRelayURLs = failedRelayURLs + stalledRelayURLs
                 return summary
@@ -2473,42 +2566,23 @@ struct MessagingInboxSync {
       let descriptor = FetchDescriptor<RMessagingHistoryCursor>(
         predicate: #Predicate { $0.id == cursorID }
       )
-      let cursor = try context.fetch(descriptor).first
-
-      if outcome != .unchanged {
-        advancedRelayCount += 1
-      }
+      guard outcome != .unchanged else { continue }
+      advancedRelayCount += 1
+      let existing = try context.fetch(descriptor).first
+      let cursor = existing ?? RMessagingHistoryCursor(
+        recipientPublicKey: recipientPublicKey, relayURL: relayURL, until: .distantPast
+      )
 
       switch outcome {
       case .advanced(let until):
         let untilDate = Date(timeIntervalSince1970: Double(until))
-        if let cursor {
-          cursor.until = min(cursor.until, untilDate)
-        } else {
-          context.insert(
-            RMessagingHistoryCursor(
-              recipientPublicKey: recipientPublicKey,
-              relayURL: relayURL,
-              until: untilDate
-            )
-          )
-        }
+        cursor.until = existing == nil ? untilDate : min(cursor.until, untilDate)
       case .reachedHistoryStart:
-        if let cursor {
-          cursor.reachedHistoryStart = true
-        } else {
-          context.insert(
-            RMessagingHistoryCursor(
-              recipientPublicKey: recipientPublicKey,
-              relayURL: relayURL,
-              until: .distantPast,
-              reachedHistoryStart: true
-            )
-          )
-        }
+        cursor.reachedHistoryStart = true
       case .unchanged:
         break
       }
+      if existing == nil { context.insert(cursor) }
     }
 
     try context.save()
@@ -2539,7 +2613,8 @@ struct MessagingInboxSync {
     let descriptor = FetchDescriptor<RMessagingHistoryCursor>(
       predicate: #Predicate { $0.recipientPublicKey == publicKey }
     )
-    let cursors = (try? context.fetch(descriptor)) ?? []
+    let cursors = ((try? context.fetch(descriptor)) ?? [])
+      .filter { $0.id == RMessagingHistoryCursor.cursorID(recipientPublicKey: publicKey, relayURL: $0.relayURL) }
     return Dictionary(
       cursors.map { (normalizedRelayURL($0.relayURL), $0) },
       uniquingKeysWith: { first, _ in first }
@@ -2621,156 +2696,53 @@ struct MessagingInboxSync {
     untilTimestamp: Int?,
     completion: @escaping (Result<MessagingGiftWrapPage, Error>) -> Void
   ) {
-    let stateQueue = DispatchQueue(label: "nostr.messaging.inbox.relay.\(UUID().uuidString)")
-    stateQueue.async {
-      do {
-        let subscription = Subscription(filters: [
-          .init(
-            eventKinds: [.custom(1059)],
-            pubKeyTags: [recipientPublicKey],
-            since: Timestamp(timestamp: sinceTimestamp),
-            until: untilTimestamp.map(Timestamp.init(timestamp:)),
-            limit: subscriptionLimit
-          )
-        ])
-        let requestMessage = try ClientMessage.subscribe(subscription).string()
-        var socket: RelaySocket?
-        var didComplete = false
-        var events: [Event] = []
-        var eventIDs = Set<String>()
-        var authEventID: String?
-        var isAuthInFlight = false
-        var didAuthenticate = false
-        var didSendRequest = false
-        var didRetryRequestAfterAuth = false
+    Task {
+      let page = await queryGiftWrapPage(
+        from: relayURL,
+        recipientPublicKey: recipientPublicKey,
+        authPrivateKeyHex: authPrivateKeyHex,
+        sinceTimestamp: sinceTimestamp,
+        untilTimestamp: untilTimestamp
+      )
+      guard page.completedByEOSE || !page.events.isEmpty else {
+        completion(.failure(MessagingError.transportUnavailable))
+        return
+      }
+      completion(.success(page))
+    }
+  }
 
-        func finish(_ result: Result<MessagingGiftWrapPage, Error>) {
-          guard !didComplete else { return }
-          didComplete = true
-
-          if let closeMessage = try? ClientMessage.unsubscribe(subscription.id).string() {
-            socket?.send(closeMessage)
-          }
-          socket?.close()
-          socket = nil
-          completion(result)
-        }
-
-        func send(_ text: String) {
-          socket?.send(text) { error in
-            guard let error else { return }
-            stateQueue.async {
-              finish(.failure(error))
-            }
-          }
-        }
-
-        func sendRequest() {
-          guard !didSendRequest else { return }
-          didSendRequest = true
-          send(requestMessage)
-        }
-
-        func resendRequestAfterAuth() {
-          guard didAuthenticate, !didRetryRequestAfterAuth else { return }
-          didRetryRequestAfterAuth = true
-          send(requestMessage)
-        }
-
-        func sendAuth(challenge: String) {
-          guard !isAuthInFlight, !didAuthenticate else { return }
-
-          do {
-            let auth = try NostrRelayAuth(
-              challenge: challenge,
-              relayURL: relayURL,
-              privateKeyHex: authPrivateKeyHex
-            )
-            authEventID = auth.event.id
-            isAuthInFlight = true
-            send(try auth.messageString())
-          } catch {
-            finish(.failure(error))
-          }
-        }
-
-        func handle(_ text: String) {
-          if let relayOK = MessagingRelayOK(text: text), relayOK.eventId == authEventID {
-            isAuthInFlight = false
-            if relayOK.accepted {
-              didAuthenticate = true
-              resendRequestAfterAuth()
-            } else {
-              finish(.failure(NostrPublishError.relayRejected(relayURL, relayOK.message)))
-            }
-            return
-          }
-
-          if let auth = MessagingRelayAuthChallenge(text: text) {
-            sendAuth(challenge: auth.challenge)
-            return
-          }
-
-          guard let relayMessage = try? RelayMessage(text: text) else { return }
-          switch relayMessage {
-          case .event(let subscriptionID, let event):
-            if subscriptionID == subscription.id,
-              event.kind == .custom(1059),
-              event.tags.contains(where: {
-                $0.id == "p" && $0.otherInformation.first == recipientPublicKey
-              }),
-              eventIDs.insert(event.id).inserted
-            {
-              events.append(event)
-            }
-          case .other(let values):
-            if let closed = MessagingRelayClosed(values: values),
-              closed.subscriptionID == subscription.id
-            {
-              if closed.isAuthRequired {
-                if didAuthenticate {
-                  resendRequestAfterAuth()
-                } else if !isAuthInFlight {
-                  finish(.failure(NostrPublishError.relayRejected(relayURL, closed.message)))
-                }
-              } else {
-                finish(.success(MessagingGiftWrapPage(events: events, completedByEOSE: true)))
-              }
-            } else if values.count >= 2,
-              values[0] == "EOSE",
-              values[1] == subscription.id
-            {
-              finish(.success(MessagingGiftWrapPage(events: events, completedByEOSE: true)))
-            }
-          case .notice:
-            break
-          }
-        }
-
-        socket = RelayTransport.shared.open(relayURL, on: stateQueue) { _, socketEvent in
-          guard !didComplete else { return }
-          switch socketEvent {
-          case .frame(.text(let text)):
-            handle(text)
-          case .receiveFailed(let error):
-            finish(.failure(error))
-          case .opened, .frame(.binary), .closed, .failed:
-            break
-          }
-        }
-
-        stateQueue.asyncAfter(deadline: .now() + 0.25) {
-          if !isAuthInFlight && !didAuthenticate {
-            sendRequest()
-          }
-        }
-        stateQueue.asyncAfter(deadline: .now() + 8) {
-          finish(.success(MessagingGiftWrapPage(events: events, completedByEOSE: false)))
-        }
-      } catch {
-        completion(.failure(error))
+  private func queryGiftWrapPage(
+    from relayURL: URL,
+    recipientPublicKey: String,
+    authPrivateKeyHex: String,
+    sinceTimestamp: Int? = nil,
+    untilTimestamp: Int? = nil
+  ) async -> MessagingGiftWrapPage {
+    let result = await NostrOneShotQuery.events(
+      matching: EventFilter(
+        eventKinds: [.custom(1059)],
+        pubKeyTags: [recipientPublicKey],
+        since: sinceTimestamp.map(Timestamp.init(timestamp:)),
+        until: untilTimestamp.map(Timestamp.init(timestamp:)),
+        limit: subscriptionLimit
+      ),
+      from: relayURL,
+      timeout: 8,
+      ingestReceivedEvents: false,
+      authPrivateKeyHex: authPrivateKeyHex
+    )
+    let events = result.events.filter { event in
+      event.kind == .custom(1059) && event.tags.contains {
+        $0.id == "p" && $0.otherInformation.first == recipientPublicKey
       }
     }
+    #if DEBUG
+      if !result.didComplete && result.outcome != .cancelled {
+        print("[Messaging][Inbox] relay=\(relayURL.host ?? "unknown") outcome=\(result.outcome.rawValue) wraps=\(events.count)")
+      }
+    #endif
+    return MessagingGiftWrapPage(events: events, completedByEOSE: result.didComplete)
   }
 
   private static func loadCheckpoints(
@@ -2782,7 +2754,8 @@ struct MessagingInboxSync {
     let descriptor = FetchDescriptor<RMessagingRelayCheckpoint>(
       predicate: #Predicate { $0.recipientPublicKey == publicKey }
     )
-    let checkpoints = (try? context.fetch(descriptor)) ?? []
+    let checkpoints = ((try? context.fetch(descriptor)) ?? [])
+      .filter { $0.id == RMessagingRelayCheckpoint.checkpointID(recipientPublicKey: publicKey, relayURL: $0.relayURL) }
     return Dictionary(
       checkpoints.map { (normalizedRelayURL($0.relayURL), $0.lastSuccessfulSyncAt) },
       uniquingKeysWith: max
@@ -2893,6 +2866,7 @@ struct MessagingInboxSync {
     let insertedMessageCount: Int
     let fetchedGiftWrapCount: Int
     let decryptedGiftWrapCount: Int
+    let openedWrapIDs: Set<String>
   }
 
   private static func persistGiftWraps(
@@ -2901,7 +2875,8 @@ struct MessagingInboxSync {
     recipientPrivateKeyHex: String,
     recipientPublicKey: String,
     context: ModelContext,
-    cryptoProvider: MessagingCryptoProvider
+    cryptoProvider: MessagingCryptoProvider,
+    peerPublicKey: String? = nil
   ) throws -> StoredGiftWraps {
     let publicKey = recipientPublicKey
     let receiptDescriptor = FetchDescriptor<RMessagingGiftWrapReceipt>(
@@ -2940,7 +2915,10 @@ struct MessagingInboxSync {
       eventsToOpen,
       recipientPrivateKeyHex: recipientPrivateKeyHex,
       recipientPublicKey: recipientPublicKey
-    )
+    ).filter { parsed in
+      guard let peerPublicKey else { return true }
+      return parsed.message.conversation.kind == .direct(peerPublicKey: peerPublicKey)
+    }
     let parsedMessages = parsedWithoutRelays.map { parsedMessage in
       MessagingParsedInboxMessage(
         message: parsedMessage.message,
@@ -2965,6 +2943,7 @@ struct MessagingInboxSync {
     )
 
     for event in giftWrapsByID.values {
+      if peerPublicKey != nil, rumorIDByGiftWrapID[event.id] == nil { continue }
       let observedRelayURLs = Array(relayURLsByGiftWrapID[event.id] ?? []).sorted()
       if let receipt = receiptsByGiftWrapID[event.id] {
         receipt.relayURLs = mergedUnique(receipt.relayURLs, observedRelayURLs)
@@ -3000,7 +2979,8 @@ struct MessagingInboxSync {
       fetchedGiftWrapCount: giftWrapsByID.count,
       decryptedGiftWrapCount: parsedMessages.reduce(0) { count, message in
         count + message.wrapEventIds.count
-      }
+      },
+      openedWrapIDs: Set(rumorIDByGiftWrapID.keys)
     )
   }
 
@@ -3185,6 +3165,7 @@ final class MessagingInboxCoordinator: ObservableObject {
   private let minimumRefreshInterval: TimeInterval
   private var activeConfiguration: Configuration?
   private var lastRefreshStartedAt: [String: Date] = [:]
+  private var conversationRecoveryStartedAt: [String: Date] = [:]
   private var pendingRefreshPublicKeys = Set<String>()
   private var historyBackfillTasks: [String: Task<MessagingHistoryBackfillOutcome, Never>] = [:]
   private var automaticHistoryBackfillTask: Task<Void, Never>?
@@ -3260,15 +3241,15 @@ final class MessagingInboxCoordinator: ObservableObject {
     }
 
     let relayURLs = Self.uniqueRelayURLs(relayURLs)
-    guard !relayURLs.isEmpty else {
+    let configuration = makeConfiguration(
+      privateKeyHex: privateKeyHex, publicKey: publicKey, activeRelayURLs: relayURLs
+    )
+    guard !configuration.historyRelayURLs.isEmpty else {
       deactivateInbox()
       return
     }
 
-    apply(
-      makeConfiguration(privateKeyHex: privateKeyHex, publicKey: publicKey, activeRelayURLs: relayURLs),
-      forceRefresh: forceRefresh
-    )
+    apply(configuration, forceRefresh: forceRefresh)
   }
 
   /// Re-reads the relay-list ledger after a harvest so recovered inbox relays
@@ -3379,6 +3360,59 @@ final class MessagingInboxCoordinator: ObservableObject {
     }
 
     startRefresh(configuration)
+  }
+
+  func recoverConversation(
+    peerPublicKey: String,
+    for publicKey: String,
+    allowsExternalRelayReads: Bool
+  ) async {
+    guard peerPublicKey != publicKey,
+      let configuration = activeConfiguration, configuration.publicKey == publicKey
+    else { return }
+
+    let scope = "\(publicKey)|\(peerPublicKey)|\(allowsExternalRelayReads)"
+    let now = Date()
+    conversationRecoveryStartedAt = conversationRecoveryStartedAt.filter {
+      now.timeIntervalSince($0.value) < minimumRefreshInterval
+    }
+    guard conversationRecoveryStartedAt[scope] == nil else { return }
+    conversationRecoveryStartedAt[scope] = now
+    defer {
+      if Task.isCancelled, conversationRecoveryStartedAt[scope] == now {
+        conversationRecoveryStartedAt.removeValue(forKey: scope)
+      }
+    }
+
+    _ = await PublishedRelayListHarvester.harvest(
+      publicKey: peerPublicKey,
+      relayURLs: NIP17MessagingRelayResolver.discoveryRelayURLs(localRelayURLs: configuration.activeRelayURLs),
+      modelContainer: modelContainer,
+      kinds: [PublishedRelayListPolicy.inboxKind]
+    )
+    guard !Task.isCancelled, let current = activeConfiguration,
+      current.isSameLiveScope(as: configuration) else { return }
+
+    let relayLists = PublishedRelayListStore.events(
+      ownerPublicKey: peerPublicKey, kind: PublishedRelayListPolicy.inboxKind,
+      in: ModelContext(modelContainer)
+    )
+    let inbox = PublishedRelayListPolicy.currentAd(in: relayLists, kind: PublishedRelayListPolicy.inboxKind)
+    let relayURLs = ConversationInboxRelayPolicy.supplementalURLs(
+      advertised: inbox?.urls ?? [],
+      configuredRelays: current.activeRelayURLs,
+      allowsExternalRelayReads: allowsExternalRelayReads
+    )
+    await inboxSync.recoverConversation(
+      peerPublicKey: peerPublicKey,
+      recipientPublicKey: publicKey,
+      recipientPrivateKeyHex: current.privateKeyHex,
+      relayURLs: relayURLs,
+      modelContainer: modelContainer
+    ) { [weak self] _ in
+      guard let self, self.activePublicKey == publicKey else { return }
+      self.revisionsByPublicKey[publicKey, default: 0] += 1
+    }
   }
 
   func loadOlderHistory(for publicKey: String) async -> MessagingHistoryBackfillOutcome {
@@ -4580,7 +4614,7 @@ private enum ChaCha20 {
   }
 }
 
-private struct MessagingRelayOK {
+struct MessagingRelayOK {
   let eventId: String
   let accepted: Bool
   let message: String
@@ -4603,7 +4637,7 @@ private struct MessagingRelayOK {
   }
 }
 
-private struct MessagingRelayAuthChallenge {
+struct MessagingRelayAuthChallenge {
   let challenge: String
 
   init?(text: String) {
@@ -4640,7 +4674,7 @@ private struct MessagingRelayClosed {
   }
 }
 
-private struct NostrRelayAuth {
+struct NostrRelayAuth {
   let event: Event
 
   init(challenge: String, relayURL: URL, privateKeyHex: String) throws {

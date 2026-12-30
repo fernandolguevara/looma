@@ -41,6 +41,23 @@ final class ProfileSearchTests: XCTestCase {
     XCTAssertEqual(ProfileSearchController.merged(cached: [old], remote: [new]).map(\.name), ["new"])
   }
 
+  @MainActor
+  func testSuggestedProfilesReadSavedMetadataForTheSelectedAccount() async throws {
+    let schema = Schema([RUserProfile.self, VerseWatcher.self, RDirectMessage.self, RFollowNotification.self, RContactList.self])
+    let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
+    let container = try ModelContainer(for: schema, configurations: [configuration])
+    container.mainContext.insert(RUserProfile(publicKey: alicePublicKey, name: "Alice"))
+    container.mainContext.insert(RUserProfile(publicKey: bobPublicKey, name: "Bob"))
+    try container.mainContext.save()
+
+    let suggestions = await ProfileSearchController.suggestedProfiles(
+      in: container, activePublicKey: alicePublicKey
+    )
+
+    XCTAssertEqual(suggestions.map(\.publicKey), [bobPublicKey])
+    XCTAssertEqual(suggestions.first?.profile?.name, "Bob")
+  }
+
   func testRelayQueryUsesNIP50ForTextAndAuthorFilterForExactKey() {
     let textQuery = ProfileSearchRelayQuery(mode: .text("Alice"), limit: 20)
     XCTAssertEqual(textQuery.search, "alice")

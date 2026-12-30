@@ -84,6 +84,126 @@ struct EmbeddedAuthorLabel: View {
   }
 }
 
+// MARK: - Zap receipt
+
+/// A zap receipt: amount, who to whom, comment, and how far it can be trusted.
+/// Embedded content, so it has no action row. Tapping it opens what was zapped.
+struct ZapReferenceCard: View {
+  let zap: ReferencedZap
+
+  @EnvironmentObject private var nostrData: NostrData
+  @EnvironmentObject private var navigation: AppNavigation
+  @EnvironmentObject private var keyManager: KeyManager
+  @State private var checked: ReferencedZap?
+
+  private var shown: ReferencedZap {
+    checked.flatMap { $0.eventID == zap.eventID ? $0 : nil } ?? zap
+  }
+
+  private var allowsExternalRelayReads: Bool {
+    !keyManager.requiresAuthenticationForExternalRelayReads
+  }
+
+  var body: some View {
+    Group {
+      if shown.verification != .invalid, let contents = shown.contents {
+        Button {
+          if let target = contents.targetEventID {
+            navigation.push(.event(reference: NostrEventReference(id: target)))
+          } else {
+            navigation.push(.profile(publicKey: contents.targetPublicKey))
+          }
+        } label: {
+          receipt(contents)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+      } else {
+        invalidReceipt
+      }
+    }
+    .task(id: zap.eventID) {
+      guard shown.verification == .pending || shown.verification == .unverified else { return }
+      checked = await nostrData.verify(shown, allowsExternalRelayReads: allowsExternalRelayReads)
+    }
+  }
+
+  private func receipt(_ contents: ZapReceiptContents) -> some View {
+    let isVerified = shown.verification == .verified
+    let sats = contents.amountMillisatoshis / 1_000
+    return VStack(alignment: .leading, spacing: AddressableEmbedLayout.spacing) {
+      header("\(sats.formatted()) \(sats == 1 ? "sat" : "sats")", isVerified: isVerified)
+      HStack(spacing: EmbeddedAuthorLabel.avatarSpacing) {
+        if contents.isAnonymous {
+          Label("Anonymous", systemImage: "person.crop.circle")
+            .font(.subheadline.weight(.semibold))
+        } else {
+          author(contents.senderPublicKey)
+        }
+        Image(systemName: "arrow.right")
+          .font(.footnote)
+          .foregroundStyle(.secondary)
+          .accessibilityLabel("to")
+        author(contents.targetPublicKey)
+      }
+      if !contents.comment.isEmpty {
+        Text(contents.comment)
+          .font(.subheadline)
+          .lineLimit(6)
+          .multilineTextAlignment(.leading)
+      }
+      EmbedCardFooter(systemImage: nil, kind: status, action: nil)
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .accessibilityElement(children: .combine)
+  }
+
+  private var invalidReceipt: some View {
+    VStack(alignment: .leading, spacing: AddressableEmbedLayout.summarySpacing) {
+      header("Zap receipt", isVerified: false)
+      EmbedCardFooter(systemImage: nil, kind: "Invalid receipt", action: nil)
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .accessibilityElement(children: .combine)
+  }
+
+  private func author(_ publicKey: String) -> some View {
+    EmbeddedAuthorLabel(
+      publicKey: publicKey, allowsExternalRelayReads: allowsExternalRelayReads, isProminent: true)
+  }
+
+  private func header(_ title: String, isVerified: Bool) -> some View {
+    HStack(spacing: AddressableEmbedLayout.footerSpacing) {
+      Image(systemName: isVerified ? "bolt.fill" : "bolt")
+        .foregroundStyle(isVerified ? Color.yellow : Color.secondary)
+      Text(title)
+        .font(.headline)
+      Spacer(minLength: AddressableEmbedLayout.footerSpacing)
+      Image(systemName: statusSymbol)
+        .foregroundStyle(isVerified ? Color.green : Color.secondary)
+    }
+    .accessibilityElement(children: .combine)
+  }
+
+  private var status: String {
+    switch shown.verification {
+    case .pending: "Zap receipt · Checking amount"
+    case .verified: "Zap receipt · Verified"
+    case .unverified: "Zap receipt · Unverified amount"
+    case .invalid: "Invalid receipt"
+    }
+  }
+
+  private var statusSymbol: String {
+    switch shown.verification {
+    case .pending: "clock"
+    case .verified: "checkmark.shield"
+    case .unverified: "questionmark.circle"
+    case .invalid: "exclamationmark.shield"
+    }
+  }
+}
+
 struct ExternalRelayApprovalCard: View {
   /// What the lookup would load, named in the explanation.
   enum Subject {
@@ -141,7 +261,7 @@ struct ExternalRelayApprovalCard: View {
 struct ArticleReferencePreview: View {
   private enum Phase: Equatable {
     case loading
-    case resolved(NostrArticle)
+    case resolved(ReferencedArticle)
     case externalRelayAuthorization([URL])
     case notFound
     case couldNotLoad
@@ -150,10 +270,13 @@ struct ArticleReferencePreview: View {
   let reference: NostrAddressReference
   private let isFramed: Bool
   private let onOpenRepost: (() -> Void)?
+  private let showsActions: Bool
 
   @EnvironmentObject private var nostrData: NostrData
   @EnvironmentObject private var keyManager: KeyManager
   @EnvironmentObject private var navigation: AppNavigation
+  @EnvironmentObject private var coordinator: Coordinator
+  @EnvironmentObject private var contentSafety: ContentSafetyStore
 
   @State private var phase: Phase
   @State private var externalRelayApprovalPublicKey: String?
@@ -163,11 +286,13 @@ struct ArticleReferencePreview: View {
   init(
     reference: NostrAddressReference,
     isFramed: Bool = true,
-    onOpenRepost: (() -> Void)? = nil
+    onOpenRepost: (() -> Void)? = nil,
+    showsActions: Bool = false
   ) {
     self.reference = reference
     self.isFramed = isFramed
     self.onOpenRepost = onOpenRepost
+    self.showsActions = showsActions
     _phase = State(
       initialValue: EmbeddedEventLookup.cachedArticle(for: reference).map(Phase.resolved)
         ?? .loading
@@ -175,25 +300,32 @@ struct ArticleReferencePreview: View {
   }
 
   var body: some View {
-    Group {
+    VStack(alignment: .leading, spacing: AddressableEmbedLayout.footerSpacing) {
       if case .couldNotLoad = phase {
         UnloadableReferenceCard(title: "Couldn’t load the linked article.", isFramed: isFramed) {
           attempt += 1
         }
       } else {
         Button(action: performPrimaryAction) {
-          if isFramed {
-            label.embedCard()
-          } else {
-            label
-          }
+          label
         }
         .buttonStyle(.plain)
+        .disabled(isResolvedArticleHidden)
         .accessibilityHint(accessibilityHint)
+      }
+      if showsActions, case .resolved(let found) = phase, !isResolvedArticleHidden {
+        ArticleActionBar(article: found)
       }
     }
     .task(id: lookupTaskID) {
       await resolve()
+    }
+    .task(id: expiration) {
+      guard let expiration else { return }
+      do {
+        try await NIP40.waitUntilExpiration(expiration)
+        phase = .notFound
+      } catch {}
     }
   }
 
@@ -201,58 +333,91 @@ struct ArticleReferencePreview: View {
   private var label: some View {
     switch phase {
     case .loading:
-      AddressableEmbedSkeleton(
-        accessibilityLabel: "Loading article",
-        showsSummary: false
-      )
-    case .resolved(let article):
-      ArticleCard(article: article) {
-        EmbeddedAuthorLabel(
-          publicKey: article.publicKey,
-          allowsExternalRelayReads: externalRelayReadsAreAllowed,
-          isProminent: true
-        )
+      framed(
+        AddressableEmbedSkeleton(
+          accessibilityLabel: "Loading article",
+          showsSummary: false
+        ))
+    case .resolved(let found):
+      if isResolvedArticleHidden {
+        framed(
+          EventReferenceStatus(
+            title: "Shared article unavailable.", systemImage: "eye.slash", alignsWithPost: false
+          ))
+      } else {
+        ArticleCard(article: found.article, isFramed: isFramed) {
+          EmbeddedAuthorLabel(
+            publicKey: found.article.publicKey,
+            allowsExternalRelayReads: externalRelayReadsAreAllowed,
+            isProminent: true
+          )
+        }
       }
     case .externalRelayAuthorization(let relayURLs):
-      ExternalRelayApprovalCard(
-        relayURLs: relayURLs,
-        isAuthenticating: isAuthorizingExternalRelay
-      )
+      framed(
+        ExternalRelayApprovalCard(
+          relayURLs: relayURLs,
+          isAuthenticating: isAuthorizingExternalRelay
+        ))
     case .notFound:
-      ArticleUnavailableCard()
+      framed(ArticleUnavailableCard())
     case .couldNotLoad:
       EmptyView()
     }
   }
 
+  @ViewBuilder
+  private func framed(_ content: some View) -> some View {
+    if isFramed {
+      content.embedCard()
+    } else {
+      content
+    }
+  }
+
   private var accessibilityHint: LocalizedStringKey {
+    if isResolvedArticleHidden { return "" }
     if case .externalRelayAuthorization = phase { return "Authenticates and loads the article" }
     return onOpenRepost == nil ? "Opens the article" : "Opens the repost"
+  }
+
+  private var expiration: Date? {
+    guard case .resolved(let article) = phase else { return nil }
+    return article.expiresAt
+  }
+
+  private var isResolvedArticleHidden: Bool {
+    guard case .resolved(let found) = phase else { return false }
+    return NIP40.hasExpired(found.expiresAt)
+      || found.contentPresentation(hideGeneralWarnings: coordinator.hideGeneralContentWarnings) == .sensitiveUnavailable
+      || contentSafety.shouldHide(eventID: found.reference.id, authorPublicKey: found.article.publicKey)
   }
 
   @MainActor
   private func resolve() async {
     if case .resolved = phase { return }
+    let requestID = lookupTaskID
     phase = .loading
     let allowsExternalRelayReads = externalRelayReadsAreAllowed
     // The device's own copy shows at once; relays may hold a newer one.
-    if let stored = await EmbeddedEventLookup.storedArticle(for: reference) {
-      phase = .resolved(stored)
-    }
+    let stored = await EmbeddedEventLookup.storedArticle(for: reference)
+    guard !Task.isCancelled, lookupTaskID == requestID else { return }
+    if let stored { phase = .resolved(stored) }
     let result = await EmbeddedEventLookup.article(
       for: reference,
       activeRelayURLs: nostrData.storedRelays.activeRelayAddresses.compactMap(URL.init(string:)),
       modelContainer: nostrData.modelContainer,
       allowsExternalRelayReads: allowsExternalRelayReads
     )
-    guard !Task.isCancelled else { return }
+    guard !Task.isCancelled, lookupTaskID == requestID else { return }
     if let article = result.value {
       phase = .resolved(article)
-    } else if case .resolved = phase {
       return
-    } else if !allowsExternalRelayReads, await requireExternalRelayAuthorizationIfNeeded() {
-      return
-    } else if case .couldNotLoad = result {
+    }
+    if case .resolved = phase { return }
+    if !allowsExternalRelayReads, await requireExternalRelayAuthorizationIfNeeded() { return }
+    guard !Task.isCancelled, lookupTaskID == requestID else { return }
+    if case .couldNotLoad = result {
       phase = .couldNotLoad
     } else {
       phase = .notFound
@@ -265,11 +430,12 @@ struct ArticleReferencePreview: View {
 
   private var externalRelayReadsAreAllowed: Bool {
     !keyManager.requiresAuthenticationForExternalRelayReads
-      || externalRelayApprovalPublicKey == keyManager.selectedPublicKeyHex
+      || (externalRelayApprovalPublicKey != nil && externalRelayApprovalPublicKey == keyManager.selectedPublicKeyHex)
   }
 
   @MainActor
   private func requireExternalRelayAuthorizationIfNeeded() async -> Bool {
+    let requestID = lookupTaskID
     let activeRelayURLs = nostrData.storedRelays.activeRelayAddresses.compactMap(URL.init(string:))
     let plan = await EmbeddedEventLookup.relayReadPlan(
       hints: reference.relayHints,
@@ -277,7 +443,7 @@ struct ArticleReferencePreview: View {
       activeRelayURLs: activeRelayURLs,
       modelContainer: nostrData.modelContainer
     )
-    guard !plan.externalRelayURLs.isEmpty else { return false }
+    guard !Task.isCancelled, lookupTaskID == requestID, !plan.externalRelayURLs.isEmpty else { return false }
     phase = .externalRelayAuthorization(plan.externalRelayURLs)
     return true
   }
@@ -293,12 +459,14 @@ struct ArticleReferencePreview: View {
   }
 
   private func authorizeExternalRelayRead() {
-    guard !isAuthorizingExternalRelay else { return }
+    guard !isAuthorizingExternalRelay, let account = keyManager.selectedPublicKeyHex else { return }
     isAuthorizingExternalRelay = true
     Task { @MainActor in
       defer { isAuthorizingExternalRelay = false }
-      guard await keyManager.authorizeExternalRelayRead() else { return }
-      externalRelayApprovalPublicKey = keyManager.selectedPublicKeyHex
+      guard await keyManager.authorizeExternalRelayRead(),
+        keyManager.selectedPublicKeyHex == account
+      else { return }
+      externalRelayApprovalPublicKey = account
       await resolve()
     }
   }
@@ -324,16 +492,50 @@ struct ThreadArticleCard: View {
           isProminent: true
         )
       }
-      .embedCard()
     }
     .buttonStyle(.plain)
     .accessibilityHint("Opens the article")
   }
 }
 
+/// The action row under a reposted article's card. It acts on the original
+/// article; a quoted article has none.
+struct ArticleActionBar: View {
+  let article: ReferencedArticle
+
+  @Query private var profiles: [RUserProfile]
+
+  init(article: ReferencedArticle) {
+    self.article = article
+    let key = article.article.publicKey.lowercased()
+    var descriptor = FetchDescriptor<RUserProfile>(predicate: #Predicate { $0.publicKey == key })
+    descriptor.fetchLimit = 1
+    _profiles = Query(descriptor)
+  }
+
+  var body: some View {
+    let publicKey = article.article.publicKey
+    let name = profiles.first?.name ?? ""
+    EventActionBar(
+      event: EventViewModel(
+        id: article.reference.id, pubkey: publicKey, createdAt: article.createdAt, content: "",
+        tags: article.tags, kind: NostrAddressReference.articleKind,
+        isSensitiveContent: false, sensitiveContentReason: "",
+        threadTarget: article.threadTarget),
+      authorDisplayName: name.isValidName()
+        ? name : (bech32_pubkey(publicKey) ?? publicKey).accordionString(index: 8),
+      authorAvatarURL: profiles.first?.avatarUrl
+    )
+  }
+}
+
 struct RepostedArticlePreview: View {
   let article: RepostedArticle
   var isFramed = true
+  /// The repost's own edition, when this row already holds it with its tags.
+  var actionableVersion: ReferencedArticle?
+  /// Set for a repost, which has no card of its own to carry the actions.
+  var showsActions = false
   var onOpenRepost: (() -> Void)?
 
   @EnvironmentObject private var keyManager: KeyManager
@@ -343,9 +545,11 @@ struct RepostedArticlePreview: View {
     switch article {
     case .address(let reference):
       ArticleReferencePreview(
-        reference: reference, isFramed: isFramed, onOpenRepost: onOpenRepost
+        reference: reference, isFramed: isFramed, onOpenRepost: onOpenRepost,
+        showsActions: showsActions
       )
     case .version(let reference, let version):
+      VStack(alignment: .leading, spacing: AddressableEmbedLayout.footerSpacing) {
       Button {
         if let onOpenRepost {
           onOpenRepost()
@@ -353,21 +557,20 @@ struct RepostedArticlePreview: View {
           navigation.push(.article(.version(reference)))
         }
       } label: {
-        let card = ArticleCard(article: version) {
+        ArticleCard(article: version, isFramed: isFramed) {
           EmbeddedAuthorLabel(
             publicKey: version.publicKey,
             allowsExternalRelayReads: !keyManager.requiresAuthenticationForExternalRelayReads,
             isProminent: true
           )
         }
-        if isFramed {
-          card.embedCard()
-        } else {
-          card
-        }
       }
       .buttonStyle(.plain)
       .accessibilityHint(onOpenRepost == nil ? "Opens the article" : "Opens the repost")
+      if showsActions, let actionableVersion {
+        ArticleActionBar(article: actionableVersion)
+      }
+      }
     }
   }
 }
@@ -381,12 +584,16 @@ struct EmbedCardChrome: ViewModifier {
   /// Small square thumbnails: the full radius would turn them into circles.
   static let thumbnailCornerRadius: CGFloat = 16
   static let padding: CGFloat = 14
+  /// Zero for a card that pads its own text under an edge-to-edge picture.
+  var contentPadding = Self.padding
 
   func body(content: Content) -> some View {
     let shape = RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
     content
       .frame(maxWidth: .infinity, alignment: .leading)
-      .padding(Self.padding)
+      // A card has no avatar column of its own beside its content.
+      .environment(\.carouselRowInset, 0)
+      .padding(contentPadding)
       .background(
         Color.secondary.opacity(0.08),
         in: shape
@@ -413,8 +620,8 @@ extension View {
   }
 
   /// Draws the shared embed card surface around this view.
-  func embedCard() -> some View {
-    modifier(EmbedCardChrome())
+  func embedCard(contentPadding: CGFloat = EmbedCardChrome.padding) -> some View {
+    modifier(EmbedCardChrome(contentPadding: contentPadding))
   }
 }
 
@@ -450,7 +657,8 @@ enum EventIDClipboard {
 
 /// The bottom line of an embed card: what it is, and what tapping it does.
 private struct EmbedCardFooter: View {
-  let systemImage: String
+  /// Nil when the card already leads with its symbol.
+  let systemImage: String?
   let kind: String
   /// Nil when tapping the card does nothing.
   let action: LocalizedStringKey?
@@ -458,8 +666,10 @@ private struct EmbedCardFooter: View {
   var body: some View {
     HStack(spacing: AddressableEmbedLayout.footerSpacing) {
       HStack(spacing: 6) {
-        Image(systemName: systemImage)
-          .accessibilityHidden(true)
+        if let systemImage {
+          Image(systemName: systemImage)
+            .accessibilityHidden(true)
+        }
         Text(kind)
       }
       .font(.footnote)
@@ -534,27 +744,114 @@ private struct AddressableEmbedSkeleton: View {
 
 struct ArticleCard<Author: View>: View {
   let article: NostrArticle
+  /// False where the row around it already is the card.
+  var isFramed = true
   @ViewBuilder let author: Author
 
-  var body: some View {
-    VStack(alignment: .leading, spacing: AddressableEmbedLayout.spacing) {
-      EmbedCardHeader(date: article.publishedAt) { author }
+  @EnvironmentObject private var coordinator: Coordinator
 
+  /// The banner waits for the reader when attachments load only on request.
+  private var bannerURL: URL? {
+    coordinator.selectedAttachmentLoadingMode == .automatically ? article.imageURL : nil
+  }
+
+  var body: some View {
+    if isFramed {
+      VStack(alignment: .leading, spacing: 0) {
+        EmbedCardHeader(date: article.publishedAt) { author }
+          .padding(.horizontal, EmbedCardChrome.padding)
+          .padding(.top, EmbedCardChrome.padding)
+          .padding(
+            .bottom,
+            bannerURL == nil ? AddressableEmbedLayout.spacing : EmbedCardChrome.padding
+          )
+
+        if let bannerURL {
+          ArticleCardBanner(url: bannerURL)
+        }
+
+        VStack(alignment: .leading, spacing: AddressableEmbedLayout.spacing) {
+          summaryAndFooter
+        }
+        .padding(.horizontal, EmbedCardChrome.padding)
+        .padding(.top, bannerURL == nil ? 0 : EmbedCardChrome.padding)
+        .padding(.bottom, EmbedCardChrome.padding)
+      }
+      .embedCard(contentPadding: 0)
+      .accessibilityElement(children: .combine)
+      .accessibilityAddTraits(.isLink)
+    } else {
+      VStack(alignment: .leading, spacing: AddressableEmbedLayout.spacing) {
+        EmbedCardHeader(date: article.publishedAt) { author }
+
+        if let bannerURL {
+          let shape = RoundedRectangle(
+            cornerRadius: EmbedCardChrome.thumbnailCornerRadius,
+            style: .continuous
+          )
+          ArticleCardBanner(url: bannerURL)
+            .clipShape(shape)
+            .mediaBorder(cornerRadius: EmbedCardChrome.thumbnailCornerRadius)
+        }
+
+        summaryAndFooter
+      }
+      .accessibilityElement(children: .combine)
+      .accessibilityAddTraits(.isLink)
+    }
+  }
+
+  @ViewBuilder
+  private var summaryAndFooter: some View {
+    // The reader's serif, so the card reads as the same page.
+    VStack(alignment: .leading, spacing: AddressableEmbedLayout.summarySpacing) {
       Text(article.title)
-        .font(.headline)
+        .font(ArticlePaper.font(.headline, weight: .bold))
         .foregroundStyle(.primary)
         .lineLimit(3)
-        .multilineTextAlignment(.leading)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
 
-      EmbedCardFooter(
-        systemImage: "doc.text",
-        kind: "Article · \(article.readingMinutes) min read",
-        action: "Read Article"
-      )
+      if !article.excerpt.isEmpty {
+        Text(article.excerpt)
+          .font(ArticlePaper.font(.subheadline))
+          .foregroundStyle(.secondary)
+          .lineLimit(3)
+          .fixedSize(horizontal: false, vertical: true)
+      }
     }
-    .accessibilityElement(children: .combine)
-    .accessibilityAddTraits(.isLink)
+    .multilineTextAlignment(.leading)
+    .frame(maxWidth: .infinity, alignment: .leading)
+
+    EmbedCardFooter(
+      systemImage: "doc.text",
+      kind: "Article · \(article.readingMinutes) min read",
+      action: "Read Article"
+    )
+  }
+}
+
+/// An article's picture across the top of its card. Its shape is fixed by the
+/// address alone, so loading or failing never moves the text under it.
+private struct ArticleCardBanner: View {
+  let url: URL
+
+  var body: some View {
+    Color.secondary.opacity(0.08)
+      .mediaShape(EventMediaLayout.bannerAspectRatio)
+      .overlay {
+        KFImage(url)
+          .setProcessor(EventStillImageLoader.processor)
+          .placeholder {
+            Image(systemName: "photo")
+              .font(.title2)
+              .foregroundStyle(.tertiary)
+          }
+          .resizable()
+          .cancelOnDisappear(true)
+          .scaledToFill()
+      }
+      .clipped()
+      .accessibilityHidden(true)
   }
 }
 
@@ -1009,6 +1306,7 @@ struct TypedPostBody: View {
   let sourceEventID: String
   var descriptionLineLimit: Int? = nil
   var showsSourceCard = true
+  var showsSourceEventActions = true
 
   var body: some View {
     switch content {
@@ -1032,7 +1330,8 @@ struct TypedPostBody: View {
         highlight: highlight,
         sourceEventID: sourceEventID,
         lineLimit: descriptionLineLimit,
-        showsSourceCard: showsSourceCard
+        showsSourceCard: showsSourceCard,
+        showsSourceEventActions: showsSourceEventActions
       )
     case .poll, .voiceMessage, nil:
       EmptyView()
@@ -1043,17 +1342,18 @@ struct TypedPostBody: View {
 /// Interactive controls for typed post kinds: polls, voice/audio playback and non-media files.
 struct TypedPostInteraction: View {
   let content: LookupOnlyEvent.Content?
+  var isAudioFramed = true
 
   var body: some View {
     switch content {
     case .poll(let poll):
       NostrPollView(poll: poll)
     case .voiceMessage(let message):
-      VoiceMessageEmbed(message: message)
+      VoiceMessageEmbed(message: message, isFramed: isAudioFramed)
     case .fileMetadata(let file):
       switch file.mediaKind {
       case .audio:
-        VoiceMessageEmbed(message: NostrVoiceMessage(url: file.url))
+        VoiceMessageEmbed(message: NostrVoiceMessage(url: file.url), isFramed: isAudioFramed)
       case .file:
         FileMetadataCard(file: file)
       case .image, .video:
@@ -1213,6 +1513,7 @@ struct NostrHighlightView: View {
   let sourceEventID: String
   var lineLimit: Int? = nil
   var showsSourceCard = true
+  var showsSourceEventActions = true
 
   @EnvironmentObject private var navigation: AppNavigation
   @Environment(\.openURL) private var openURL
@@ -1229,16 +1530,18 @@ struct NostrHighlightView: View {
       }
 
       if !highlight.quote.isEmpty {
-        HStack(alignment: .top, spacing: 10) {
+        // The bar is drawn over the text's own height. As a sibling it would
+        // take any spare height and stretch the card below the passage.
+        HighlightPassageText(
+          passage: HighlightPassage(quote: highlight.quote, context: highlight.context),
+          sourceEventID: sourceEventID,
+          lineLimit: lineLimit
+        )
+        .padding(.leading, 13)
+        .overlay(alignment: .leading) {
           RoundedRectangle(cornerRadius: 2, style: .continuous)
             .fill(.tint)
             .frame(width: 3)
-
-          HighlightPassageText(
-            passage: HighlightPassage(quote: highlight.quote, context: highlight.context),
-            sourceEventID: sourceEventID,
-            lineLimit: lineLimit
-          )
         }
         .embedCard()
       }
@@ -1264,7 +1567,7 @@ struct NostrHighlightView: View {
         EventReferencePreview(
           reference: reference,
           sourceEventID: sourceEventID,
-          showsEventActions: true
+          showsEventActions: showsSourceEventActions
         )
       case .web(let url):
         webSourceButton(url: url)
@@ -1389,11 +1692,12 @@ struct FileMetadataCard: View {
 
 struct VoiceMessageEmbed: View {
   let message: NostrVoiceMessage
+  var isFramed = true
 
   @EnvironmentObject private var coordinator: Coordinator
 
   var body: some View {
-    VoiceMessagePlayer(
+    let player = VoiceMessagePlayer(
       url: message.url,
       knownWaveform: message.samples.isEmpty && message.duration == 0
         ? nil
@@ -1402,6 +1706,12 @@ struct VoiceMessageEmbed: View {
     )
     // A new message gets a new player, never the previous one's state.
     .id(message.url)
+
+    if isFramed {
+      player.embedCard()
+    } else {
+      player
+    }
   }
 }
 
@@ -1485,12 +1795,12 @@ struct VoiceMessageEmbed: View {
           .font(.footnote)
           .foregroundStyle(.secondary)
       }
-      .embedCard()
 
       ArticleUnavailableCard()
         .embedCard()
     }
     .padding()
+    .environmentObject(Coordinator())
   }
 
   #Preview("Unsupported event") {

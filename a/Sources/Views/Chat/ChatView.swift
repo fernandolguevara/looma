@@ -15,6 +15,7 @@ struct ChatView: View {
   @EnvironmentObject private var messagingInboxCoordinator: MessagingInboxCoordinator
   @EnvironmentObject private var outbox: DirectMessageOutbox
   @EnvironmentObject private var nostrData: NostrData
+  @Environment(\.scenePhase) private var scenePhase
   @Query private var userProfiles: [RUserProfile]
 
   @State private var chatField = ""
@@ -26,6 +27,7 @@ struct ChatView: View {
   @State private var isScrollDateIndicatorVisible = false
   @State private var hasUserScrolledConversation = false
   @State private var isNearOlderBoundary = false
+  @State private var composerHeight: CGFloat = 0
   @StateObject private var conversationController = DirectConversationController()
   @StateObject private var voiceController = HoldToRecordVoiceController()
 
@@ -49,20 +51,21 @@ struct ChatView: View {
       if isPeerBlocked {
         blockedConversation
       } else {
-        VStack(spacing: 0) {
-          Group {
-            if currentUserPublicKey == nil || conversationController.hasLoadedInitialPage {
-              conversationScrollView
-            } else {
-              ConversationLoadingSkeleton()
-            }
+        Group {
+          if currentUserPublicKey == nil || conversationController.hasLoadedInitialPage {
+            conversationScrollView
+              .environment(\.chatBottomInset, composerHeight)
+              .ignoresSafeArea(.container, edges: .bottom)
+          } else {
+            ConversationLoadingSkeleton()
           }
-          .frame(maxWidth: .infinity, maxHeight: .infinity)
-          .background(Color(.systemGroupedBackground))
-
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(.systemGroupedBackground))
+        .safeAreaInset(edge: .bottom, spacing: 0) {
           composer
             .frame(maxWidth: .infinity)
-            .background(Color(.systemBackground))
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { composerHeight = $0 }
         }
       }
     }
@@ -107,6 +110,14 @@ struct ChatView: View {
       isNearOlderBoundary = false
       configureConversationController()
       messagingInboxCoordinator.refreshIfNeeded(for: currentUserPublicKey)
+    }
+    .task(id: conversationRecoveryScope) {
+      guard conversationRecoveryScope.isEnabled, let currentUserPublicKey else { return }
+      await messagingInboxCoordinator.recoverConversation(
+        peerPublicKey: publicKey,
+        for: currentUserPublicKey,
+        allowsExternalRelayReads: conversationRecoveryScope.allowsExternalRelayReads
+      )
     }
     .task(id: nip05VerificationTaskID) {
       await verifyPeerNIP05IfNeeded()
@@ -228,6 +239,22 @@ struct ChatView: View {
 
   private var conversationScopeID: String {
     "\(currentUserPublicKey ?? "no-key"):\(publicKey)"
+  }
+
+  private var conversationRecoveryScope: ConversationRecoveryScope {
+    ConversationRecoveryScope(
+      account: currentUserPublicKey,
+      peer: publicKey,
+      isEnabled: scenePhase == .active && nostrData.isNetworkEnabled && !isPeerBlocked,
+      allowsExternalRelayReads: !keyManager.requiresAuthenticationForExternalRelayReads
+    )
+  }
+
+  private struct ConversationRecoveryScope: Equatable {
+    let account: String?
+    let peer: String
+    let isEnabled: Bool
+    let allowsExternalRelayReads: Bool
   }
 
   private var isPeerBlocked: Bool {
@@ -357,17 +384,19 @@ struct ChatView: View {
         )
       }
 
-      HStack(alignment: .bottom, spacing: 10) {
-        ComposerAttachmentPickerButton(
-          attachments: $attachments,
-          isImporting: $isImportingAttachments,
-          labelStyle: .plus,
-          isDisabled: isVoiceInteractionActive,
-          onError: { deliveryNotice = $0 }
-        )
+      GlassEffectContainer(spacing: 10) {
+        HStack(alignment: .bottom, spacing: 10) {
+          ComposerAttachmentPickerButton(
+            attachments: $attachments,
+            isImporting: $isImportingAttachments,
+            labelStyle: .plus,
+            isDisabled: isVoiceInteractionActive,
+            onError: { deliveryNotice = $0 }
+          )
 
-        messageInput
-        composerActionControl
+          messageInput
+          composerActionControl
+        }
       }
     }
     .padding(.horizontal, 16)

@@ -10,11 +10,15 @@ import { moderationAPI } from "./moderation-api.ts";
 // Execute the production SQL against SQLite, including transactional batches.
 class TestDatabase {
   sql = new DatabaseSync(":memory:");
-  constructor() {
+  constructor(includeBugReports = true) {
     this.sql.exec("PRAGMA foreign_keys = ON");
     for (const name of ["0001_reports.sql", "0002_native_moderation.sql", "0003_grouped_reports.sql", "0004_review_approval_and_official_inbox.sql", "0005_identity_events.sql"]) {
       this.sql.exec(readFileSync(new URL(`../../migrations/${name}`, import.meta.url), "utf8"));
     }
+    if (includeBugReports) this.migrateBugReports();
+  }
+  migrateBugReports() {
+    this.sql.exec(readFileSync(new URL("../../migrations/0007_bug_reports.sql", import.meta.url), "utf8"));
   }
   withSession() { return this; }
   prepare(query) {
@@ -50,10 +54,9 @@ function authorization(key, url, method, body = "", age = 0) {
   return `Nostr ${Buffer.from(JSON.stringify(event)).toString("base64")}`;
 }
 
-function fixture() {
+function fixture(database = new TestDatabase()) {
   const owner = generateSecretKey(), author = generateSecretKey(), reporter = generateSecretKey();
   const signer = generateSecretKey();
-  const database = new TestDatabase();
   const env = { REPORTS_DB: database, MODERATION_OWNER_PUBLIC_KEY: getPublicKey(owner),
     MODERATION_POLICY_PUBLIC_KEY: getPublicKey(signer), MODERATION_SIGNING_KEY: Buffer.from(signer).toString("hex") };
   async function request(path, key = owner, method = "GET", input = undefined, header = undefined) {
@@ -68,6 +71,77 @@ function fixture() {
     tags: [["p", getPublicKey(author)], ["e", evidence.id, "spam"]] }, reporter);
   return { owner, author, reporter, signer, database, env, request, evidence, report };
 }
+
+test("technical reports are private to the principal, can be retried and resolve outside moderation", async () => {
+  const f = fixture();
+  await f.request(`admin/roles/${getPublicKey(f.author)}`, f.owner, "PUT", { role: "admin" });
+  const input = { id: crypto.randomUUID(), description: "The image jumps when I swipe.", appVersion: "1.3.7", appBuild: "98", postId: f.evidence.id };
+  const path = `admin/bug-reports/${input.id}`;
+  assert.equal((await f.request("bug-reports", f.reporter, "POST", input, "")).status, 401);
+  assert.equal((await f.request("bug-reports", f.reporter, "POST", { ...input, postId: "bad" })).status, 400);
+  assert.deepEqual(await (await f.request("bug-reports", f.reporter, "POST", input)).json(), { id: input.id });
+  assert.equal((await f.request("bug-reports", f.reporter, "POST", input)).status, 200);
+  assert.equal((await f.request("bug-reports", f.author, "POST", input)).status, 409);
+  assert.equal((await f.request("admin/bug-reports", f.author)).status, 403);
+  assert.equal((await f.request(path, f.reporter)).status, 403);
+  assert.equal((await f.request(`${path}/resolve`, f.author, "POST", {})).status, 403);
+  const open = await (await f.request("admin/bug-reports?status=open")).json();
+  assert.equal(open.reports.length, 1);
+  assert.equal((await (await f.request(path)).json()).post_id, f.evidence.id);
+  const resolution = { note: "Kept the image frame stable.", build: "99" };
+  assert.equal((await f.request(`${path}/resolve`, f.owner, "POST", resolution)).status, 200);
+  assert.equal((await f.request(`${path}/resolve`, f.owner, "POST", resolution)).status, 200);
+  assert.equal((await f.request(`${path}/resolve`, f.owner, "POST", { build: "100" })).status, 409);
+  const closed = await (await f.request("admin/bug-reports?status=resolved")).json();
+  assert.deepEqual(closed.reports.map(report => report.id), [input.id]);
+  assert.equal(f.database.sql.prepare("SELECT COUNT(*) AS n FROM reports").get().n, 0);
+  assert.equal(f.database.sql.prepare("SELECT revision FROM moderation_policy_state").get().revision, 0);
+});
+
+test("bug resolution stays saved independently of delivery and the official DM is sent only once", async () => {
+  const f = fixture();
+  const id = crypto.randomUUID();
+  const path = `admin/bug-reports/${id}`;
+  await f.request("bug-reports", f.reporter, "POST", { id, description: "A bug", appVersion: "1.3.7", appBuild: "98" });
+  const message = "The fix is in build 99.";
+  assert.equal((await f.request(`${path}/resolve`, f.owner, "POST", { notification: message })).status, 200);
+  const rejected = await f.request(`${path}/notification`, f.owner, "POST", { events: [] });
+  assert.equal(rejected.status, 400);
+  const pending = await (await f.request(path)).json();
+  assert.ok(pending.resolved_at);
+  assert.equal(pending.notified_at, null);
+  assert.equal(pending.notification_content, message);
+  const wraps = [f.reporter, f.owner].map(key => finalizeEvent({
+    kind: 1059, created_at: 100, content: "Encrypted by client", tags: [["p", getPublicKey(key)]],
+  }, generateSecretKey()));
+  assert.equal((await f.request(`${path}/notification`, f.reporter, "POST", { events: wraps })).status, 403);
+  assert.equal((await f.request(`${path}/notification`, f.owner, "POST", { events: [wraps[0], wraps[0]] })).status, 400);
+  assert.equal((await f.request(`${path}/notification`, f.owner, "POST", { events: wraps })).status, 200);
+  assert.equal((await f.request(`${path}/notification`, f.owner, "POST", { events: wraps })).status, 200);
+  const recipientInbox = await (await f.request("inbox", f.reporter)).json();
+  const ownerInbox = await (await f.request("inbox", f.owner)).json();
+  assert.deepEqual(recipientInbox.events.map(raw => JSON.parse(raw).id), [wraps[0].id]);
+  assert.deepEqual(ownerInbox.events.map(raw => JSON.parse(raw).id), [wraps[1].id]);
+  assert.deepEqual((await (await f.request("inbox", f.author)).json()).events, []);
+});
+
+test("migrating the official inbox preserves older notices and the issued sequence", async () => {
+  const f = fixture(new TestDatabase(false));
+  await f.request("reports", f.reporter, "POST", { report: f.report, evidence: f.evidence });
+  const decision = { id: crypto.randomUUID(), action: "dismiss", scope: "target", reason: "Reviewed" };
+  assert.equal((await f.request(`admin/reports/${f.report.id}/decision`, f.owner, "POST", decision)).status, 200);
+  const jobs = await (await f.request(`admin/notifications?commit=${decision.id}`)).json();
+  const wraps = [f.reporter, f.owner].map(key => finalizeEvent({
+    kind: 1059, created_at: 100, content: "Encrypted", tags: [["p", getPublicKey(key)]],
+  }, generateSecretKey()));
+  await f.request(`admin/notifications/${jobs.notifications[0].id}`, f.owner, "POST", { events: wraps });
+  const before = await (await f.request("inbox", f.reporter)).json();
+  assert.equal(before.events.length, 1);
+  f.database.sql.prepare("DELETE FROM moderation_inbox WHERE sequence=2").run();
+  f.database.migrateBugReports();
+  assert.deepEqual(await (await f.request("inbox", f.reporter)).json(), before);
+  assert.equal(f.database.sql.prepare("SELECT seq FROM sqlite_sequence WHERE name='moderation_inbox'").get().seq, 2);
+});
 
 async function reviewedFixture() {
   const f = fixture(), moderator = generateSecretKey();

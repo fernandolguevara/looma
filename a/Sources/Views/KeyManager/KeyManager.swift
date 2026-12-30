@@ -23,6 +23,7 @@ enum SigningAction: String, CaseIterable, Identifiable {
   case editProfile
   case pollVote
   case publicReport
+  case bugReport
   case blockList
   case relayChanges
   case moderation
@@ -42,6 +43,7 @@ enum SigningAction: String, CaseIterable, Identifiable {
     case .editProfile: return "Edit Profile"
     case .pollVote: return "Poll Vote"
     case .publicReport: return "Public Report"
+    case .bugReport: return "Report a Bug"
     case .blockList: return "Block or Unblock"
     case .relayChanges: return "Relay Changes"
     case .moderation: return "Moderation"
@@ -61,6 +63,7 @@ enum SigningAction: String, CaseIterable, Identifiable {
     case .editProfile: return "person.crop.circle.badge.pencil"
     case .pollVote: return "checklist"
     case .publicReport: return "exclamationmark.bubble"
+    case .bugReport: return "ladybug"
     case .blockList: return "person.crop.circle.badge.xmark"
     case .relayChanges: return "network"
     case .moderation: return "checkmark.shield"

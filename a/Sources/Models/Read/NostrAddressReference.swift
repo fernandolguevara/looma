@@ -288,19 +288,31 @@ enum RepostedAddress: Hashable, Sendable {
 struct NostrArticle: Hashable, Sendable {
   static let maximumSummaryLength = 500
   private static let wordsPerMinute = 238.0
+  /// A card shows a few lines, so only the start of a body is ever read.
+  private static let excerptSourceLength = 4_000
 
   let title: String
   let summary: String
+  /// The plain text a card previews: the author's summary, or else the start
+  /// of the article.
+  let excerpt: String
   let publishedAt: Date
   let publicKey: String
   let wordCount: Int
+  /// The article's `image` tag, when it is a web address.
+  let imageURL: URL?
 
   /// Whole minutes at an average reading speed, never less than one.
   var readingMinutes: Int {
     max(1, Int((Double(wordCount) / Self.wordsPerMinute).rounded(.up)))
   }
 
-  init(title: String, summary: String, publishedAt: Date, publicKey: String, wordCount: Int) {
+  init(
+    title: String, summary: String, publishedAt: Date, publicKey: String, wordCount: Int,
+    excerpt: String? = nil, imageURL: URL? = nil
+  ) {
+    self.imageURL = imageURL
+    self.excerpt = excerpt ?? Self.excerpt(summary: summary, body: "")
     self.title = title
     self.summary = summary
     self.publishedAt = publishedAt
@@ -326,8 +338,45 @@ struct NostrArticle: Hashable, Sendable {
       summary: String(summary.prefix(Self.maximumSummaryLength)),
       publishedAt: Date(timeIntervalSince1970: published.flatMap { $0 > 0 ? $0 : nil } ?? fallback),
       publicKey: event.publicKey.lowercased(),
-      wordCount: event.content.split { $0.isWhitespace || $0.isNewline }.count
+      wordCount: event.content.split { $0.isWhitespace || $0.isNewline }.count,
+      excerpt: Self.excerpt(summary: summary, body: event.content),
+      imageURL: tag("image").flatMap(NostrArticleDocument.webURL)
     )
+  }
+
+  static func excerpt(summary: String, body: String) -> String {
+    let written = plainText(summary)
+    if !written.isEmpty { return String(written.prefix(maximumSummaryLength)) }
+
+    var text = ""
+    for block in NostrArticleDocument.blocks(from: String(body.prefix(excerptSourceLength))) {
+      // Headings, code and pictures say little on their own.
+      let prose: String
+      switch block {
+      case .paragraph(let value), .quote(let value): prose = value
+      case .list(_, let items): prose = items.joined(separator: " ")
+      case .heading, .code, .image, .rule: continue
+      }
+      let plain = plainText(prose)
+      guard !plain.isEmpty else { continue }
+      text += text.isEmpty ? plain : " " + plain
+      if text.count >= maximumSummaryLength { break }
+    }
+    return String(text.prefix(maximumSummaryLength))
+  }
+
+  /// Markdown as it reads: link labels without their addresses, and no
+  /// emphasis marks, HTML, pictures or Nostr references.
+  private static func plainText(_ markdown: String) -> String {
+    let cleaned = markdown.replacingOccurrences(
+      of: #"!\[[^\]]*\]\([^)]*\)|<[^>]+>|nostr:[a-z0-9]+|(?<![(<])https?://\S+"#,
+      with: "", options: .regularExpression
+    )
+    let options = AttributedString.MarkdownParsingOptions(
+      interpretedSyntax: .inlineOnlyPreservingWhitespace)
+    let read = (try? AttributedString(markdown: cleaned, options: options))
+      .map { String($0.characters) } ?? cleaned
+    return read.split { $0.isWhitespace || $0.isNewline }.joined(separator: " ")
   }
 }
 

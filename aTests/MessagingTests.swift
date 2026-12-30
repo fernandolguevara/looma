@@ -8,6 +8,36 @@ import XCTest
 @testable import a
 
 final class MessagingTests: XCTestCase {
+  func testConversationFiltersSplitChatsByArchiveAndFollowing() {
+    let following = AccountFollowing(ownerPublicKey: "me", publicKeys: ["friend", "old"])
+    func peers(_ filter: ConversationFilter) -> [String] {
+      ["me", "friend", "stranger", "old"].filter {
+        filter.includes($0, ownerPublicKey: "me", following: following, archived: ["old"])
+      }
+    }
+
+    XCTAssertEqual(peers(.all), ["me", "friend", "stranger"])
+    XCTAssertEqual(peers(.following), ["me", "friend"])
+    XCTAssertEqual(peers(.others), ["stranger"])
+    XCTAssertEqual(peers(.archived), ["old"])
+    XCTAssertFalse(
+      ConversationFilter.others.includes(
+        "stranger", ownerPublicKey: "me", following: nil, archived: []))
+  }
+
+  func testArchivedChatsAreSavedPerAccount() throws {
+    let suite = "archived-chats-\(UUID().uuidString)"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let store = ArchivedConversationStore(defaults: defaults)
+
+    store.setArchived(true, peers: ["a", "b"], for: "me")
+    store.setArchived(false, peers: ["a"], for: "me")
+
+    XCTAssertEqual(store.peers(for: "me"), ["b"])
+    XCTAssertEqual(store.peers(for: "other"), [])
+  }
+
   private let currentPublicKey = String(repeating: "a", count: 64)
   private let peerPublicKey = String(repeating: "b", count: 64)
 
@@ -78,6 +108,42 @@ final class MessagingTests: XCTestCase {
       XCTAssertEqual(message.createdAt, Date(timeIntervalSince1970: 100))
     }
     XCTAssertThrowsError(try notification.encryptedBody(privateKey: recipientKey, ownerPublicKey: owner))
+  }
+
+  func testBugReportResolutionReusesTheOfficialMessageAndClearsThePendingJobAfterDelivery() throws {
+    let note = "The preview keeps its frame now."
+    let message = BugReportResolution.notificationText(reportID: "ticket", note: note, build: "99")
+    XCTAssertTrue(message.contains(note))
+    XCTAssertTrue(message.contains("Build 99"))
+    let decoder = JSONDecoder()
+    decoder.keyDecodingStrategy = .convertFromSnakeCase
+    var fields: [String: Any] = [
+      "id": "ticket", "reporter_pubkey": peerPublicKey, "description": "Image jumps",
+      "app_version": "1.3.7", "app_build": "98", "created_at": 90,
+      "resolved_at": 100, "notification_content": message,
+    ]
+    let pending = try decoder.decode(BugReportDetail.self, from: JSONSerialization.data(withJSONObject: fields))
+    let notification = try XCTUnwrap(pending.pendingNotification)
+    XCTAssertEqual(notification.id, "ticket")
+    XCTAssertEqual(notification.recipientPubkey, peerPublicKey)
+    XCTAssertEqual(notification.content, message)
+    XCTAssertEqual(notification.createdAt, 100)
+
+    fields["notified_at"] = 105
+    let delivered = try decoder.decode(BugReportDetail.self, from: JSONSerialization.data(withJSONObject: fields))
+    XCTAssertNil(delivered.pendingNotification)
+    XCTAssertEqual(delivered.notificationContent, message)
+  }
+
+  func testBugReportSubmissionShowsItsOwnErrorWhenEndpointIsUnavailable() {
+    let moderationMessage = "Moderation is temporarily unavailable. Please try again."
+    let unavailable = "Bug reporting is currently unavailable. Please try again later."
+    XCTAssertEqual(BugReportSubmission.failureMessage(for: ModerationClientError.server(404, moderationMessage)), unavailable)
+    XCTAssertEqual(BugReportSubmission.failureMessage(for: ModerationClientError.server(503, moderationMessage)), unavailable)
+    XCTAssertEqual(
+      BugReportSubmission.failureMessage(for: URLError(.notConnectedToInternet)),
+      "Couldn’t send your bug report. Check your connection and try again."
+    )
   }
 
   @MainActor
@@ -173,6 +239,176 @@ final class MessagingTests: XCTestCase {
       store: store,
       ingester: ingester ?? RelayEventIngester(store: store)
     )
+  }
+
+  @MainActor
+  func testInboxRestoresBothDirectionsWhenTheRelayChallengesAfterRefusingREQ() async throws {
+    let ownerKey = String(repeating: "2", count: 64)
+    let peerKey = String(repeating: "1", count: 64)
+    let owner = try XCTUnwrap(privkey_to_pubkey(privkey: ownerKey))
+    let peer = try XCTUnwrap(privkey_to_pubkey(privkey: peerKey))
+    let service = MessagingService()
+    let sent = try service.buildDirectMessage(
+      currentUserPublicKey: owner, peerPublicKey: peer, content: "Outgoing"
+    )
+    let received = try service.buildDirectMessage(
+      currentUserPublicKey: peer, peerPublicKey: owner, content: "Incoming"
+    )
+    let crypto = NIP17MessagingCryptoProvider()
+    let senderCopies = try crypto.seal(sent, senderPrivateKeyHex: ownerKey)
+      .filter { $0.recipientPublicKey == owner }.map(\.event)
+    let recipientCopies = try crypto.seal(received, senderPrivateKeyHex: peerKey)
+      .filter { $0.recipientPublicKey == owner }.map(\.event)
+    let activeRelay = try AuthenticatedRelayFixture(owner: owner, events: senderCopies, access: .open)
+    let relay = try AuthenticatedRelayFixture(owner: owner, events: recipientCopies, access: .challengeAfterRefusal)
+    defer {
+      activeRelay.stop()
+      relay.stop()
+    }
+    let activeEndpoint = try await activeRelay.start()
+    let endpoint = try await relay.start()
+    let container = try relayInboxContainer()
+    let legacy = ModelContext(container)
+    let checkpoint = RMessagingRelayCheckpoint(
+      recipientPublicKey: owner, relayURL: endpoint.absoluteString, lastSuccessfulSyncAt: .distantFuture
+    )
+    let cursor = RMessagingHistoryCursor(
+      recipientPublicKey: owner, relayURL: endpoint.absoluteString,
+      until: .distantPast, reachedHistoryStart: true
+    )
+    let legacyID = "\(owner)|\(endpoint.absoluteString)"
+    checkpoint.id = legacyID
+    cursor.id = legacyID
+    legacy.insert(checkpoint)
+    legacy.insert(cursor)
+    try legacy.save()
+    let sync = try isolatedInboxSync()
+
+    let recent: MessagingInboxSyncSummary = try await withCheckedThrowingContinuation { continuation in
+      sync.sync(recipientPrivateKeyHex: ownerKey, relayURLs: [activeEndpoint, endpoint], modelContainer: container) {
+        continuation.resume(with: $0)
+      }
+    }
+    XCTAssertEqual(recent.insertedMessageCount, 2)
+    XCTAssertEqual(recent.completedRelayCount, 2)
+    let conversationID = RDirectMessage.conversationID(owner, peer)
+    let transcript = try ModelContext(container).fetch(
+      FetchDescriptor<RDirectMessage>(predicate: #Predicate { $0.conversationID == conversationID })
+    )
+    XCTAssertEqual(Set(transcript.map(\.senderPublicKey)), [owner, peer])
+    let checkpoints = try ModelContext(container).fetch(FetchDescriptor<RMessagingRelayCheckpoint>())
+    XCTAssertTrue(checkpoints.contains {
+      $0.id == RMessagingRelayCheckpoint.checkpointID(recipientPublicKey: owner, relayURL: endpoint.absoluteString)
+    })
+
+    let history: MessagingHistoryBackfillSummary = try await withCheckedThrowingContinuation { continuation in
+      sync.backfill(recipientPrivateKeyHex: ownerKey, relayURLs: [endpoint], modelContainer: container) {
+        continuation.resume(with: $0)
+      }
+    }
+    XCTAssertTrue(history.reachedHistoryStart)
+    XCTAssertEqual(history.advancedRelayCount, 1, "Replay the history range even if the legacy cursor said it was empty")
+  }
+
+  @MainActor
+  func testInboxRefusalDoesNotCreateCoverage() async throws {
+    let ownerKey = String(repeating: "2", count: 64)
+    let owner = try XCTUnwrap(privkey_to_pubkey(privkey: ownerKey))
+    let relay = try AuthenticatedRelayFixture(owner: owner, access: .restricted)
+    defer { relay.stop() }
+    let endpoint = try await relay.start()
+    let container = try relayInboxContainer()
+    let sync = try isolatedInboxSync()
+
+    let recent: Result<MessagingInboxSyncSummary, Error> = await withCheckedContinuation { continuation in
+      sync.sync(recipientPrivateKeyHex: ownerKey, relayURLs: [endpoint], modelContainer: container) {
+        continuation.resume(returning: $0)
+      }
+    }
+    XCTAssertThrowsError(try recent.get())
+    let history: MessagingHistoryBackfillSummary = try await withCheckedThrowingContinuation { continuation in
+      sync.backfill(recipientPrivateKeyHex: ownerKey, relayURLs: [endpoint], modelContainer: container) {
+        continuation.resume(with: $0)
+      }
+    }
+    XCTAssertFalse(history.reachedHistoryStart)
+    XCTAssertEqual(history.failedRelayURLs, [endpoint])
+    let context = ModelContext(container)
+    XCTAssertEqual(try context.fetchCount(FetchDescriptor<RMessagingRelayCheckpoint>()), 0)
+    XCTAssertEqual(try context.fetchCount(FetchDescriptor<RMessagingHistoryCursor>()), 0)
+  }
+
+  func testConversationRelayLookupRespectsExternalRelayPermission() throws {
+    let configured = try XCTUnwrap(URL(string: "wss://configured.example"))
+    let external = try XCTUnwrap(URL(string: "wss://peer.example"))
+    let unused = try XCTUnwrap(URL(string: "wss://unused.example"))
+    let advertised = [configured, external, external]
+    XCTAssertEqual(ConversationInboxRelayPolicy.supplementalURLs(
+      advertised: advertised, configuredRelays: [configured, unused], allowsExternalRelayReads: false
+    ), [configured])
+    XCTAssertEqual(ConversationInboxRelayPolicy.supplementalURLs(
+      advertised: advertised, configuredRelays: [configured, unused], allowsExternalRelayReads: true
+    ), [configured, external])
+  }
+
+  @MainActor
+  func testConversationRecoveryKeepsOnlyThatPeerAndDoesNotExpandInbox() async throws {
+    let ownerKey = String(repeating: "2", count: 64)
+    let peerKey = String(repeating: "1", count: 64)
+    let differentKey = String(repeating: "3", count: 64)
+    let owner = try XCTUnwrap(privkey_to_pubkey(privkey: ownerKey))
+    let peer = try XCTUnwrap(privkey_to_pubkey(privkey: peerKey))
+    let differentPeer = try XCTUnwrap(privkey_to_pubkey(privkey: differentKey))
+    let service = MessagingService()
+    let message = try service.buildDirectMessage(
+      currentUserPublicKey: peer, peerPublicKey: owner, content: "From this conversation"
+    )
+    let otherMessage = try service.buildDirectMessage(
+      currentUserPublicKey: differentPeer, peerPublicKey: owner, content: "From another conversation"
+    )
+    let crypto = NIP17MessagingCryptoProvider()
+    let incoming = try XCTUnwrap(
+      crypto.seal(message, senderPrivateKeyHex: peerKey).first { $0.recipientPublicKey == owner }?.event
+    )
+    let other = try XCTUnwrap(
+      crypto.seal(otherMessage, senderPrivateKeyHex: differentKey).first { $0.recipientPublicKey == owner }?.event
+    )
+    let relay = try AuthenticatedRelayFixture(
+      owner: owner, events: [incoming, other], access: .challengeAfterRefusal
+    )
+    defer { relay.stop() }
+    let endpoint = try await relay.start()
+    let container = try relayInboxContainer()
+    let store = try NostrEventStore(writer: DatabaseQueue())
+    let ingester = RelayEventIngester(store: store)
+    let sync = try isolatedInboxSync(store: store, ingester: ingester)
+    var inserted = 0
+
+    for _ in 0..<2 {
+      await sync.recoverConversation(
+        peerPublicKey: peer, recipientPublicKey: owner, recipientPrivateKeyHex: ownerKey,
+        relayURLs: [endpoint], modelContainer: container
+      ) { inserted += $0 }
+    }
+    await ingester.flushNow()
+
+    let context = ModelContext(container)
+    XCTAssertEqual(inserted, 1)
+    XCTAssertEqual(try context.fetch(FetchDescriptor<RDirectMessage>()).map(\.senderPublicKey), [peer])
+    let receipts = try context.fetch(FetchDescriptor<RMessagingGiftWrapReceipt>())
+    XCTAssertEqual(receipts.map(\.giftWrapEventID), [incoming.id])
+    XCTAssertTrue(receipts.allSatisfy { $0.relayURLs.isEmpty })
+    XCTAssertEqual(store.eventsNow(matching: StoreFilter()).map(\.id), [incoming.id])
+    XCTAssertEqual(try context.fetchCount(FetchDescriptor<RMessagingRelayCheckpoint>()), 0)
+    XCTAssertEqual(try context.fetchCount(FetchDescriptor<RMessagingHistoryCursor>()), 0)
+  }
+
+  private func relayInboxContainer() throws -> ModelContainer {
+    let schema = Schema([
+      RDirectMessage.self, RMessagingGiftWrapReceipt.self,
+      RMessagingRelayCheckpoint.self, RMessagingHistoryCursor.self,
+    ])
+    return try ModelContainer(for: schema, configurations: [ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)])
   }
 
   @MainActor
@@ -670,6 +906,10 @@ final class MessagingTests: XCTestCase {
     )
     XCTAssertEqual(
       MessagingHistoryCursorPolicy.outcome(pageTimestamps: [], completedByEOSE: false),
+      .unchanged
+    )
+    XCTAssertEqual(
+      MessagingHistoryCursorPolicy.outcome(pageTimestamps: [120, 200], completedByEOSE: false),
       .unchanged
     )
   }
@@ -1790,6 +2030,138 @@ private extension UIView {
       }
     }
     return nil
+  }
+}
+
+final class RelayHealthTests: XCTestCase {
+  private let relay = "wss://relay.example"
+  private let now = Date(timeIntervalSince1970: 2_000_000_000)
+
+  private func check(_ status: RelayHealthStatus, daysAgo: Double = 0) -> RelayCheck {
+    RelayCheck(status: status, date: now.addingTimeInterval(-daysAgo * 86_400), seconds: 0.2)
+  }
+
+  func testOnlyFinishedChecksHaveAStatus() {
+    func status(_ outcome: SourceOutcome, isWriteOnly: Bool = false) -> RelayHealthStatus? {
+      RelayHealthStatus(outcome: outcome, isWriteOnly: isWriteOnly, seconds: 0.2)
+    }
+    XCTAssertEqual(status(.answered), .working)
+    XCTAssertEqual(status(.refused, isWriteOnly: true), .writeOnly)
+    XCTAssertEqual(status(.refused), .accessDenied)
+    XCTAssertEqual(status(.timedOut), .notResponding)
+    XCTAssertNil(status(.cancelled))
+    XCTAssertNil(status(.deferred))
+  }
+
+  func testCountsCoverSevenDaysAndRepeatedFailuresAreOneEntry() {
+    var log = RelayHealthLog()
+    log.record(check(.working, daysAgo: 8), for: relay)
+    log.record(check(.writeOnly, daysAgo: 1), for: relay)
+    log.record(check(.notResponding), for: relay + "/", reason: "Couldn’t connect")
+    log.record(check(.notResponding), for: relay, reason: "Couldn’t connect")
+
+    XCTAssertEqual(log.counts(relay, now: now), RelayDayCount(successes: 1, failures: 2))
+    XCTAssertEqual(log.failures.map(\.count), [2])
+  }
+
+  func testAnUnconfirmedWriteDoesNotChangeTheLastAcknowledgementOrReadStatus() {
+    var log = RelayHealthLog()
+    log.recordPublication(accepted: true, for: relay, at: now)
+    log.record(check(.writeOnly), for: relay)
+    log.recordPublication(accepted: nil, for: relay, at: now.addingTimeInterval(1))
+
+    XCTAssertEqual(log.relay(relay)?.lastCheck?.status, .writeOnly)
+    XCTAssertEqual(log.relay(relay)?.lastPublication, RelayPublication(accepted: true, date: now))
+    XCTAssertEqual(log.failures.map(\.reason), ["Didn’t confirm the event"])
+  }
+
+  @MainActor
+  func testOnlyRelayAcknowledgementsConfirmOrRejectPublication() async throws {
+    let key = String(repeating: "2", count: 64)
+    let owner = try XCTUnwrap(privkey_to_pubkey(privkey: key))
+    let accepts = try AuthenticatedRelayFixture(owner: owner, access: .open)
+    let refuses = try AuthenticatedRelayFixture(owner: owner, access: .restricted)
+    defer {
+      accepts.stop()
+      refuses.stop()
+    }
+    let acceptingURL = try await accepts.start()
+    let refusingURL = try await refuses.start()
+    let safety = ContentSafetyStore()
+    let post = try PostEventContent(
+      privateKeyHex: key,
+      draft: NostrWriteEventDraft(kind: .custom(10050), tags: [], content: "", nips: [.nip01])
+    )
+
+    func send(to url: URL) async -> Error? {
+      await withCheckedContinuation { (continuation: CheckedContinuation<Error?, Never>) in
+        post.sendToNostr(relayUrl: url, contentSafety: safety) { result in
+          switch result {
+          case .success: continuation.resume(returning: nil)
+          case .failure(let error): continuation.resume(returning: error)
+          }
+        }
+      }
+    }
+
+    let accepted = await send(to: acceptingURL)
+    let refused = await send(to: refusingURL)
+    XCTAssertEqual(RelayHealthStore.acknowledgement(for: accepted), true)
+    XCTAssertEqual(RelayHealthStore.acknowledgement(for: refused), false)
+    XCTAssertNil(RelayHealthStore.acknowledgement(for: NostrPublishError.relayTimeout(acceptingURL)))
+  }
+
+  func testPostsAreAtRiskOnlyWhenFewerThanTwoRelaysWork() {
+    let relays = ["wss://one.example", "wss://two.example", "wss://three.example"]
+    var log = RelayHealthLog()
+    log.record(check(.notResponding), for: relays[0])
+    XCTAssertEqual(log.relaysPuttingPostsAtRisk(writeRelays: relays, now: now), [])
+
+    log.recordPublication(accepted: false, for: relays[1], at: now)
+    log.record(check(.working), for: relays[1])
+    XCTAssertEqual(
+      log.relaysPuttingPostsAtRisk(writeRelays: relays, now: now), [relays[0], relays[1]])
+
+    log.recordPublication(accepted: true, for: relays[1], at: now)
+    XCTAssertEqual(log.relaysPuttingPostsAtRisk(writeRelays: relays, now: now), [])
+  }
+
+  @MainActor
+  func testReplacingWriteRelayKeepsItsReadAndInboxRolesAcrossReload() throws {
+    let suite = "RelayReplacementTests.\(UUID().uuidString)"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let container = try ModelContainer(
+      for: RelayItem.self, configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+    )
+    let original = "wss://original.example"
+    let replacement = "wss://replacement.example"
+    let other = "wss://other.example"
+    let relays = StoredRelays(modelContainer: container, defaults: defaults)
+    relays.activate(ownerPublicKey: String(repeating: "a", count: 64))
+    XCTAssertTrue(relays.activateOrAdd(address: original, reads: true, writes: true, isDmInbox: true))
+    XCTAssertTrue(relays.activateOrAdd(address: other, reads: true, writes: true, isDmInbox: false))
+    XCTAssertFalse(relays.replaceWriteRelay(original, with: other))
+    XCTAssertEqual(Set(relays.writeRelayAddresses), [original, other])
+
+    XCTAssertTrue(relays.replaceWriteRelay(original, with: replacement))
+
+    let reloaded = StoredRelays(modelContainer: container, defaults: defaults)
+    XCTAssertEqual(Set(reloaded.writeRelayAddresses), [replacement, other])
+    XCTAssertEqual(Set(reloaded.readRelayAddresses), [original, replacement, other])
+    XCTAssertEqual(reloaded.dmInboxRelayAddresses, [original])
+    XCTAssertFalse(reloaded.replaceWriteRelay(original, with: "wss://unexpected.example"))
+    XCTAssertFalse(reloaded.activeRelayAddresses.contains("wss://unexpected.example"))
+  }
+
+  func testFailureListIsBounded() {
+    var log = RelayHealthLog()
+    for index in 0..<(RelayHealthLog.maximumFailures + 10) {
+      log.recordPublication(accepted: false, for: relay, reason: "reason \(index)", at: now)
+    }
+
+    XCTAssertEqual(log.failures.count, RelayHealthLog.maximumFailures)
+    XCTAssertEqual(log.failures.first?.reason, "reason \(RelayHealthLog.maximumFailures + 9)")
   }
 }
 

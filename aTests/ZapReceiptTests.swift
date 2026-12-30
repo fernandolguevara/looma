@@ -1,5 +1,6 @@
 import Foundation
 import NostrKit
+import SwiftData
 import XCTest
 
 @testable import a
@@ -10,6 +11,75 @@ final class ZapReceiptTests: XCTestCase {
   private let otherProviderPrivateKey = String(repeating: "03", count: 32)
   private let targetPrivateKey = String(repeating: "04", count: 32)
   private let targetEventID = String(repeating: "a", count: 64)
+
+  @MainActor
+  func testAReadableReceiptStartsPendingAndIsServedFromTheSessionCache() throws {
+    let receipt = try makeReceipt(requestedAmount: "1000", invoicePrefix: "lnbc10n")
+    let zap = ReferencedZap(receipt: receipt, expiresAt: nil)
+
+    XCTAssertEqual(zap.verification, .pending)
+    XCTAssertEqual(zap.contents?.amountMillisatoshis, 1_000)
+    XCTAssertEqual(zap.contents?.comment, "nice post")
+
+    EmbeddedEventLookup.remember(zap)
+    XCTAssertEqual(EmbeddedEventLookup.cachedZap(for: NostrEventReference(id: receipt.id)), zap)
+    XCTAssertNil(EmbeddedEventLookup.cachedZap(for: NostrEventReference(id: receipt.id, kind: 1)))
+  }
+
+  func testAReceiptWhoseAmountsDisagreeIsInvalid() throws {
+    let receipt = try makeReceipt(requestedAmount: "2000", invoicePrefix: "lnbc10n")
+    let zap = ReferencedZap(receipt: receipt, expiresAt: nil)
+
+    XCTAssertNil(zap.contents)
+    XCTAssertEqual(zap.verification, .invalid)
+  }
+
+  func testValidationOutcomesMapToCardStates() {
+    XCTAssertEqual(ZapVerification(.deferred), .unverified)
+    XCTAssertEqual(ZapVerification(.rejected), .invalid)
+  }
+
+  @MainActor
+  func testAReceiptWithoutAProviderIsUnverifiedAndNotCounted() async throws {
+    let (data, container) = try makeOfflineData()
+    let receipt = try makeReceipt(requestedAmount: "1000", invoicePrefix: "lnbc10n")
+
+    let checked = await data.verify(
+      ReferencedZap(receipt: receipt, expiresAt: nil), allowsExternalRelayReads: false)
+
+    XCTAssertEqual(checked.verification, .unverified)
+    XCTAssertEqual(checked.contents?.amountMillisatoshis, 1_000)
+    XCTAssertEqual(try ModelContext(container).fetchCount(FetchDescriptor<RZapReceipt>()), 0)
+  }
+
+  @MainActor
+  func testAStoredReceiptIsShownAsVerified() async throws {
+    let (data, container) = try makeOfflineData()
+    let receipt = try makeReceipt(requestedAmount: "1000", invoicePrefix: "lnbc10n")
+    let validated = try XCTUnwrap(
+      ZapReceiptParser.validatedReceipt(
+        from: receipt, authorizedProviderPublicKey: try publicKey(for: providerPrivateKey)))
+    let context = ModelContext(container)
+    context.insert(RZapReceipt(validated))
+    try context.save()
+
+    let checked = await data.verify(
+      ReferencedZap(receipt: receipt, expiresAt: nil), allowsExternalRelayReads: false)
+
+    XCTAssertEqual(checked.verification, .verified)
+  }
+
+  @MainActor
+  private func makeOfflineData() throws -> (NostrData, ModelContainer) {
+    let suite = UUID().uuidString
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+    defaults.set(false, forKey: NostrData.networkEnabledDefaultsKey)
+    let container = try ModelContainer(
+      for: RelayItem.self, RPublishedRelayObservation.self, RUserProfile.self, RZapReceipt.self,
+      configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+    return (NostrData(modelContainer: container, defaults: defaults), container)
+  }
 
   func testBolt11AmountParsesSupportedUnitsInMillisatoshis() throws {
     XCTAssertEqual(Bolt11Amount.millisatoshis(from: try invoice(prefix: "lnbc1")), 100_000_000_000)

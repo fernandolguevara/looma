@@ -25,6 +25,12 @@ control their own copies.
 
 ## Relay completion
 
+- Relay Manager checks saved active relays while its screens are open.
+  An empty EOSE counts as a successful check. An explicit write-only response
+  also counts as a response. Cancelled checks do not count. The device keeps
+  seven days of check counts and up to 200 recent failure summaries. A failed
+  connection or a timeout never replaces the last explicit publish acknowledgement.
+
 - A verified NIP-17 sender copy with no other `p` recipient is a self-chat,
   whether the rumor tags its author or omits the author. A different author
   must still explicitly address the active account in the rumor.
@@ -38,6 +44,15 @@ control their own copies.
   `RDirectMessage`. Each inbox sync first opens, without any relay, the stored
   wraps addressed to the key that have no receipt or may be retried under a
   newer opener version (`MessagingInboxSync.openStoredGiftWraps`).
+- A restored account can sync DMs from its published inbox relays (kind 10050)
+  even before it has configured any feed relays on this device. The inbox
+  also checks known older inbox relays for history. A relay refusal or a
+  partial page can never advance the inbox checkpoint or mark history complete.
+- Opening a chat also reads a recent page from the peer's published NIP-17
+  inbox relays, subject to external relay read privacy. The filter addresses
+  the active account. The sender is checked locally after opening the wrap.
+  This recovery keeps only that chat's messages and never changes the
+  account's inbox routes or history cursors.
 - Each relay owns its completion state and cursor for a subscription.
 - A page is complete only after the query's explicit completion condition,
   normally EOSE for every participating relay or a documented relay failure.
@@ -46,6 +61,14 @@ control their own copies.
 - A late callback from the active query cannot be silently discarded after its
   cursor range has been skipped.
 - Empty completed pages are successful `upToDate` results, not failures.
+- Home and the profile feed track coverage from relays that reached EOSE
+  separately from unanswered sources. An empty covered range can show an
+  empty result while the failed sources still have no cursor for that
+  request. The next-post gesture can report up to date for the sources
+  that answered. An initial reply search can show No Replies Found after an
+  empty completed read and still offer Load Older Replies for unresolved
+  coverage. Exact event lookups still require completed lookups for a
+  not-found result.
 - A feed relay page that times out or is refused may contribute verified items.
   It supplies neither an exhausted result nor a cursor for that source.
   The author outbox applies this per write relay: a relay that refused the
@@ -56,8 +79,19 @@ control their own copies.
   accept REQs"` refusal never serves reads, so once another write relay answered
   it no longer keeps the history open.
 - A profile's Reposts filter is its own scope: the store and every relay are
-  asked for kinds 6 and 16 only, with their own rows and cursor. The other
-  profile filters share one scope and select from its loaded posts.
+  asked for kinds 6 and 16 only, with their own rows and cursor. Mentions,
+  Polls, Media and Voice select from the profile's shared activity history.
+  Their Search Earlier action uses its existing cursor.
+- Articles starts only on the Articles tab. It reads stored kind 30023 events
+  by author first, then queries the configured relays and any author relays
+  allowed by External Relay Reads. It keeps a separate cursor for each relay
+  and repeats the oldest second of a full page to cover ties. A completed
+  read can show its results, including an empty history, when another relay
+  fails. Earlier pages use responsive sources. A refresh retries all sources,
+  while Retry is shown when no relay could advance the requested page. Failed
+  sources keep their cursor until a new request. Editions are selected by address
+  in the store after the relay round. The screen keeps its article rows when
+  the activity tab changes.
 
 ## Relay connections
 
@@ -259,10 +293,9 @@ control their own copies.
   missing kind `0` for its authors) only when fewer than three rows are saved.
   Requests run one section at a time, never open a live subscription, and skip
   a section whose filter selects nothing. A preview with no rows yet shows its
-  loading placeholder; committing a section opens it with the preview's rows.
-  The active and adjacent pages share the same collection layout and draw
-  under the bars like the Home feed. They are not three independently live
-  feeds.
+  loading placeholder in its collection. The active and adjacent pages draw
+  under the same bars. The incoming collection remains mounted on commit and
+  takes over paging, pull-to-refresh and the active relay scope.
 - The navigation bar shows the open section with a native menu: it picks
   Global, Crew or My Verse, and its Feed Settings item opens one native sheet
   (on My Verse when that is the open section, on Crew otherwise). A sideways
@@ -376,7 +409,10 @@ protection is enabled.
 - Refreshing or inserting events must preserve the visible reading position.
   Hard-coded offsets, delayed corrections and repeated layout settling are not
   accepted substitutes for an explicit anchor.
-- Changing the Home section or account starts a different list at its first row.
+- Home remembers the first visible post and its offset in each section for
+  five minutes after leaving it. The live list and the swipe preview reopen
+  at that position. A new account, an expired position, or a missing post
+  opens at the first row.
   A change to the same account’s Crew membership updates the relay filter
   while retaining eligible posts beyond the first page. Keep the first
   surviving visible post at the same viewport offset, even when a removed
@@ -495,7 +531,12 @@ protection is enabled.
 
 - The active Home collection drives the native tab bar's scroll behavior.
   The collection registers with its screen and the selected tab's bottom
-  edge. An inert swipe preview does not register.
+  edge. An inert swipe preview does not register. While Home's toolbar is
+  visible, the pager draws a single stationary top fade over the live list and
+  the incoming page. The collections leave their own top edge effect off.
+- The incoming section clears its blur as it reaches the viewport. A commit
+  keeps the same collection, viewport size and reading position. A canceled
+  swipe returns the adjacent page offscreen on the side it entered from.
 
 - Partial deletion acknowledgements leave only outstanding relays in the
   queue, including newly acknowledged publication destinations. A signed
@@ -523,7 +564,8 @@ protection is enabled.
 - A completed empty refresh becomes `upToDate` and leaves visible posts stable.
 - Rapid Home section changes keep at most one initial page request active and
   coalesce pending work to the final selected scope.
-- Returning to a visited Home section restores its bounded presentation state;
+- Returning to a visited Home section restores its bounded presentation state
+  and recent reading position;
   an adjacent swipe preview never opens a live subscription and asks the relays
   for a section's first page only when fewer than three rows are saved.
 - Kind, tags and thread identity survive network -> persistence -> reconstruction.

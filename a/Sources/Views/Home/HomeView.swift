@@ -389,15 +389,27 @@ struct HomeView: View {
   }
 
   private var homeStack: some View {
-    FeedSectionPager(
+    let showsToolbar = allowsPrimaryChrome && navigation.path.isEmpty
+    return FeedSectionPager(
       sections: Self.feedSectionOrder,
       selection: textNotesFilter,
-      isEnabled: allowsPrimaryChrome && navigation.path.isEmpty,
+      isEnabled: showsToolbar,
+      showsHeaderBackdrop: showsToolbar,
       onCommit: commitFeedSection
-    ) {
-      refreshableFeed
-    } preview: { section in
-      feedSectionPreview(section)
+    ) { section, isActive, now in
+      feedPage(section, isActive: isActive, now: now)
+    }
+    .onAppear(perform: handleFeedAppear)
+    .onDisappear(perform: handleFeedDisappear)
+    .onChange(of: canStartInitialLoad) { _, canStart in
+      if canStart { startHomeSessionIfReady() }
+    }
+    .onChange(of: isSelectedTab) { _, selected in
+      syncFeedViewportActivity()
+      if !selected { stopMediaPrefetch() }
+    }
+    .onChange(of: scenePhase) { _, newPhase in
+      handleScenePhaseChange(newPhase)
     }
     .onGeometryChange(for: CGFloat.self) { proxy in
       proxy.size.height
@@ -419,9 +431,7 @@ struct HomeView: View {
         selection: Binding(
           get: { textNotesFilter },
           set: { section in
-            withAnimation(.smooth(duration: 0.25)) {
-              textNotesFilter = section
-            }
+            commitFeedSection(section, now: ContinuousClock().now)
           }
         )
       ) {
@@ -449,119 +459,6 @@ struct HomeView: View {
     .tint(.primary)
     .accessibilityLabel("Feed")
     .accessibilityValue(textNotesFilter.rawValue)
-  }
-
-  /// The incoming page is inert. A cached section previews its actual rows
-  /// without changing the active scope or opening relay work; only an
-  /// uncached section shows a static placeholder and loader.
-  @ViewBuilder
-  private func feedSectionPreview(_ section: TextNotesFilter) -> some View {
-    let cachedItems = feedController.cachedItems(for: feedScope(for: section))
-    ZStack(alignment: .top) {
-      Color(uiColor: .systemBackground)
-        .ignoresSafeArea(.container, edges: .vertical)
-
-      if isWaitingForFollowList(for: section) {
-        if nostrData.followListActivity.state(for: currentUserPublicKey) == .failed {
-          crewFollowListFailureStateView(minHeight: feedPlaceholderMinHeight)
-            .padding(.top, 16)
-        } else {
-          feedLoadingStateView(
-            filter: section,
-            status: .readingFollowing,
-            isShimmering: true,
-            minHeight: feedPlaceholderMinHeight
-          )
-          .padding(.top, 16)
-        }
-      } else if let cachedItems {
-        let visibleItems = visibleFeedItems(in: cachedItems)
-        if visibleItems.isEmpty {
-          feedEmptyStateView(
-            for: section,
-            hasActiveVerseFilters: hasActiveVerseFilters,
-            minHeight: feedPlaceholderMinHeight
-          )
-          .padding(.top, 16)
-        } else {
-          cachedFeedSectionPreview(visibleItems, section: section)
-        }
-      } else {
-        feedLoadingStateView(
-          filter: section,
-          status: .checkingRelays,
-          isShimmering: true,
-          minHeight: feedPlaceholderMinHeight
-        )
-        .padding(.top, 16)
-      }
-    }
-  }
-
-  private func cachedFeedSectionPreview(
-    _ items: [FeedItem],
-    section: TextNotesFilter
-  ) -> some View {
-    let rows = items.map { item in
-      HomeFeedRow(
-        item: item,
-        supplement: supplementStore.supplement(for: item),
-        isPreviewMode: isPreviewMode,
-        isFollowedByViewer: currentViewerFollowing?.follows(item.pubkey) == true
-      )
-    }
-
-    return FeedCollectionView(
-      rows: rows,
-      footer: FeedOlderPageState.hidden,
-      rowSpacing: 20,
-      contentInsets: NSDirectionalEdgeInsets(top: 16, leading: 0, bottom: 16, trailing: 0),
-      registersAsContentScrollView: false,
-      rowContent: { row in
-        feedCell(row, filter: section)
-      },
-      footerContent: { _ in EmptyView() },
-      onNearEnd: {}
-    )
-    // Laid out like the live feed, under the bars, so its rows land exactly
-    // where the live feed shows them once the swipe commits.
-    .ignoresSafeArea(.container, edges: .vertical)
-  }
-
-  private var refreshableFeed: some View {
-    FeedRefreshContainer(
-      pullRefresh: pullRefresh,
-      refreshStatus: feedLoadingStatusText(
-        for: textNotesFilter,
-        status: latestRefreshStatus ?? .refreshing(nil, completed: 0, total: 0)
-      ),
-      nextPostStatus: feedController.isLoadingNextPost
-        ? pullStatusText(feedController.nextPostProgress, fallback: Text("Loading next post…"))
-        : nil
-    ) {
-      feedContent
-        .onDisappear(perform: handleFeedDisappear)
-        .onAppear(perform: handleFeedAppear)
-        .onChange(of: canStartInitialLoad) { _, canStart in
-          guard canStart else { return }
-          startHomeSessionIfReady()
-        }
-        .onChange(of: isSelectedTab) { _, selected in
-          syncFeedViewportActivity()
-          if !selected {
-            stopMediaPrefetch()
-          }
-        }
-        .onChange(of: scenePhase) { _, newPhase in
-          handleScenePhaseChange(newPhase)
-        }
-        .accessibilityAction(named: "Refresh Feed", requestPullRefresh)
-        .accessibilityActions {
-          if canLoadNextPost && !textNotes.isEmpty {
-            Button("Load Next Post", action: requestNextPost)
-          }
-        }
-    }
   }
 
   private var homePresentationContent: some View {
@@ -824,14 +721,14 @@ struct HomeView: View {
   }
 
   private func relayEmptyStateView(hasSavedRelays: Bool, minHeight: Int) -> some View {
-    FeedPlaceholderStatusView(
+    PlaceholderStatusView(
       message: Text(
         hasSavedRelays
           ? "Turn on at least one relay to load posts."
           : "Add a relay to start loading posts."
       ),
       minHeight: CGFloat(minHeight),
-      action: FeedPlaceholderAction(
+      action: PlaceholderAction(
         title: hasSavedRelays ? "Manage Relays" : "Choose a Relay"
       ) {
         if accessState.requiresSetup && !hasSavedRelays {
@@ -844,7 +741,7 @@ struct HomeView: View {
   }
 
   private func relayResolutionStateView(minHeight: Int) -> some View {
-    FeedPlaceholderStatusView(
+    PlaceholderStatusView(
       message: Text("Finding your relays…"),
       isShimmering: true,
       minHeight: CGFloat(minHeight)
@@ -857,7 +754,7 @@ struct HomeView: View {
     isShimmering: Bool = true,
     minHeight: Int
   ) -> some View {
-    FeedPlaceholderStatusView(
+    PlaceholderStatusView(
       message: feedLoadingStatusText(for: filter, status: status),
       isShimmering: isShimmering,
       minHeight: CGFloat(minHeight)
@@ -908,10 +805,10 @@ struct HomeView: View {
   }
 
   private func crewFollowListFailureStateView(minHeight: Int) -> some View {
-    FeedPlaceholderStatusView(
+    PlaceholderStatusView(
       message: Text("Couldn’t load who you follow."),
       minHeight: CGFloat(minHeight),
-      action: FeedPlaceholderAction(title: "Try Again") {
+      action: PlaceholderAction(title: "Try Again") {
         if nostrData.isNetworkEnabled {
           nostrData.bootstrapConfiguredRelays()
         }
@@ -925,7 +822,7 @@ struct HomeView: View {
     hasActiveVerseFilters: Bool,
     minHeight: Int
   ) -> some View {
-    FeedPlaceholderStatusView(
+    PlaceholderStatusView(
       message: Text(
         feedEmptyStateDescription(for: filter, hasActiveVerseFilters: hasActiveVerseFilters)
       ),
@@ -937,24 +834,24 @@ struct HomeView: View {
   private func feedEmptyStateAction(
     for filter: TextNotesFilter,
     hasActiveVerseFilters: Bool
-  ) -> FeedPlaceholderAction? {
+  ) -> PlaceholderAction? {
     switch filter {
     case .verse where !hasActiveVerseFilters:
-      return FeedPlaceholderAction(title: "Edit My Verse") {
+      return PlaceholderAction(title: "Edit My Verse") {
         openFeedSettings(.verse)
       }
     case .crew:
-      return FeedPlaceholderAction(title: "Search", handler: openSearch)
+      return PlaceholderAction(title: "Search", handler: openSearch)
     default:
       return nil
     }
   }
 
   private func feedFailureStateView(for filter: TextNotesFilter, minHeight: Int) -> some View {
-    FeedPlaceholderStatusView(
+    PlaceholderStatusView(
       message: Text("Couldn’t load \(filter.rawValue.lowercased()) posts."),
       minHeight: CGFloat(minHeight),
-      action: FeedPlaceholderAction(title: "Try Again") {
+      action: PlaceholderAction(title: "Try Again") {
         if nostrData.isNetworkEnabled {
           nostrData.bootstrapConfiguredRelays()
         }
@@ -1314,50 +1211,95 @@ struct HomeView: View {
     nostrData.fetchContactList(forPublicKey: currentUserPublicKey, force: force)
   }
 
-  private var feedContent: some View {
-    let placeholder = feedPlaceholder
-    let rows = feedRows
+  private func feedPage(_ section: TextNotesFilter, isActive: Bool, now: ContinuousClock.Instant) -> some View {
+    let scope = isActive ? feedController.scope : feedScope(for: section)
+    let items = isActive ? textNotes : feedController.cachedItems(for: scope).map(visibleFeedItems)
+    let placeholder = isActive ? feedPlaceholder : adjacentFeedPlaceholder(section, items: items)
+    let rows = shouldShowRelayResolutionState || shouldShowRelayEmptyState ? [] : feedRows(in: items ?? [])
+    let identity = isActive ? feedController.listIdentity : HomeFeedListIdentity(scope: scope, owner: currentUserPublicKey)
+    let position = isActive
+      ? feedController.readingPosition : feedController.recentReadingPosition(for: scope, owner: currentUserPublicKey, now: now)
+    let footer = isActive ? feedController.olderPageState : feedController.savedSectionFooter(for: scope)
     let offersNextPost = scenePhase == .active && canLoadNextPost && !rows.isEmpty
     let offersFullRefresh = scenePhase == .active && canPullFeed
-    return FeedCollectionView(
-      header: placeholder,
-      rows: rows,
-      footer: (placeholder == nil && !rows.isEmpty) ? feedController.olderPageState : .hidden,
-      scrollToTopRequest: scrollToTopRequestID,
-      contentIdentity: feedController.listIdentity,
-      animatedInsertionID: feedController.nextPostInsertionID,
-      rowSpacing: 20,
-      contentInsets: NSDirectionalEdgeInsets(top: 16, leading: 0, bottom: 16, trailing: 0),
-      registersAsContentScrollView: isSelectedTab && navigation.isAtRoot,
-      headerContent: { placeholder in
-        feedPlaceholderView(placeholder)
-          .feedCellEnvironment(cellEnvironment)
-      },
-      rowContent: feedCell,
-      footerContent: { state in
-        olderFeedLoader(state)
-          .padding(.horizontal)
-      },
-      onNearEnd: {
-        requestOlderFeedPage(reason: "near-end", automatically: true)
-      },
-      onScrollOffsetChange: updateFeedScroll,
-      onPull: { distance, isTracking in
-        if !offersNextPost && !offersFullRefresh {
-          pullRefresh.recordPullDistance(distance)
-          return
+
+    return FeedRefreshContainer(
+      pullRefresh: pullRefresh,
+      isActive: isActive,
+      refreshStatus: isActive ? feedLoadingStatusText(
+        for: section,
+        status: latestRefreshStatus ?? .refreshing(nil, completed: 0, total: 0)
+      ) : nil,
+      nextPostStatus: isActive && feedController.isLoadingNextPost
+        ? pullStatusText(feedController.nextPostProgress, fallback: Text("Loading next post…"))
+        : nil
+    ) {
+      FeedCollectionView(
+        header: placeholder,
+        rows: rows,
+        footer: placeholder == nil && !rows.isEmpty ? footer : .hidden,
+        scrollToTopRequest: scrollToTopRequestID,
+        contentIdentity: identity,
+        initialReadingPosition: position,
+        animatedInsertionID: isActive ? feedController.nextPostInsertionID : nil,
+        rowSpacing: 20,
+        contentInsets: NSDirectionalEdgeInsets(top: 16, leading: 0, bottom: 16, trailing: 0),
+        isInteractive: isActive,
+        registersAsContentScrollView: isActive && isSelectedTab && navigation.isAtRoot,
+        headerContent: { placeholder in
+          feedPlaceholderView(placeholder)
+            .feedCellEnvironment(cellEnvironment)
+        },
+        rowContent: { row in feedCell(row, filter: section) },
+        footerContent: { state in olderFeedLoader(state).padding(.horizontal) },
+        onNearEnd: {
+          requestOlderFeedPage(reason: "near-end", automatically: true)
+        },
+        onScrollOffsetChange: { offset in
+          if feedController.listIdentity == identity { updateFeedScroll(offset: offset) }
+        },
+        onReadingPositionChange: { position in
+          feedController.recordReadingPosition(position, for: identity)
+        },
+        onPull: { distance, isTracking in
+          if !offersNextPost && !offersFullRefresh {
+            pullRefresh.recordPullDistance(distance)
+            return
+          }
+          pullRefresh.updatePull(
+            distance: distance, isTracking: isTracking,
+            offersNextPost: offersNextPost, offersFullRefresh: offersFullRefresh
+          )
+        },
+        onDragEnded: finishPullGesture,
+        onPrefetchRows: { rows in
+          EventRenderCache.shared.prerender(rows.map { EventViewModel(feedItem: $0.item) })
         }
-        pullRefresh.updatePull(
-          distance: distance, isTracking: isTracking,
-          offersNextPost: offersNextPost, offersFullRefresh: offersFullRefresh
-        )
-      },
-      onDragEnded: finishPullGesture,
-      onPrefetchRows: { rows in
-        EventRenderCache.shared.prerender(rows.map { EventViewModel(feedItem: $0.item) })
+      )
+      .ignoresSafeArea(.container, edges: .vertical)
+      .accessibilityAction(named: "Refresh Feed", requestPullRefresh)
+      .accessibilityActions {
+        if canLoadNextPost && !textNotes.isEmpty {
+          Button("Load Next Post", action: requestNextPost)
+        }
       }
-    )
-    .ignoresSafeArea(.container, edges: .vertical)
+    }
+  }
+
+  private func adjacentFeedPlaceholder(_ section: TextNotesFilter, items: [FeedItem]?) -> HomeFeedPlaceholder? {
+    let minHeight = feedPlaceholderMinHeight
+    if isWaitingForFollowList(for: section) {
+      if nostrData.followListActivity.state(for: currentUserPublicKey) == .failed {
+        return .couldNotLoadFollowList(minHeight: minHeight)
+      }
+      return .loading(filter: section, status: .readingFollowing, minHeight: minHeight)
+    }
+    guard let items else {
+      return .loading(filter: section, status: .checkingRelays, minHeight: minHeight)
+    }
+    return items.isEmpty ? .noPosts(
+      filter: section, hasActiveVerseFilters: hasActiveVerseFilters, minHeight: minHeight
+    ) : nil
   }
 
   private var feedPlaceholder: HomeFeedPlaceholder? {
@@ -1451,9 +1393,8 @@ struct HomeView: View {
     }
   }
 
-  private var feedRows: [HomeFeedRow] {
-    guard !shouldShowRelayResolutionState, !shouldShowRelayEmptyState else { return [] }
-    return textNotes.map { item in
+  private func feedRows(in items: [FeedItem]) -> [HomeFeedRow] {
+    items.map { item in
       HomeFeedRow(
         item: item,
         supplement: supplementStore.supplement(for: item),
@@ -1474,10 +1415,6 @@ struct HomeView: View {
       eventPresenter: eventPresenter,
       modelContext: modelContext
     )
-  }
-
-  private func feedCell(_ row: HomeFeedRow) -> some View {
-    feedCell(row, filter: textNotesFilter)
   }
 
   private func feedCell(_ row: HomeFeedRow, filter: TextNotesFilter) -> some View {
@@ -1585,17 +1522,16 @@ struct HomeView: View {
     nostrData.setPreviewRelayEnabled(accessState.requiresSetup && !hasActiveRelays)
   }
 
-  /// A swipe's commit. The live feed takes the section's rows in the same
-  /// update that removes the incoming preview, so no frame shows the old
-  /// section's rows in its place.
-  private func commitFeedSection(_ section: TextNotesFilter) {
+  /// Change the active relay scope while the incoming collection stays mounted.
+  private func commitFeedSection(_ section: TextNotesFilter, now: ContinuousClock.Instant) {
+    guard textNotesFilter != section else { return }
     textNotesFilter = section
-    applyFeedScope()
+    applyFeedScope(now: now)
   }
 
-  private func applyFeedScope() {
+  private func applyFeedScope(now: ContinuousClock.Instant = ContinuousClock().now) {
     let scope = currentFeedScope
-    if feedController.setScope(scope, owner: currentUserPublicKey, bootstrapImmediately: false) {
+    if feedController.setScope(scope, owner: currentUserPublicKey, bootstrapImmediately: false, now: now) {
       cancelNextPostRequest()
       pullRefresh.reset()
     }
@@ -1824,16 +1760,18 @@ private struct HomeFeedRow: Identifiable, Equatable {
   var id: String { item.id }
 }
 
-private struct FeedPlaceholderAction {
+struct PlaceholderAction {
   let title: String
   let handler: () -> Void
 }
 
-private struct FeedPlaceholderStatusView: View {
+/// The empty, loading and failure state of a list: a short message and, when
+/// there is something to do, one inline action.
+struct PlaceholderStatusView: View {
   let message: Text
   var isShimmering = false
   var minHeight: CGFloat = 0
-  var action: FeedPlaceholderAction? = nil
+  var action: PlaceholderAction? = nil
 
   var body: some View {
     VStack(spacing: 4) {

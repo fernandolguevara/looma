@@ -77,12 +77,16 @@ final class AppNavigation: ObservableObject {
     case accountSettings
     case signingActionSettings
     case mediaUpload
+    case diagnostics
     case search
     /// The Search reel of `source`, starting at one video note.
     case videoReel(source: VideoFeedSource, startEventID: String)
     case safety
     case moderation
     case moderationCase(id: String)
+    case bugReport(postID: String?)
+    case bugReports
+    case bugReportDetail(id: String)
     case officialRecommendedRelays
     case moderationTeam
     case moderationAppeals
@@ -198,11 +202,15 @@ final class AppNavigation: ObservableObject {
       case .accountSettings: return "account-settings"
       case .signingActionSettings: return "signing-action-settings"
       case .mediaUpload: return "media-upload"
+      case .diagnostics: return "diagnostics"
       case .search: return "search"
       case .videoReel: return "video-reel"
       case .safety: return "safety"
       case .moderation: return "moderation"
       case .moderationCase: return "moderation-case"
+      case .bugReport: return "bug-report"
+      case .bugReports: return "bug-reports"
+      case .bugReportDetail: return "bug-report-detail"
       case .officialRecommendedRelays: return "official-recommended-relays"
       case .moderationTeam: return "moderation-team"
       case .moderationAppeals: return "moderation-appeals"

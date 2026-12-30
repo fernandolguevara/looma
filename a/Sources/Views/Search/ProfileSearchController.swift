@@ -5,7 +5,7 @@ import SwiftData
 import SwiftUI
 
 /// A profile found by typed people search, with the first reason it ranked.
-struct ProfileSearchResult: Identifiable {
+struct ProfileSearchResult: Identifiable, Sendable {
   var id: String { publicKey }
   let publicKey: String
   let profile: ProfileSearchProfile?
@@ -202,6 +202,7 @@ final class ProfileSearchController {
     cachedSignalsOwner = context.activePublicKey
 
     let profiles = Self.merged(cached: cached, remote: remoteProfiles)
+      .filter { !context.isBlocked($0.publicKey) }
     results = Array(
       Self.rank(
         profiles,
@@ -209,7 +210,7 @@ final class ProfileSearchController {
         remotePublicKeys: Set(remoteProfiles.map(\.publicKey)),
         signals: signals,
         options: options,
-        context: context
+        activePublicKey: context.activePublicKey
       )
       .prefix(Self.resultLimit)
     )
@@ -285,9 +286,10 @@ final class ProfileSearchController {
     var followingPublicKeys = Set<String>()
   }
 
-  static func signals(activePublicKey: String?, in modelContext: ModelContext) -> Signals {
+  nonisolated static func signals(activePublicKey: String?, in modelContext: ModelContext) -> Signals {
     let watcherTerms = fetchWatcherTerms(activePublicKey: activePublicKey, in: modelContext)
     let postSignals = fetchPostSignals(watcherTerms: watcherTerms)
+    guard !Task.isCancelled else { return Signals() }
     return Signals(
       interactionScores: fetchInteractionScores(activePublicKey: activePublicKey, in: modelContext),
       likeScores: postSignals.likeScores,
@@ -299,7 +301,7 @@ final class ProfileSearchController {
 
   /// Points for how well a field matches: the whole field, its start, or
   /// somewhere inside. `exact`, `prefix` and `contains` are the field's weights.
-  static func matchScore(
+  nonisolated static func matchScore(
     of field: String,
     query: String,
     exact: Int,
@@ -314,60 +316,53 @@ final class ProfileSearchController {
     return 0
   }
 
-  /// Ranks profiles for a query; an empty query ranks suggestions.
-  static func rank(
-    _ profiles: [ProfileSearchProfile],
-    query: String,
-    remotePublicKeys: Set<String> = [],
-    options: Options = .search,
-    context: Context
-  ) -> [ProfileSearchResult] {
-    rank(
-      profiles,
-      query: query,
-      remotePublicKeys: remotePublicKeys,
-      signals: signals(activePublicKey: context.activePublicKey, in: context.modelContext),
-      options: options,
-      context: context
-    )
+  /// Reads and ranks suggestions away from scene updates. Only the container
+  /// crosses the executor boundary; the worker owns its own model context.
+  static func suggestedProfiles(in container: ModelContainer, activePublicKey: String?) async -> [ProfileSearchResult] {
+    let read = Task.detached(priority: .userInitiated) {
+      guard !Task.isCancelled else { return [ProfileSearchResult]() }
+      let context = ModelContext(container)
+      let profiles = cachedProfiles(limit: 220, in: context)
+      guard !profiles.isEmpty, !Task.isCancelled else { return [] }
+      let signals = Self.signals(activePublicKey: activePublicKey, in: context)
+      guard !Task.isCancelled else { return [] }
+      return rank(
+        profiles, query: "", remotePublicKeys: [], signals: signals,
+        options: Options(), activePublicKey: activePublicKey
+      )
+    }
+    return await withTaskCancellationHandler {
+      await read.value
+    } onCancel: {
+      read.cancel()
+    }
   }
 
-  static func rank(
+  private nonisolated static func rank(
     _ profiles: [ProfileSearchProfile],
     query: String,
     remotePublicKeys: Set<String>,
     signals: Signals,
     options: Options,
-    context: Context
+    activePublicKey: String?
   ) -> [ProfileSearchResult] {
-    let activePublicKey = context.activePublicKey
-
-    return profiles
+    profiles
       .compactMap { profile -> ProfileSearchResult? in
         guard profile.publicKey != activePublicKey else { return nil }
-        guard !context.isBlocked(profile.publicKey) else { return nil }
         guard !options.requiresMetadata || profile.hasMetadata else { return nil }
 
-        let npub = bech32_pubkey(profile.publicKey) ?? profile.publicKey
-        let postText = options.matchesPosts ? signals.postText[profile.publicKey] ?? "" : ""
-        let searchableText = [
-          profile.name,
-          profile.about,
-          profile.nip05,
-          profile.publicKey,
-          npub,
-          postText,
-        ]
-        .joined(separator: " ")
-        .lowercased()
-
         let isRemoteResult = remotePublicKeys.contains(profile.publicKey)
-        guard query.isEmpty || searchableText.contains(query) || isRemoteResult else { return nil }
-
         var score = 0
         var reasons: [String] = []
 
         if !query.isEmpty {
+          let npub = bech32_pubkey(profile.publicKey) ?? profile.publicKey
+          let postText = options.matchesPosts ? signals.postText[profile.publicKey] ?? "" : ""
+          let searchableText = [profile.name, profile.about, profile.nip05, profile.publicKey, npub, postText]
+            .joined(separator: " ")
+            .lowercased()
+          guard isRemoteResult || searchableText.contains(query) else { return nil }
+
           let nameScore = matchScore(of: profile.name, query: query, exact: 160, prefix: 120, contains: 80)
           if nameScore > 0 {
             score += nameScore
@@ -443,7 +438,7 @@ final class ProfileSearchController {
       }
   }
 
-  static func cachedProfiles(limit: Int, in modelContext: ModelContext) -> [ProfileSearchProfile] {
+  nonisolated static func cachedProfiles(limit: Int, in modelContext: ModelContext) -> [ProfileSearchProfile] {
     var descriptor = FetchDescriptor<RUserProfile>(
       sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
     )
@@ -474,7 +469,7 @@ final class ProfileSearchController {
     return Array(profilesByPublicKey.values)
   }
 
-  static func sortTitle(_ profile: ProfileSearchProfile?, publicKey: String) -> String {
+  nonisolated static func sortTitle(_ profile: ProfileSearchProfile?, publicKey: String) -> String {
     if let name = profile?.name, name.isValidName() {
       return name
     }
@@ -484,7 +479,7 @@ final class ProfileSearchController {
 
   // MARK: - Signals
 
-  private static func fetchInteractionScores(
+  private nonisolated static func fetchInteractionScores(
     activePublicKey: String?,
     in modelContext: ModelContext
   ) -> [String: Int] {
@@ -546,7 +541,7 @@ final class ProfileSearchController {
     var profileText: [String: String] = [:]
   }
 
-  private static func fetchPostSignals(watcherTerms: [String]) -> PostSignals {
+  private nonisolated static func fetchPostSignals(watcherTerms: [String]) -> PostSignals {
     // The event store's newest notes.
     let notes = NostrEventStore.shared
       .eventsNow(matching: StoreFilter(kinds: [1], limit: 220))
@@ -563,7 +558,9 @@ final class ProfileSearchController {
 
     var signals = PostSignals()
 
-    for note in notes where TextNoteFeedPolicy.accepts(content: note.content) {
+    for note in notes {
+      guard !Task.isCancelled else { break }
+      guard TextNoteFeedPolicy.accepts(content: note.content) else { continue }
       signals.likeScores[note.publicKey, default: 0] += likeScoresByEventID[note.eventID, default: 0]
 
       let normalizedContent = note.content.lowercased()
@@ -579,7 +576,7 @@ final class ProfileSearchController {
     return signals
   }
 
-  private static func fetchWatcherTerms(
+  private nonisolated static func fetchWatcherTerms(
     activePublicKey: String?,
     in modelContext: ModelContext
   ) -> [String] {
@@ -594,7 +591,7 @@ final class ProfileSearchController {
     return watchers.flatMap(\.terms)
   }
 
-  private static func fetchFollowingPublicKeys(
+  private nonisolated static func fetchFollowingPublicKeys(
     activePublicKey: String?,
     in modelContext: ModelContext
   ) -> Set<String> {

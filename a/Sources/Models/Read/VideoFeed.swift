@@ -98,6 +98,9 @@ enum VideoNoteDetection {
   /// The video the note's card plays, or nil. Using the rendered presentation
   /// keeps the grid from listing a note the reel cannot play.
   static func videoURL(for item: FeedItem) -> URL? {
+    if item.kind == LookupOnlyEventKind.shortVideo, case .video(let video) = item.typedContent {
+      return video.url
+    }
     guard item.poll == nil, mayContainVideo(content: item.content, tags: item.tags) else { return nil }
     return EventRenderCache.shared.rendered(
       id: item.eventId,
@@ -216,14 +219,19 @@ struct VideoFeedLoadBudget: Equatable {
     self.targetPerLoad = max(1, targetPerLoad)
   }
 
-  mutating func record(videosAdded count: Int) {
+  var remaining: Int { max(0, targetPerLoad - videosAdded) }
+
+  mutating func recordPage() {
     pagesRead += 1
+  }
+
+  mutating func recordVideos(_ count: Int) {
     videosAdded += max(0, count)
   }
 
   /// Whether to read another page after the last one.
   func shouldContinue(hasMoreHistory: Bool) -> Bool {
-    hasMoreHistory && pagesRead < pagesPerLoad && videosAdded < targetPerLoad
+    hasMoreHistory && pagesRead < pagesPerLoad && remaining > 0
   }
 }
 
@@ -256,6 +264,65 @@ struct VideoFeedHistory {
     }
     cursors[relay] = next
     return true
+  }
+}
+
+/// Candidate videos left over from completed pages. Consuming only the next
+/// group preserves the remainder when a grid batch fills or is interrupted.
+struct VideoGridBacklog {
+  private(set) var items: [VideoFeedItem] = []
+
+  var isEmpty: Bool { items.isEmpty }
+
+  mutating func enqueue(_ candidates: [VideoFeedItem]) {
+    guard !candidates.isEmpty else { return }
+    items = VideoNoteDetection.merged(items, adding: candidates)
+  }
+
+  func next(limit: Int) -> [VideoFeedItem] {
+    Array(items.prefix(limit))
+  }
+
+  mutating func consume(_ count: Int) {
+    items.removeFirst(count)
+  }
+}
+
+/// The reel starts at a tapped tile and walks the remaining tiles in grid
+/// order. Only an explicit extension can add tiles beyond its snapshot.
+struct VideoReelSeedQueue {
+  private(set) var gridIDs: Set<String>
+  private var pending: ArraySlice<VideoFeedItem>
+  private var lastGridID: String
+
+  init(grid: [VideoFeedItem], startingAt index: Int) {
+    gridIDs = Set(grid.map(\.id))
+    pending = ArraySlice(grid.dropFirst(index + 1))
+    lastGridID = grid[grid.count - 1].id
+  }
+
+  func additionalSeeds(in grid: [VideoFeedItem]) -> [VideoFeedItem] {
+    guard let anchor = grid.firstIndex(where: { $0.id == lastGridID }) else { return [] }
+    return grid.dropFirst(anchor + 1).filter { !gridIDs.contains($0.id) }
+  }
+
+  mutating func extend(from grid: [VideoFeedItem]) {
+    let added = additionalSeeds(in: grid)
+    guard let last = added.last else { return }
+    gridIDs.formUnion(added.map(\.id))
+    pending.append(contentsOf: added)
+    lastGridID = last.id
+  }
+
+  mutating func popNext(where isEligible: (VideoFeedItem) -> Bool) -> VideoFeedItem? {
+    while let video = pending.popFirst() {
+      if isEligible(video) { return video }
+    }
+    return nil
+  }
+
+  func hasNext(where isEligible: (VideoFeedItem) -> Bool) -> Bool {
+    pending.contains(where: isEligible)
   }
 }
 
@@ -306,7 +373,8 @@ final class VideoLikeCounter: ObservableObject {
   }
 
   /// Adds the likes already stored on this device, then asks the relays for
-  /// the notes not asked yet this session.
+  /// the notes not asked yet this session. Their replies and reposts are asked
+  /// for too, and go to the event store, which the screens count them from.
   func request(eventIDs: [String], nostrData: NostrData) {
     let newIDs = eventIDs.filter { !requestedIDs.contains($0) }
     guard !newIDs.isEmpty else { return }
@@ -335,6 +403,15 @@ final class VideoLikeCounter: ObservableObject {
         }
         self.tally = tally
       }
+      Task {
+        guard let filterJSON = Self.replyAndRepostFilterJSON(eventIDs: chunk) else { return }
+        let events = await EmbeddedEventLookup.query(
+          filterJSON: filterJSON,
+          relays: relayURLs,
+          stopsAtFirstEvent: false
+        ).events
+        events.forEach { RelayEventIngester.shared.submit($0) }
+      }
     }
   }
 
@@ -358,8 +435,21 @@ final class VideoLikeCounter: ObservableObject {
 
   /// Pure, so it is usable from any context (tests included).
   nonisolated static func filterJSON(eventIDs: [String]) -> String? {
+    filterJSON(kinds: [7], eventIDs: eventIDs)
+  }
+
+  /// A query of its own, so a much-liked note cannot use up the limit that
+  /// its replies need.
+  nonisolated static func replyAndRepostFilterJSON(eventIDs: [String]) -> String? {
+    filterJSON(
+      kinds: [1, 1111, LookupOnlyEventKind.voiceReply] + NIP18.repostKinds,
+      eventIDs: eventIDs
+    )
+  }
+
+  private nonisolated static func filterJSON(kinds: [Int], eventIDs: [String]) -> String? {
     let object: [String: Any] = [
-      "kinds": [7],
+      "kinds": kinds,
       "#e": eventIDs,
       "limit": reactionLimitPerQuery,
     ]

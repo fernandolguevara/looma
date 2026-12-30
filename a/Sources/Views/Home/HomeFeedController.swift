@@ -86,6 +86,8 @@ private struct HomeNextPostPresentation {
 }
 
 private struct HomeFeedScopedPresentation {
+  let identity: HomeFeedListIdentity
+  let leftAt: ContinuousClock.Instant
   let visibleItems: [FeedItem]
   let pendingNewerItems: [FeedItem]
   let olderCursor: FeedCursor?
@@ -94,6 +96,14 @@ private struct HomeFeedScopedPresentation {
   let olderPageWhenIdle: FeedOlderPageState
   let hasReachedOlderEnd: Bool
   let scrollOffsetPoints: Int
+  let readingPosition: FeedReadingPosition?
+
+  func recentPosition(for identity: HomeFeedListIdentity, now: ContinuousClock.Instant) -> FeedReadingPosition? {
+    guard self.identity == identity,
+      now < leftAt.advanced(by: HomeFeedController.readingPositionLifetime)
+    else { return nil }
+    return readingPosition
+  }
 }
 
 struct HomeFeedPresentationCache<Value> {
@@ -294,6 +304,8 @@ final class HomeFeedController: ObservableObject {
   /// request already uses it; Crew's own routing is exempt and ignores it.
   private(set) var allowsExternalRelayReads = false
   private(set) var listIdentity = HomeFeedListIdentity(scope: .global, owner: nil)
+  nonisolated static let readingPositionLifetime: Duration = .seconds(5 * 60)
+  private(set) var readingPosition: FeedReadingPosition?
   private var feedGeneration = 0
   private var olderLoadSequence = 0
   private var latestScrollOffsetPoints = 0
@@ -425,6 +437,20 @@ final class HomeFeedController: ObservableObject {
     return sectionPreviews.page(for: targetScope)
   }
 
+  func recentReadingPosition(
+    for scope: FeedScope, owner: String?, now: ContinuousClock.Instant
+  ) -> FeedReadingPosition? {
+    scopedPresentations.existingValue(for: scope)?.recentPosition(
+      for: HomeFeedListIdentity(scope: scope, owner: owner), now: now
+    )
+  }
+
+  func savedSectionFooter(for scope: FeedScope) -> FeedOlderPageState {
+    guard let presentation = scopedPresentations.existingValue(for: scope) else { return .available }
+    return presentation.hasReachedOlderEnd && presentation.olderBuffer.isEmpty
+      ? .reachedEnd : presentation.olderPageWhenIdle
+  }
+
   /// Every row retained by the bounded scope cache, deduplicated for local
   /// supplement hydration. This does not change relay ownership or scope.
   func retainedPresentationItems() -> [FeedItem] {
@@ -495,7 +521,8 @@ final class HomeFeedController: ObservableObject {
 
   @discardableResult
   func setScope(
-    _ scope: FeedScope, owner: String? = nil, bootstrapImmediately: Bool = true
+    _ scope: FeedScope, owner: String? = nil, bootstrapImmediately: Bool = true,
+    now: ContinuousClock.Instant = ContinuousClock().now
   ) -> Bool {
     let identity = HomeFeedListIdentity(scope: scope, owner: owner)
     guard self.scope != scope || listIdentity != identity else { return false }
@@ -504,7 +531,7 @@ final class HomeFeedController: ObservableObject {
     let previousScope = self.scope
     let previousGap = crewGap
     cancelCrewGapFill()
-    if !updatingCrew { saveCurrentPresentation() }
+    if !updatingCrew { saveCurrentPresentation(now: now) }
     listIdentity = identity
     feedGeneration += 1
     nextPostInsertionID = nil
@@ -544,12 +571,15 @@ final class HomeFeedController: ObservableObject {
         let floor = min(oldest, previousGap?.floor ?? oldest)
         if !added.isEmpty { startCrewGapFill(authors: added, floor: floor) }
       }
-    } else if let presentation = scopedPresentations.value(for: scope) {
-      restore(presentation)
     } else {
-      clearCurrentPresentation()
-      // The section opens with the rows its swipe preview showed.
-      if let page = sectionPreviews.page(for: scope) {
+      if let presentation = scopedPresentations.value(for: scope) {
+        restore(presentation, now: now)
+      } else {
+        clearCurrentPresentation()
+      }
+      // An earlier empty presentation can coexist with a prepared page. Keep
+      // the same rows the incoming collection was already showing.
+      if needsInitialContent, let page = sectionPreviews.page(for: scope) {
         _ = appendInitialVisibleItems(page)
       }
     }
@@ -803,9 +833,9 @@ final class HomeFeedController: ObservableObject {
         olderCursor = cursor
         jobOutcome = page.hasUnansweredSources ? .incomplete : .complete
         loadOlder(trigger: "bootstrap-filtered-page")
-      } else if page.exhausted {
+      } else if page.exhausted || page.hasCompletedEmptyHistory {
         hasReachedOlderEnd = true
-        jobOutcome = .complete
+        jobOutcome = page.hasUnansweredSources ? .incomplete : .complete
       } else {
         didFailInitialLoad = true
         jobOutcome = .failed
@@ -848,8 +878,10 @@ final class HomeFeedController: ObservableObject {
     reset(bootstrapImmediately: false)
   }
 
-  private func saveCurrentPresentation() {
+  private func saveCurrentPresentation(now: ContinuousClock.Instant = ContinuousClock().now) {
     scopedPresentations.store(HomeFeedScopedPresentation(
+      identity: listIdentity,
+      leftAt: now,
       visibleItems: visibleItems,
       pendingNewerItems: pendingNewerItems,
       olderCursor: olderCursor,
@@ -857,11 +889,12 @@ final class HomeFeedController: ObservableObject {
       olderBufferSource: olderBufferSource,
       olderPageWhenIdle: olderPageWhenIdle,
       hasReachedOlderEnd: hasReachedOlderEnd,
-      scrollOffsetPoints: latestScrollOffsetPoints
+      scrollOffsetPoints: latestScrollOffsetPoints,
+      readingPosition: readingPosition
     ), for: scope)
   }
 
-  private func restore(_ presentation: HomeFeedScopedPresentation) {
+  private func restore(_ presentation: HomeFeedScopedPresentation, now: ContinuousClock.Instant) {
     visibleItems = presentation.visibleItems
     pendingNewerItems = presentation.pendingNewerItems
     visibleIds = Set(presentation.visibleItems.map(\.id))
@@ -870,7 +903,9 @@ final class HomeFeedController: ObservableObject {
     olderBufferSource = presentation.olderBufferSource
     olderPageWhenIdle = presentation.olderPageWhenIdle
     hasReachedOlderEnd = presentation.hasReachedOlderEnd
-    latestScrollOffsetPoints = presentation.scrollOffsetPoints
+    let position = presentation.recentPosition(for: listIdentity, now: now)
+    readingPosition = position
+    latestScrollOffsetPoints = position == nil ? 0 : presentation.scrollOffsetPoints
   }
 
   private func clearCurrentPresentation() {
@@ -884,6 +919,12 @@ final class HomeFeedController: ObservableObject {
     olderPageWhenIdle = .available
     didFailInitialLoad = false
     latestScrollOffsetPoints = 0
+    readingPosition = nil
+  }
+
+  func recordReadingPosition(_ position: FeedReadingPosition?, for identity: HomeFeedListIdentity) {
+    guard identity == listIdentity else { return }
+    readingPosition = position
   }
 
   func recordScrollOffset(points: Int) {
@@ -1150,7 +1191,7 @@ final class HomeFeedController: ObservableObject {
     guard generation == feedGeneration, isViewportActive, !Task.isCancelled else { return .unavailable }
     presentNextPostCandidates(page.items)
     if nextPostPresentation?.didPresent == true { return .updated(newerCount: 1) }
-    return page.hasUnansweredSources ? .failed : .upToDate
+    return page.completedCoverage == .none ? .failed : .upToDate
   }
 
   private func presentNextPostCandidates(_ candidates: [FeedItem]) {
@@ -1291,7 +1332,11 @@ final class HomeFeedController: ObservableObject {
         return .failed
       }
       clearPendingNewer()
-      if page.hasUnansweredSources { return .failed }
+      if page.completedCoverage == .none { return .failed }
+      if visibleItems.isEmpty, page.hasCompletedEmptyHistory {
+        didFailInitialLoad = false
+        hasReachedOlderEnd = true
+      }
       logDebug("latest refresh completed scope=\(scope.debugDescription) newer=0 received=0")
       return .upToDate
     }
@@ -1316,7 +1361,7 @@ final class HomeFeedController: ObservableObject {
     if let newest = latestItems.first?.createdAt {
       nostrData.updateLastSeenDate(to: newest)
     }
-    if newerCount == 0, !hadPendingNewer, page.hasUnansweredSources {
+    if newerCount == 0, !hadPendingNewer, page.completedCoverage == .none {
       return .unavailable
     }
 
@@ -1383,6 +1428,15 @@ final class HomeFeedController: ObservableObject {
     let oldestVisible = visibleItems.last?.createdAtTimestamp ?? .min
     let missingItems = Self.uniqued(page.items + cached).filter {
       $0.createdAtTimestamp >= oldestVisible && !visibleIds.contains($0.id) && shows($0)
+    }
+    if visibleItems.isEmpty {
+      if !missingItems.isEmpty {
+        didFailInitialLoad = false
+        hasReachedOlderEnd = false
+      } else if page.hasCompletedEmptyHistory {
+        didFailInitialLoad = false
+        hasReachedOlderEnd = true
+      }
     }
     guard !missingItems.isEmpty else { return 0 }
 
@@ -1768,10 +1822,11 @@ final class HomeFeedController: ObservableObject {
         loadingProgress = nil
         if reattachedAppended > 0 {
           olderPageWhenIdle = .available
-        } else if page.exhausted {
+        } else if page.exhausted || (visibleItems.isEmpty && page.hasCompletedEmptyHistory) {
           hasReachedOlderEnd = true
         } else {
-          olderPageWhenIdle = advancedCursor == nil ? .retry : .available
+          olderPageWhenIdle = page.hasCompletedEmptyHistory ? .continueManually
+            : advancedCursor == nil ? .retry : .available
         }
       }
       return
@@ -1863,7 +1918,7 @@ final class HomeFeedController: ObservableObject {
       return
     }
 
-    if page.exhausted {
+    if page.exhausted || (visibleItems.isEmpty && page.hasCompletedEmptyHistory) {
       let cachedItems = await readCachedItems(
         for: scope, through: olderCursor?.date ?? oldestVisible,
         limit: olderPrefetchPageSize, excluding: visibleIds
@@ -1892,11 +1947,11 @@ final class HomeFeedController: ObservableObject {
       automaticBoundaryAdvanceCount < maximumAutomaticBoundaryAdvances
     else {
       isLoadingOlder = false
-      olderPageWhenIdle = advancedCursor == nil ? .retry : .continueManually
+      olderPageWhenIdle = advancedCursor == nil && !page.hasCompletedEmptyHistory ? .retry : .continueManually
       logDebug(
         "older boundary advance paused request#\(requestID) state=\(olderPageWhenIdle) scope=\(scope.debugDescription)"
       )
-      if visibleItems.isEmpty {
+      if visibleItems.isEmpty, olderPageWhenIdle == .retry {
         didFailInitialLoad = true
       }
       return

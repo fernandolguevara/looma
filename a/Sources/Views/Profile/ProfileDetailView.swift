@@ -15,7 +15,6 @@ struct ProfileDetailView: View {
   @EnvironmentObject private var coordinator: Coordinator
   @EnvironmentObject private var mediaPresenter: EventMediaPresenter
   @Environment(\.modelContext) private var modelContext
-  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
   // SWIFT DATA OBJECTS
   let publicKey: String
@@ -30,7 +29,6 @@ struct ProfileDetailView: View {
 
   @State private var principalOpacity: Double = 1.0
   @State private var yOffset: CGFloat = 0
-  @State private var isPublishingFollow = false
   @State private var followStateOverride: Bool?
   @State private var showKeyGenerator = false
   @State private var showPublishedRelays = false
@@ -39,7 +37,7 @@ struct ProfileDetailView: View {
   @State private var isPublishingModeration = false
   @State private var profileMetadataRequest: ProfileSearchRequest?
   @State private var isProfileVisible = false
-  @State private var selectedFeedFilter: ProfileFeedFilter = .all
+  @State private var activitySelection = ProfileActivitySelection()
   /// Whether this profile's own write relays, outside the selected account's
   /// configured set, are waiting for External Relay Reads approval.
   @State private var externalRelayAccess: ProfileExternalRelayAccess = .checking
@@ -57,6 +55,9 @@ struct ProfileDetailView: View {
   @State private var avatarRetry = 0
   @State private var bannerRetry = 0
   @StateObject private var profileFeedController = HomeFeedController()
+  @StateObject private var articles = ProfileArticlesController()
+  @ObservedObject private var network = NetworkPathMonitor.shared
+  @State private var articlePageTask: Task<Void, Never>?
   @StateObject private var supplementStore = FeedEventSupplementStore()
   @StateObject private var eventPresenter = FeedEventPresenter()
   @StateObject private var pullRefresh = FeedPullRefresh()
@@ -153,9 +154,31 @@ struct ProfileDetailView: View {
   }
 
   // EVENTS OF USER
+  private var selectedFeedFilter: ProfileFeedFilter { activitySelection.filter }
+
   var textNotes: [FeedItem] {
     profileFeedController.visibleItems.filter { item in
       selectedFeedFilter.matches(item) && !contentSafety.shouldHide(feedItem: item)
+    }
+  }
+
+  private var articleScope: ProfileArticlesScope {
+    ProfileArticlesScope(author: publicKey,
+      activeRelays: nostrData.storedRelays.activeRelayAddresses.compactMap(URL.init(string:)),
+      allowsExternalRelayReads: externalRelayReadsAllowed,
+      canUseNetwork: nostrData.isNetworkEnabled && network.isConnected,
+      dataEpoch: nostrData.localDataEpoch, viewer: currentUserPublicKey)
+  }
+
+  private var articleTaskScope: ProfileArticlesScope? {
+    selectedFeedFilter == .articles && !isProfileBlocked ? articleScope : nil
+  }
+
+  private var articleRows: [ProfileArticleRow] {
+    articles.rows.filter {
+      $0.article.article.publicKey == publicKey.lowercased()
+        && !NIP40.hasExpired($0.article.expiresAt)
+        && !contentSafety.shouldHide(eventID: $0.article.reference.id, authorPublicKey: publicKey)
     }
   }
 
@@ -200,13 +223,14 @@ struct ProfileDetailView: View {
         nostrData: nostrData,
         allowsExternalRelayReads: externalRelayReadsAllowed
       )
-      profileFeedController.setViewportActive(true)
+      profileFeedController.setViewportActive(selectedFeedFilter != .articles)
       supplementStore.configure(modelContainer: nostrData.modelContainer, nostrData: nostrData)
+      let activityFilter = selectedFeedFilter == .articles ? ProfileFeedFilter.all : selectedFeedFilter
       profileFeedController.setDisplayedItemFilter { [contentSafety] item in
-        selectedFeedFilter.matches(item) && !contentSafety.shouldHide(feedItem: item)
+        activityFilter.matches(item) && !contentSafety.shouldHide(feedItem: item)
       }
       profileFeedController.setScope(
-        selectedFeedFilter.scope(publicKey: publicKey),
+        activityFilter.scope(publicKey: publicKey),
         bootstrapImmediately: false
       )
       refreshDisplayedProfileMetadata()
@@ -219,8 +243,18 @@ struct ProfileDetailView: View {
       if let currentUserPublicKey {
         nostrData.fetchContactList(forPublicKey: currentUserPublicKey)
       }
-      await profileFeedController.bootstrapLatestPage()
-      refreshFeedSupplements()
+      if selectedFeedFilter != .articles {
+        await profileFeedController.bootstrapLatestPage()
+        refreshFeedSupplements()
+      }
+    }
+    .task(id: articleTaskScope) {
+      guard let scope = articleTaskScope else { return }
+      await articles.load(scope, modelContainer: nostrData.modelContainer)
+    }
+    .onChange(of: articleTaskScope) {
+      articlePageTask?.cancel()
+      articlePageTask = nil
     }
     .task(id: "\(publicKey)|\(userProfile.nip05)") {
       await verifyDisplayedProfileNIP05IfNeeded()
@@ -234,17 +268,23 @@ struct ProfileDetailView: View {
     .onChange(of: currentUserPublicKey) { _, publicKey in
       supplementStore.updateSelectionPublicKey(publicKey)
     }
-    .onChange(of: selectedFeedFilter) { _, newFilter in
+    .onChange(of: selectedFeedFilter) { previous, newFilter in
+      if newFilter == .articles {
+        profileFeedController.setViewportActive(false)
+        return
+      }
       profileFeedController.setDisplayedItemFilter { [contentSafety] item in
         newFilter.matches(item) && !contentSafety.shouldHide(feedItem: item)
       }
       // Reposts have their own scope and paging position; the other filters
       // share the profile's posts.
-      if profileFeedController.setScope(
+      let changedScope = profileFeedController.setScope(
         newFilter.scope(publicKey: publicKey), bootstrapImmediately: false
-      ) {
+      )
+      profileFeedController.setViewportActive(isProfileVisible)
+      if changedScope || previous == .articles {
         Task { await loadProfileFeed(for: newFilter) }
-      } else if textNotes.isEmpty {
+      } else if textNotes.isEmpty, newFilter.isExistingActivityFilter {
         loadOlderProfilePosts()
       }
     }
@@ -256,7 +296,7 @@ struct ProfileDetailView: View {
     }
     .onAppear {
       isProfileVisible = true
-      profileFeedController.setViewportActive(true)
+      profileFeedController.setViewportActive(selectedFeedFilter != .articles)
       if profileObserverID == nil {
         profileObserverID = nostrData.observePersistedProfiles {
           Task { @MainActor in
@@ -275,6 +315,8 @@ struct ProfileDetailView: View {
     .onDisappear {
       isProfileVisible = false
       pullRefresh.reset()
+      articlePageTask?.cancel()
+      articlePageTask = nil
       profileFeedController.setViewportActive(false)
       profileMetadataRequest?.cancel()
       profileMetadataRequest = nil
@@ -489,48 +531,63 @@ struct ProfileDetailView: View {
   }
 
   private var profileFeedList: some View {
-    FeedCollectionView(
+    let showsArticles = selectedFeedFilter == .articles
+    let rows: [ProfileActivityRow] = showsArticles ? articleRows.map(ProfileActivityRow.article) : textNotes.map {
+      .note(ProfileFeedRow(item: $0, supplement: supplementStore.supplement(for: $0)))
+    }
+    return FeedCollectionView(
       header: profileHeaderState,
-      rows: textNotes.map { item in
-        ProfileFeedRow(item: item, supplement: supplementStore.supplement(for: item))
-      },
-      footer: ProfileFeedFooterState(
-        pageState: profileFeedController.footerPageState(isEmpty: textNotes.isEmpty),
-        filter: selectedFeedFilter,
-        isEmpty: textNotes.isEmpty
-      ),
+      rows: rows,
+      footer: activityFooterState(isEmpty: rows.isEmpty),
       rowSpacing: 16,
       contentInsets: NSDirectionalEdgeInsets(top: 0, leading: 0, bottom: 16, trailing: 0),
       headerContent: { state in
         VStack(spacing: 0) {
-          profileHeader(
-            username: state.username,
-            avatarUrl: state.avatarURL,
-            avatarRetry: state.avatarRetry,
-            bannerImage: state.bannerImage,
-            followedBy: state.followedBy,
-            publicKey: publicKey
-          )
-          profileFeedPicker
-          if let approval = state.externalRelayApproval {
-            externalRelayApprovalCard(approval)
+          if let bannerImage = state.bannerImage {
+            ProfileBannerView(image: bannerImage)
           }
+          VStack(spacing: 0) {
+            profileHeaderDetails(
+              username: state.username,
+              avatarUrl: state.avatarURL,
+              avatarRetry: state.avatarRetry,
+              hasBanner: state.bannerImage != nil,
+              followedBy: state.followedBy,
+              publicKey: publicKey
+            )
+            ProfileActivityPicker(selection: activitySelection)
+            if let approval = state.externalRelayApproval {
+              externalRelayApprovalCard(approval)
+            }
+          }
+          .frame(maxWidth: ReadingColumn.width)
+          .frame(maxWidth: .infinity)
           Divider()
         }
         .feedCellEnvironment(cellEnvironment)
       },
       rowContent: { row in
         VStack(spacing: EventCardLayoutMetrics.dividerSpacing) {
-          FeedEventView(feedItem: row.item, supplement: row.supplement)
-            .equatable()
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal)
+          Group {
+            switch row {
+            case .note(let note):
+              FeedEventView(feedItem: note.item, supplement: note.supplement).equatable()
+            case .article(let article):
+              profileArticleCard(article)
+            }
+          }
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .padding(.horizontal)
           Divider()
         }
+        .frame(maxWidth: ReadingColumn.width)
+        .frame(maxWidth: .infinity)
         .feedCellEnvironment(cellEnvironment)
       },
       footerContent: { state in
-        olderProfileFeedLoader(state)
+        profileActivityFooter(state)
+          .frame(maxWidth: ReadingColumn.width)
+          .frame(maxWidth: .infinity)
           .feedCellEnvironment(cellEnvironment)
       },
       onNearEnd: { loadOlderProfilePosts(automatically: true) },
@@ -544,10 +601,34 @@ struct ProfileDetailView: View {
         }
       },
       onPrefetchRows: { rows in
-        EventRenderCache.shared.prerender(rows.map { EventViewModel(feedItem: $0.item) })
+        EventRenderCache.shared.prerender(rows.compactMap {
+          guard case .note(let row) = $0 else { return nil }
+          return EventViewModel(feedItem: row.item)
+        })
       }
     )
     .ignoresSafeArea(.container, edges: .vertical)
+  }
+
+  @ViewBuilder
+  private func profileArticleCard(_ row: ProfileArticleRow) -> some View {
+    if row.article.contentPresentation(hideGeneralWarnings: coordinator.hideGeneralContentWarnings)
+      == .sensitiveUnavailable {
+      let reason = ContentSafetyPolicy.contentWarning(from: row.article.tags).reason
+      let canOpen = row.article.contentPresentation(hideGeneralWarnings: false) == .display
+      SensitiveContentUnavailableView(reason: reason.isEmpty ? "Sensitive content" : reason,
+        onViewAnyway: canOpen ? { navigation.push(.article(.address(row.address))) } : nil)
+    } else {
+      ThreadArticleCard(address: row.address, article: row.article.article)
+    }
+  }
+
+  private func loadOlderArticles() {
+    guard articlePageTask == nil, articleTaskScope != nil else { return }
+    articlePageTask = Task {
+      defer { if !Task.isCancelled { articlePageTask = nil } }
+      await articles.loadOlder()
+    }
   }
 
   private func externalRelayApprovalCard(_ approval: ProfileExternalRelayApproval) -> some View {
@@ -617,8 +698,10 @@ struct ProfileDetailView: View {
       externalRelayApprovalPublicKey = keyManager.selectedPublicKeyHex
       externalRelayAccess = .allowed
       profileFeedController.setAllowsExternalRelayReads(true)
-      await profileFeedController.refreshProfilePosts()
-      refreshFeedSupplements()
+      if selectedFeedFilter != .articles {
+        await profileFeedController.refreshProfilePosts()
+        refreshFeedSupplements()
+      }
       await ProfileMetadataHydrator.shared.hydrate(
         publicKeys: [publicKey],
         nostrData: nostrData,
@@ -638,7 +721,7 @@ struct ProfileDetailView: View {
         bannerRetry += 1
       }
       refreshDisplayedProfileMetadata()
-      async let refreshedPosts = profileFeedController.refreshProfilePosts()
+      async let refreshedPosts: Void = refreshSelectedProfileActivity()
       nostrData.fetchContactList(forPublicKey: publicKey, force: true, rescanFollowers: true)
       await ProfileMetadataHydrator.shared.hydrate(
         publicKeys: [publicKey],
@@ -647,7 +730,15 @@ struct ProfileDetailView: View {
         asksAuthorWriteRelays: externalRelayReadsAllowed || isCurrentUserProfile
       )
       _ = await refreshedPosts
-      refreshFeedSupplements()
+      if selectedFeedFilter != .articles { refreshFeedSupplements() }
+    }
+  }
+
+  private func refreshSelectedProfileActivity() async {
+    if selectedFeedFilter == .articles {
+      await articles.load(articleScope, modelContainer: nostrData.modelContainer, refresh: true)
+    } else {
+      await profileFeedController.refreshProfilePosts()
     }
   }
 
@@ -679,7 +770,6 @@ struct ProfileDetailView: View {
       isCurrentUserProfile: isCurrentUserProfile,
       canSign: keyManager.selectedPrivateKeyHex != nil,
       followedBy: followedBySummary,
-      selectedFeedFilter: selectedFeedFilter,
       externalRelayApproval: externalRelayApproval
     )
   }
@@ -705,60 +795,92 @@ struct ProfileDetailView: View {
     )
   }
 
-  @ViewBuilder
-  private func olderProfileFeedLoader(_ state: ProfileFeedFooterState) -> some View {
-    switch state.pageState {
-    case .available where state.isEmpty:
-      VStack(spacing: 10) {
-        Text(state.filter.loadedEmptyMessage)
-          .font(.footnote)
-          .foregroundStyle(.secondary)
+  private func activityFooterState(isEmpty: Bool) -> ProfileActivityFooter {
+    let filter = selectedFeedFilter
+    let heading = isEmpty ? filter.loadedEmptyMessage : nil
+    if filter == .articles {
+      if articles.isLoading { return .loading(filter.initialLoadingAccessibilityLabel) }
+      if articles.shouldRetry { return .action(.retryArticles, heading: heading) }
+      if articles.canLoadOlder { return .action(.searchArticles, heading: heading) }
+      if !articles.hasReadHistory {
+        return isEmpty ? .message("No articles saved", detail: "Pull to refresh when your relays are available.") : .hidden
+      }
+      return historyEnd(for: filter, isEmpty: isEmpty)
+    }
 
-        Button("Search Earlier") {
-          loadOlderProfilePosts()
+    switch profileFeedController.footerPageState(isEmpty: isEmpty) {
+    case .loading:
+      return .loading(isEmpty ? filter.initialLoadingAccessibilityLabel : "Loading older posts")
+    case .available, .continueManually:
+      return .action(.searchPosts, heading: heading)
+    case .retry:
+      return .action(.retryPosts, heading: heading)
+    case .reachedEnd:
+      return historyEnd(for: filter, isEmpty: isEmpty)
+    case .hidden:
+      return .hidden
+    }
+  }
+
+  private func historyEnd(for filter: ProfileFeedFilter, isEmpty: Bool) -> ProfileActivityFooter {
+    if isEmpty {
+      return .message(filter.emptyMessage, detail: "No matches in the loaded history.")
+    }
+    return .message(filter.endMessage, detail: nil)
+  }
+
+  @ViewBuilder
+  private func profileActivityFooter(_ state: ProfileActivityFooter) -> some View {
+    switch state {
+    case .loading(let label):
+      EventCardSkeleton(accessibilityLabel: label, fadesBottom: true)
+        .padding(.horizontal)
+        .opacity(0.9)
+    case .action(let action, let heading):
+      profileFooterStatus(heading: heading, verticalPadding: heading == nil ? 4 : 12) {
+        Button(action.title) {
+          switch action {
+          case .searchPosts, .retryPosts: loadOlderProfilePosts()
+          case .searchArticles, .retryArticles: loadOlderArticles()
+          }
         }
         .buttonStyle(.inlineAction)
       }
-      .frame(maxWidth: .infinity)
-      .padding(.vertical, 18)
-    case .loading:
-      EventCardSkeleton(
-        accessibilityLabel: state.isEmpty
-          ? state.filter.initialLoadingAccessibilityLabel
-          : "Loading older posts",
-        fadesBottom: true
-      )
-        .padding(.horizontal)
-        .opacity(0.9)
-    case .available, .continueManually, .retry:
-      Button(state.pageState == .retry ? "Retry Loading Earlier Posts" : "Search Earlier") {
-        loadOlderProfilePosts()
+    case .message(let heading, let detail):
+      profileFooterStatus(heading: detail == nil ? nil : heading) {
+        Text(detail ?? heading)
+          .font(.footnote)
+          .foregroundStyle(.secondary)
       }
-      .buttonStyle(.inlineAction)
-      .frame(maxWidth: .infinity)
-      .padding(.vertical, 4)
-    case .reachedEnd:
-      Text(state.isEmpty ? state.filter.emptyMessage : state.filter.endMessage)
-        .font(.footnote)
-        .foregroundStyle(.secondary)
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 12)
     case .hidden:
       EmptyView()
     }
+  }
+
+  private func profileFooterStatus<Content: View>(
+    heading: String?, verticalPadding: CGFloat = 12, @ViewBuilder content: () -> Content
+  ) -> some View {
+    VStack(spacing: 4) {
+      if let heading { Text(heading).font(.subheadline.weight(.semibold)) }
+      content()
+    }
+    .multilineTextAlignment(.center)
+    .frame(maxWidth: .infinity)
+    .padding(.horizontal, 16)
+    .padding(.vertical, verticalPadding)
   }
 
   private func loadProfileFeed(for filter: ProfileFeedFilter) async {
     await profileFeedController.bootstrapLatestPage()
     guard selectedFeedFilter == filter else { return }
     refreshFeedSupplements()
-    if textNotes.isEmpty {
+    if textNotes.isEmpty, filter.isExistingActivityFilter {
       loadOlderProfilePosts()
     }
   }
 
   private func loadOlderProfilePosts(automatically: Bool = false) {
-    guard isProfileVisible,
+    guard isProfileVisible, selectedFeedFilter != .articles,
       profileFeedController.canLoadOlder,
       !profileFeedController.isLoadingOlder
     else {
@@ -769,32 +891,6 @@ struct ProfileDetailView: View {
       trigger: automatically ? "profile-near-end" : "profile-footer",
       automatically: automatically
     )
-  }
-
-  @ViewBuilder
-  private var profileFeedPicker: some View {
-    if dynamicTypeSize.isAccessibilitySize {
-      LabeledContent("Profile activity") {
-        Picker("Profile activity", selection: $selectedFeedFilter) {
-          ForEach(ProfileFeedFilter.allCases) { filter in
-            Text(filter.title).tag(filter)
-          }
-        }
-        .labelsHidden()
-        .pickerStyle(.menu)
-      }
-      .padding(.horizontal, 16)
-      .padding(.bottom, 12)
-    } else {
-      Picker("Profile activity", selection: $selectedFeedFilter) {
-        ForEach(ProfileFeedFilter.allCases) { filter in
-          Text(filter.title).tag(filter)
-        }
-      }
-      .pickerStyle(.segmented)
-      .padding(.horizontal, 16)
-      .padding(.bottom, 12)
-    }
   }
 
   private var profileDisplayTitle: String {
@@ -811,32 +907,6 @@ struct ProfileDetailView: View {
       selectedPublicKeyHex: currentUserPublicKey,
       allowsExternalRelayReads: !keyManager.requiresAuthenticationForExternalRelayReads
     )
-  }
-
-  /// A decoded banner runs edge to edge above the padded details.
-  @ViewBuilder
-  private func profileHeader(
-    username: String,
-    avatarUrl: URL?,
-    avatarRetry: Int,
-    bannerImage: UIImage?,
-    followedBy: ProfileFollowedBySummary?,
-    publicKey: String
-  ) -> some View {
-    VStack(alignment: .leading, spacing: 0) {
-      if let bannerImage {
-        ProfileBannerView(image: bannerImage)
-      }
-
-      profileHeaderDetails(
-        username: username,
-        avatarUrl: avatarUrl,
-        avatarRetry: avatarRetry,
-        hasBanner: bannerImage != nil,
-        followedBy: followedBy,
-        publicKey: publicKey
-      )
-    }
   }
 
   @ViewBuilder
@@ -1121,18 +1191,12 @@ struct ProfileDetailView: View {
         .frame(maxWidth: .infinity)
       } else {
         Button(action: toggleFollow) {
-          Group {
-            if isPublishingFollow {
-              ProgressView()
-                .tint(isFollowing ? Color.primary : Color(uiColor: .systemBackground))
-            } else {
-              Text(followButtonTitle)
-            }
-          }
-          .frame(maxWidth: .infinity, minHeight: ProfileActionButtonStyle.height)
+          Text(followButtonTitle)
+            .skeletonShimmer(isActive: isPublishingFollow)
+            .frame(maxWidth: .infinity, minHeight: ProfileActionButtonStyle.height)
         }
         .buttonStyle(ProfileActionButtonStyle(kind: isFollowing ? .secondary : .primary))
-        .disabled(isPublishingFollow)
+        .accessibilityValue(isPublishingFollow ? "Updating" : "")
         .frame(maxWidth: .infinity)
 
         messageButton
@@ -1281,6 +1345,10 @@ struct ProfileDetailView: View {
     nostrData.storedRelays.activeRelayAddresses.compactMap(URL.init(string:))
   }
 
+  private var isPublishingFollow: Bool {
+    eventPresenter.publishingFollowTargets.contains(publicKey)
+  }
+
   private func toggleFollow() {
     guard !isPublishingFollow else { return }
 
@@ -1290,9 +1358,7 @@ struct ProfileDetailView: View {
     }
 
     let shouldFollow = !isFollowing
-    isPublishingFollow = true
     Task { @MainActor in
-      defer { isPublishingFollow = false }
       if let isFollowing = await FollowListChange.publish(
         targetPublicKey: publicKey,
         shouldFollow: shouldFollow,
@@ -1333,7 +1399,6 @@ private struct ProfileHeaderState: Equatable {
   let isCurrentUserProfile: Bool
   let canSign: Bool
   let followedBy: ProfileFollowedBySummary?
-  let selectedFeedFilter: ProfileFeedFilter
   let externalRelayApproval: ProfileExternalRelayApproval?
 }
 
@@ -1657,6 +1722,17 @@ enum ProfileFeedFilter: String, CaseIterable, Identifiable {
   case replies
   case reposts
   case mentions
+  case articles
+  case polls
+  case media
+  case voice
+
+  var isExistingActivityFilter: Bool {
+    switch self {
+    case .all, .posts, .replies, .reposts, .mentions: true
+    case .articles, .polls, .media, .voice: false
+    }
+  }
 
   var id: String { rawValue }
 
@@ -1671,6 +1747,10 @@ enum ProfileFeedFilter: String, CaseIterable, Identifiable {
     case .replies: return "Replies"
     case .reposts: return "Reposts"
     case .mentions: return "Mentions"
+    case .articles: return "Articles"
+    case .polls: return "Polls"
+    case .media: return "Media"
+    case .voice: return "Voice"
     }
   }
 
@@ -1681,6 +1761,10 @@ enum ProfileFeedFilter: String, CaseIterable, Identifiable {
     case .replies: return "Loading replies"
     case .reposts: return "Loading reposts"
     case .mentions: return "Loading mentions"
+    case .articles: return "Loading articles"
+    case .polls: return "Loading polls"
+    case .media: return "Loading media"
+    case .voice: return "Loading voice posts"
     }
   }
 
@@ -1691,6 +1775,10 @@ enum ProfileFeedFilter: String, CaseIterable, Identifiable {
     case .replies: return "No replies"
     case .reposts: return "No reposts"
     case .mentions: return "No mentions"
+    case .articles: return "No articles"
+    case .polls: return "No polls"
+    case .media: return "No media"
+    case .voice: return "No voice posts"
     }
   }
 
@@ -1701,6 +1789,10 @@ enum ProfileFeedFilter: String, CaseIterable, Identifiable {
     case .replies: return "No replies in loaded history"
     case .reposts: return "No reposts in loaded history"
     case .mentions: return "No mentions in loaded history"
+    case .articles: return "No articles in loaded history"
+    case .polls: return "No polls in loaded history"
+    case .media: return "No media in loaded history"
+    case .voice: return "No voice posts in loaded history"
     }
   }
 
@@ -1711,6 +1803,10 @@ enum ProfileFeedFilter: String, CaseIterable, Identifiable {
     case .replies: return "No earlier replies"
     case .reposts: return "No earlier reposts"
     case .mentions: return "No earlier mentions"
+    case .articles: return "No earlier articles"
+    case .polls: return "No earlier polls"
+    case .media: return "No earlier media"
+    case .voice: return "No earlier voice posts"
     }
   }
 
@@ -1726,6 +1822,15 @@ enum ProfileFeedFilter: String, CaseIterable, Identifiable {
       return item.repost != nil
     case .mentions:
       return item.repost == nil && !item.isReply && isMention(item)
+    case .articles:
+      return false
+    case .polls:
+      return item.repost == nil && item.poll != nil
+    case .media:
+      return item.repost == nil && hasMedia(item)
+    case .voice:
+      guard item.repost == nil, case .voiceMessage = item.typedContent else { return false }
+      return true
     }
   }
 
@@ -1734,12 +1839,22 @@ enum ProfileFeedFilter: String, CaseIterable, Identifiable {
       $0.id.lowercased() == "p" && $0.values.first?.isEmpty == false
     } || !NIP27.profileMentionPublicKeys(in: item.content).isEmpty
   }
-}
 
-private struct ProfileFeedFooterState: Equatable {
-  let pageState: FeedOlderPageState
-  let filter: ProfileFeedFilter
-  let isEmpty: Bool
+  private func hasMedia(_ item: FeedItem) -> Bool {
+    switch item.typedContent {
+    case .picture, .video:
+      return true
+    case .fileMetadata(let file):
+      return file.mediaKind == .image || file.mediaKind == .video
+    case .none:
+      guard item.content.localizedCaseInsensitiveContains("http")
+        || item.tags.contains(where: { $0.id == "imeta" }) else { return false }
+      let content = EventRenderCache.shared.rendered(id: item.eventId, content: item.content, tags: item.tags)
+      return !content.mediaItems.isEmpty || content.youTube != nil
+    default:
+      return false
+    }
+  }
 }
 
 private struct ProfileFeedRow: Identifiable, Equatable {
@@ -1747,6 +1862,37 @@ private struct ProfileFeedRow: Identifiable, Equatable {
   let supplement: FeedEventSupplement?
 
   var id: String { item.id }
+}
+
+private enum ProfileActivityRow: Identifiable, Equatable {
+  case note(ProfileFeedRow)
+  case article(ProfileArticleRow)
+
+  var id: String {
+    switch self {
+    case .note(let row): row.id
+    case .article(let row): row.id
+    }
+  }
+}
+
+private enum ProfileActivityFooter: Equatable {
+  case loading(String)
+  case action(ProfileHistoryAction, heading: String?)
+  case message(String, detail: String?)
+  case hidden
+}
+
+private enum ProfileHistoryAction {
+  case searchPosts, retryPosts, searchArticles, retryArticles
+
+  var title: LocalizedStringKey {
+    switch self {
+    case .searchPosts, .searchArticles: "Search Earlier"
+    case .retryPosts: "Retry Loading Earlier Posts"
+    case .retryArticles: "Retry Loading Articles"
+    }
+  }
 }
 
 private enum ProfileActionButtonKind {

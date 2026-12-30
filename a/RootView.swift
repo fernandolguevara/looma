@@ -96,11 +96,13 @@ struct RootView: View {
   @EnvironmentObject var nostrData: NostrData
   @Environment(\.horizontalSizeClass) private var horizontalSizeClass
   @Environment(\.scenePhase) private var scenePhase
+  @Environment(\.modelContext) private var modelContext
   @State private var authenticatingSidebarKey: String?
   @State private var columnVisibility: NavigationSplitViewVisibility = .detailOnly
   @State private var isSidebarSheetPresented = false
   @StateObject private var compactSidebarNavigation = AppNavigation()
   @State private var isNewPostSheetPresented = false
+  @State private var articleWorkspace: ArticleComposerModel?
   @State private var isComposerKeySetupPresented = false
   @State private var isLaunchCurtainPresented = true
   @State private var canStartInitialHomeLoad = false
@@ -148,22 +150,29 @@ struct RootView: View {
   var body: some View {
     ZStack {
       Group {
-        appShell
-          .safeAreaInset(edge: .top, spacing: 0) {
-            VStack(spacing: 0) {
-              if !isLaunchCurtainPresented {
-                ConnectivityNoticeBar(monitor: networkPathMonitor)
-              }
-              if !isLaunchCurtainPresented, appAccessState.allowsPrimaryChrome,
-                let notice = activeModerationNotice {
-                ModerationRestrictionNotice(
-                  notice: notice,
-                  onOpen: { openModerationNotice(notice) },
-                  onDismiss: { moderation.acknowledgeNotice(notice.id) }
-                )
-              }
-            }
+        // The notices sit above the whole shell and push it down. As a safe
+        // area inset they were drawn over the navigation bars' buttons.
+        VStack(spacing: 0) {
+          if !isLaunchCurtainPresented {
+            ConnectivityNoticeBar(monitor: networkPathMonitor)
           }
+          if !isLaunchCurtainPresented, appAccessState.allowsPrimaryChrome,
+            let notice = activeModerationNotice {
+            ModerationRestrictionNotice(
+              notice: notice,
+              onOpen: { openModerationNotice(notice) },
+              onDismiss: { moderation.acknowledgeNotice(notice.id) }
+            )
+          } else if !isLaunchCurtainPresented, appAccessState.allowsPrimaryChrome,
+            keyManager.selectedPrivateKeyHex != nil {
+            RelayRiskNotice(
+              storedRelays: storedRelays,
+              isOnline: networkPathMonitor.isConnected && nostrData.isNetworkEnabled,
+              onReview: { activeTabNavigation.push(.relays) }
+            )
+          }
+          appShell
+        }
 
         // MARK: - Quick ephemeral notifications
 
@@ -266,6 +275,9 @@ struct RootView: View {
       synchronizeContentSafety(force: true)
       activateForegroundActivityNotifications()
       activateMessagingInbox(forceRefresh: true)
+    }
+    .task(id: "\(keyManager.selectedKey)|\(scenePhase == .active)|\(networkPathMonitor.isConnected)|\(nostrData.isNetworkEnabled)") {
+      resumeArticleDrafts()
     }
     .task(id: "\(scenePhase == .active)|\(keyManager.selectedKey)") {
       guard scenePhase == .active else { return }
@@ -385,8 +397,10 @@ struct RootView: View {
         EphemeralNotificationView()
       }
     }
-    .sheet(isPresented: $isNewPostSheetPresented) {
-      NewEventView(focusesOnOpen: true)
+    .sheet(isPresented: $isNewPostSheetPresented, onDismiss: {
+      if articleWorkspace?.hasPendingDrafts == true { resumeArticleDrafts() }
+    }) {
+      NewEventView(focusesOnOpen: true, articleWorkspace: articleWorkspace)
         .environmentObject(coordinator)
         .environmentObject(keyManager)
         .environmentObject(nostrData)
@@ -481,7 +495,7 @@ extension RootView {
   private var compactTabShell: some View {
     TabView(selection: $selectedTab) {
       Tab(value: PrimaryTab.home) {
-        AppNavigationContainer(navigation: navigation) {
+        tabRoot(navigation) {
           homeScreen
         }
       } label: {
@@ -489,7 +503,7 @@ extension RootView {
       }
 
       Tab(value: PrimaryTab.notifications) {
-        AppNavigationContainer(navigation: activityNavigation) {
+        tabRoot(activityNavigation) {
           NotificationsView(
             onMenuTap: showSidebar,
             onNewPostTap: openNewPost
@@ -500,7 +514,7 @@ extension RootView {
       }
 
       Tab(value: PrimaryTab.messages) {
-        AppNavigationContainer(navigation: messagesNavigation) {
+        tabRoot(messagesNavigation) {
           SigningActionAccessGate(
             action: .openMessages,
             scope: messagesNavigation.messagingAccessScope,
@@ -517,7 +531,7 @@ extension RootView {
       }
 
       Tab(value: PrimaryTab.profile) {
-        AppNavigationContainer(navigation: profileNavigation) {
+        tabRoot(profileNavigation, appliesReadingColumn: false) {
           profileTabRoot
         }
       } label: {
@@ -525,7 +539,7 @@ extension RootView {
       }
 
       Tab(value: PrimaryTab.search, role: .search) {
-        AppNavigationContainer(navigation: searchNavigation) {
+        tabRoot(searchNavigation) {
           SearchView(
             onMenuTap: showSidebar,
             onNewPostTap: openNewPost
@@ -537,6 +551,23 @@ extension RootView {
     }
     .tint(.primary)
     .tabBarMinimizeBehavior(.onScrollDown)
+    // iPadOS puts the tab bar of a regular-width TabView at the top, and has
+    // no option for its position. A compact one keeps it at the bottom, as on
+    // iPhone; `tabRoot` gives the screens their real size class back.
+    .environment(\.horizontalSizeClass, .compact)
+  }
+
+  private func tabRoot(
+    _ navigation: AppNavigation,
+    appliesReadingColumn: Bool = true,
+    @ViewBuilder content: @escaping () -> some View
+  ) -> some View {
+    AppNavigationContainer(
+      navigation: navigation,
+      appliesReadingColumn: appliesReadingColumn,
+      content: content
+    )
+      .environment(\.horizontalSizeClass, horizontalSizeClass)
   }
 
   private func tabLabel(_ title: String, systemImage: String, tab: PrimaryTab) -> some View {
@@ -977,7 +1008,29 @@ extension RootView {
       return
     }
 
+    resumeArticleDrafts(shouldSync: false)
     isNewPostSheetPresented = true
+  }
+
+  private func resumeArticleDrafts(shouldSync: Bool = true) {
+    guard keyManager.canSignWithSelectedIdentity,
+      let owner = keyManager.selectedPublicKeyHex, let key = keyManager.selectedPrivateKeyHex else {
+      articleWorkspace?.endSession()
+      articleWorkspace = nil
+      return
+    }
+    if articleWorkspace?.owner != owner {
+      articleWorkspace?.endSession()
+      articleWorkspace = ArticleComposerModel.workspace(owner: owner)
+    }
+    guard shouldSync, scenePhase == .active, let workspace = articleWorkspace,
+      workspace.hasLocalWorkspace, workspace.hasCachedPrivateStorage else { return }
+    workspace.load()
+    let write = ArticlePrivateRelayTargets.writes(owner: owner, relays: storedRelays, context: modelContext)
+    workspace.scheduleSync(key: key, writeRelays: write, discoverRelays: true) {
+      [keyManager, nostrData, networkPathMonitor] in
+      keyManager.selectedPublicKeyHex == owner && nostrData.isNetworkEnabled && networkPathMonitor.isConnected
+    }
   }
 
   func showSidebar() {
@@ -1063,17 +1116,17 @@ extension RootView {
 
       if didAdoptPublishedRelays {
         nostrData.bootstrapConfiguredRelays()
+      }
+
+      if scenePhase != .background, harvest != nil || didAdoptPublishedRelays {
         let restoredRelayURLs = storedRelays.activeRelayAddresses.compactMap(URL.init(string:))
         messagingInboxCoordinator.activate(
           privateKeyHex: keyManager.selectedPrivateKeyHex,
           relayURLs: restoredRelayURLs,
-          forceRefresh: true
+          forceRefresh: didAdoptPublishedRelays
         )
       }
 
-      if harvest != nil || didAdoptPublishedRelays {
-        messagingInboxCoordinator.relayListsDidChange()
-      }
       storedRelays.finishResolution(ownerPublicKey: publicKey)
 
       await ProfileMetadataHydrator.shared.hydrate(
@@ -1203,8 +1256,14 @@ extension RootView {
     compactSidebarNavigation.popToRoot(reason: reason)
   }
 
+  /// The iPhone shell, with its bottom tab bar, on iPhone and iPad. Only the
+  /// Mac keeps the split view.
   private var usesCompactSidebarSheet: Bool {
-    horizontalSizeClass != .regular
+    #if targetEnvironment(macCatalyst)
+      horizontalSizeClass != .regular
+    #else
+      true
+    #endif
   }
 
   private var isManagingAccessConfiguration: Bool {
@@ -1246,25 +1305,65 @@ extension RootView {
 private struct AppNavigationContainer<Content: View>: View {
   @EnvironmentObject private var coordinator: Coordinator
   @ObservedObject var navigation: AppNavigation
+  let appliesReadingColumn: Bool
   let content: Content
 
   init(
     navigation: AppNavigation,
+    appliesReadingColumn: Bool = true,
     @ViewBuilder content: () -> Content
   ) {
     self.navigation = navigation
+    self.appliesReadingColumn = appliesReadingColumn
     self.content = content()
   }
 
   var body: some View {
     NavigationStack(path: $navigation.path) {
-      content
-        .navigationDestination(for: AppNavigation.Route.self) { route in
-          AppRouteDestination(route: route)
+      Group {
+        if appliesReadingColumn {
+          content.modifier(ReadingColumn())
+        } else {
+          content
         }
+      }
+      .navigationDestination(for: AppNavigation.Route.self) { route in
+        if route.managesOwnReadingColumn {
+          AppRouteDestination(route: route)
+        } else {
+          AppRouteDestination(route: route)
+            .modifier(ReadingColumn())
+        }
+      }
     }
     .tint(coordinator.accentColorSwitcher)
     .environmentObject(navigation)
+  }
+}
+
+private extension AppNavigation.Route {
+  var managesOwnReadingColumn: Bool {
+    if case .profile = self { return true }
+    return false
+  }
+}
+
+/// Keeps a screen's content in one centered column on a wide screen. It pads
+/// the safe area, so lists still scroll from the margins and the navigation bar
+/// keeps the full width. A screen narrower than the column gets no padding.
+struct ReadingColumn: ViewModifier {
+  /// Room for a picture at `EventMediaLayout.maximumLandscapeWidth` beside the
+  /// avatar column.
+  static let width: CGFloat = 660
+
+  @State private var margin: CGFloat = 0
+
+  func body(content: Content) -> some View {
+    content
+      .safeAreaPadding(.horizontal, margin)
+      .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
+        margin = max(0, (width - Self.width) / 2)
+      }
   }
 }
 
@@ -1383,6 +1482,8 @@ struct AppRouteDestination: View {
       AccountSettingsView()
     case .signingActionSettings:
       SigningActionSettingsGate()
+    case .diagnostics:
+      DiagnosticsView()
     case .mediaUpload:
       MediaUploadSettingsView()
     case .search:
@@ -1395,6 +1496,12 @@ struct AppRouteDestination: View {
       ModerationView()
     case .moderationCase(let id):
       ModerationCaseView(id: id)
+    case .bugReport(let postID):
+      BugReportForm(postID: postID)
+    case .bugReports:
+      BugReportsView()
+    case .bugReportDetail(let id):
+      BugReportDetailView(id: id)
     case .officialRecommendedRelays:
       OfficialRecommendedRelaysView()
     case .moderationTeam:

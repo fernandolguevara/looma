@@ -30,19 +30,47 @@ identity, kind, tags and ordering guarantees established by lower layers.
 | Published relay lists and contact lists | Published-list policies | Feed scope, follow UI, outbox planning |
 | Event kind, tags and thread references | Read/write domain models | Persistence and rendering |
 | Feed loading and refresh state | `HomeFeedController` | `HomeView` and feed collection view |
-| Home section (Global, Crew, My Verse) and the swipe between them | `HomeView` (`textNotesFilter`); the native principal toolbar item is the sole title, while `FeedSectionPager` moves and blurs the selected live feed directly—never a raster screenshot—and creates only one inert adjacent page during a gesture; both collections draw under the bars like the Home feed always has, so the adjacent page's rows sit exactly where the live feed shows them after the commit, and each page keeps one steady opaque mask for the whole swipe while the depth is a background-colored shade drawn over the pages (an effect that starts or ends mid-swipe moves the hosted list into or out of its own layer, where it loses the bars' safe area and its layout moves the scroll position); the pan counts from where it begins, not from the touch, so the feed does not jump by the recognition distance; a commit applies the new scope in the same update that removes the preview, and the live collection starts at the first row on a section or account change. `HomeFeedListIdentity` keeps the current account’s Crew list stable when the authors change. Each adjacent section is prepared once with the first page it opens with (saved rows, plus one relay latest page only below three saved rows), its rows reuse locally persisted supplements, and only a section with no rows yet gets a loading preview; `HomeFeedController` retains bounded presentation state per scope and coalesces network bootstrap work; only the committed scope owns the live subscription and metadata relay refresh | Section selector, feed |
+| Home section (Global, Crew, My Verse) and the swipe between them | `HomeView` owns the selection and `FeedSectionPager` moves section-keyed pages. Each page keeps the same collection, safe-area mask and row geometry as it moves. A swipe mounts at most one adjacent section from its cached presentation. Its collection stays mounted when the selection commits and takes over the scroll view registration, loading and relay scope. The stationary toolbar draws over both pages. `HomeFeedController` caches each section's posts and five-minute reading position. `HomeFeedListIdentity` keeps the current account's Crew list stable when its authors change. | Section selector, feed |
 | Per-account Crew reach (Following or Circle of Trust) | `CrewReachPreferences` stores the choice per account. `CrewGraphCoordinator` owns the active refresh and coalesces committed source changes into one silent, local validation. `CrewGraphStore` checks every direct follow in batches and saves each account’s ranking, next refresh and retry deadlines in `RCrewSnapshot`. Switching accounts restores the saved schedule. `CircleOfTrustPolicy` adds at most 150 accounts with at least two shared follows. Direct follows are never capped | Feed Settings and Crew scope |
 | Navigation and presentation | The nearest parent coordinator/presenter | SwiftUI descendants |
 | What happens when an action needs to sign without a private key | `KeyManager.requestSigningKey` (read-only identity: passing message; no identity: key sheet) | Every action that signs |
 | Whether an account action requires Face ID, Touch ID or device passcode | `KeyManager` + `SigningActionPolicyStore`, keyed by the selected public key; `SigningAction` is the complete user-facing registry | Settings > Advanced, signing call sites, Messages and Relay Manager |
 | Whether an event reference or a profile may contact a relay outside the selected account's configured relays | `KeyManager` + `RelayReadPrivacyPolicyStore` own the per-account preference (read-only accounts included); `RelayReadPlan` classifies configured and external URLs before lookup, and every lookup passes `allowsExternalRelayReads` explicitly | Settings > Advanced, event previews, polls, thread navigation, report evidence, profile pages and missing-profile hydration |
 | Parsed event embeds | `EventContentParser` | Event renderers |
+| Article drafts and private relay sync | `ArticleComposerModel` owns the account workspace. `ArticleDraftDisk` persists local drafts and `ArticleDraftSync` handles NIP-37 and private relay discovery. | New Post → Article, Relay Manager → Private Storage |
 | Search video notes, cursors and session like counts | `VideoFeedController` per source, kept by `VideoFeedStore` | Search grid and reel |
 | Typed people search: ranking, relay (NIP-50) and NIP-05 lookups | `ProfileSearchController` (`.search` and `.completion` options) | Search, the share sheet, composer @mentions, watcher people |
 | Hashtag completion while typing `#` | `HashtagCompletion` (hashtags of the newest stored notes, from the event store's tag index; then Welcome's starter topics) | Composer, watcher filters |
 
 Views must not own a competing copy of these values or infer missing protocol
 state from timing, visible rows or cached UI state.
+
+## Messages list
+
+`MessagesView` filters the stored conversations with `ConversationFilter`: All,
+Following, Others (peers the account does not follow) and Archived. Archived
+chats appear only under Archived, also after a new message.
+`ArchivedConversationStore` keeps the archive per account in `UserDefaults`; it
+is local to the device and is not published. Nothing deletes messages.
+
+## Relay health
+
+`RelayHealthStore` keeps, on this device only, what Relay Manager shows about
+each saved relay: the last check, the last publication answer, finished checks
+per day and recent failures (7 days, 200 entries, repeats grouped). Checks run
+only while Relay Manager or a relay's detail is on screen, for connected relays:
+one small REQ, three at a time. An empty answer is a success; a cancelled check,
+or one without a network path, records nothing. A relay that refuses reads is
+`Write only`; only a real publication tells whether it takes posts. Settings →
+Diagnostics lists the same failures.
+
+`RelayRiskNotice` appears above the app only when a write relay is failing and
+fewer than two are left to post to. A publication that is not accepted checks the
+write relays then. It offers to swap a failing relay for an official
+recommendation that answers, subject to external relay read privacy. The swap
+is local, requires confirmation and uses the account's Relay Changes policy.
+The previous relay keeps its read and DM inbox roles. The health log stores
+no events, messages or keys.
 
 ## Contracts
 

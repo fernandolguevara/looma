@@ -3,6 +3,10 @@
 import SwiftUI
 import UIKit
 
+extension EnvironmentValues {
+  @Entry var chatBottomInset: CGFloat = 0
+}
+
 /// The conversation list is UIKit because a chat is anchored to its newest row
 /// while every row above it sizes itself lazily. `LazyVStack` places a
 /// bottom-anchored list from estimated heights and corrects them after drawing,
@@ -12,6 +16,8 @@ import UIKit
 struct ChatTranscriptView<Row: Identifiable & Equatable, RowContent: View, HeaderContent: View>:
   UIViewRepresentable
 where Row.ID == String {
+  @Environment(\.chatBottomInset) private var bottomInset
+
   let rows: [Row]
   let header: DirectConversationOlderHistoryState
   let isOutgoing: (Row) -> Bool
@@ -38,12 +44,18 @@ where Row.ID == String {
     collectionView.keyboardDismissMode = .interactive
     collectionView.alwaysBounceVertical = true
     collectionView.contentInsetAdjustmentBehavior = .always
+    collectionView.contentInset.bottom = bottomInset
+    collectionView.verticalScrollIndicatorInsets.bottom = bottomInset
     collectionView.delegate = coordinator
     coordinator.attach(to: collectionView)
     return collectionView
   }
 
   func updateUIView(_ collectionView: ChatTranscriptCollectionView, context: Context) {
+    if collectionView.contentInset.bottom != bottomInset {
+      collectionView.contentInset.bottom = bottomInset
+      collectionView.verticalScrollIndicatorInsets.bottom = bottomInset
+    }
     context.coordinator.parent = self
     context.coordinator.apply(rows: rows, header: header)
   }
@@ -290,6 +302,7 @@ final class ChatTranscriptCollectionView: UICollectionView {
 
   private var lastContentHeight: CGFloat = 0
   private var lastBoundsHeight: CGFloat = 0
+  private var lastBottomInset: CGFloat = 0
   private var isAnimatingBottomPin = false
 
   var distanceFromBottom: CGFloat {
@@ -308,10 +321,14 @@ final class ChatTranscriptCollectionView: UICollectionView {
 
     let contentHeight = contentSize.height
     let boundsHeight = bounds.height
+    let bottomInset = adjustedContentInset.bottom
     let previousBoundsHeight = lastBoundsHeight
-    guard contentHeight != lastContentHeight || boundsHeight != previousBoundsHeight else { return }
+    guard contentHeight != lastContentHeight || boundsHeight != previousBoundsHeight
+      || bottomInset != lastBottomInset
+    else { return }
     lastContentHeight = contentHeight
     lastBoundsHeight = boundsHeight
+    lastBottomInset = bottomInset
     guard boundsHeight > 0, !isTracking, !isDecelerating else { return }
 
     if followsBottom {

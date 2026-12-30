@@ -8,6 +8,7 @@ struct SearchView: View {
   var onNewPostTap: (() -> Void)? = nil
 
   @Environment(\.modelContext) private var modelContext
+  @Environment(\.scenePhase) private var scenePhase
   @EnvironmentObject private var nostrData: NostrData
   @EnvironmentObject var keyManager: KeyManager
   @EnvironmentObject private var contentSafety: ContentSafetyStore
@@ -60,18 +61,21 @@ struct SearchView: View {
     }
     .onAppear {
       peopleSearch.invalidateCaches()
-      refreshSuggestions()
-      refreshRecommendedAccounts()
-      if let activePublicKey {
-        nostrData.fetchContactList(forPublicKey: activePublicKey)
+    }
+    .task(id: suggestionRequest) {
+      guard let suggestionRequest else { return }
+      if let publicKey = suggestionRequest.publicKey {
+        nostrData.fetchContactList(forPublicKey: publicKey)
       }
+      refreshRecommendedAccounts()
+      await refreshSuggestions(for: suggestionRequest)
     }
     .onChange(of: searchText) { _, _ in
       scheduleProfileSearch()
     }
-    .onChange(of: keyManager.selectedKey) { _, _ in
-      refreshSuggestions()
-      refreshRecommendedAccounts()
+    .onChange(of: activePublicKey) { _, _ in
+      suggestions = []
+      peopleSearch.invalidateCaches()
       scheduleProfileSearch()
     }
     .onDisappear {
@@ -83,6 +87,15 @@ struct SearchView: View {
   /// rest the screen is the video grid.
   private var showsPeopleSearch: Bool {
     isSearchPresented || !trimmedSearchText.isEmpty
+  }
+
+  private struct SuggestionRequest: Equatable {
+    let publicKey: String?
+  }
+
+  private var suggestionRequest: SuggestionRequest? {
+    guard scenePhase == .active, isSearchPresented, trimmedSearchText.isEmpty else { return nil }
+    return SuggestionRequest(publicKey: activePublicKey)
   }
 
   private var peopleSearchList: some View {
@@ -121,15 +134,7 @@ struct SearchView: View {
   }
 
   private var activePublicKey: String? {
-    if let privateKeyHex = keyManager.selectedPrivateKeyHex {
-      return privkey_to_pubkey(privkey: privateKeyHex)
-    }
-
-    guard case .pub(let publicKeyHex) = decode_bech32_key(keyManager.selectedKey) else {
-      return nil
-    }
-
-    return publicKeyHex
+    keyManager.selectedPublicKeyHex
   }
 
   private var trimmedSearchText: String {
@@ -330,11 +335,15 @@ struct SearchView: View {
     )
   }
 
-  private func refreshSuggestions() {
-    let profiles = ProfileSearchController.cachedProfiles(limit: 220, in: modelContext)
+  private func refreshSuggestions(for request: SuggestionRequest) async {
+    let ranked = await ProfileSearchController.suggestedProfiles(
+      in: modelContext.container, activePublicKey: request.publicKey
+    )
+    guard !Task.isCancelled, suggestionRequest == request else { return }
     suggestions = Array(
-      ProfileSearchController.rank(profiles, query: "", context: peopleSearchContext)
-        .filter { !Self.recommendedPublicKeys.contains($0.publicKey) }
+      ranked.lazy.filter {
+        !Self.recommendedPublicKeys.contains($0.publicKey) && !contentSafety.isBlocked($0.publicKey)
+      }
         .prefix(18)
     )
   }

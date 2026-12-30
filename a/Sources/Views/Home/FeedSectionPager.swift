@@ -41,36 +41,24 @@ enum FeedSectionPaging {
     return translation
   }
 
-  /// Keeps the adjacent page exactly one viewport beside the selected page.
-  /// At a full-width drag it lands at zero, with neither a gap nor overlap.
-  static func incomingOffset(translation: CGFloat, width: CGFloat) -> CGFloat {
-    translation > 0 ? translation - width : width + translation
+  enum Side {
+    case previous, next
+
+    init?(translation: CGFloat) {
+      guard translation != 0 else { return nil }
+      self = translation > 0 ? .previous : .next
+    }
+
+    /// At a full-width drag the adjacent page lands flush with the viewport.
+    func incomingOffset(translation: CGFloat, width: CGFloat) -> CGFloat {
+      translation + (self == .previous ? -width : width)
+    }
   }
 
-  /// How blurred the selected live feed is once it has left.
   static let maximumBlur: CGFloat = 6
 
-  static func incomingBlur(progress: CGFloat) -> CGFloat {
-    maximumBlur * (1 - min(max(progress, 0), 1))
-  }
-
-  /// The depth over moving pages: clear in the middle, the screen's edges
-  /// fading into the background as the swipe goes (`strength` 0 at rest, 1 at
-  /// a full page). It is drawn over the pages rather than masking them, so the
-  /// pages keep one steady layer (`SteadyHostLayer`) for the whole swipe.
-  static func depthShade(strength: CGFloat) -> LinearGradient {
-    let background = Color(uiColor: .systemBackground)
-    let edge = background.opacity(Double(min(max(strength * 2.5, 0), 1)))
-    return LinearGradient(
-      stops: [
-        .init(color: edge, location: 0),
-        .init(color: background.opacity(0), location: 0.18),
-        .init(color: background.opacity(0), location: 0.82),
-        .init(color: edge, location: 1),
-      ],
-      startPoint: .leading,
-      endPoint: .trailing
-    )
+  static func blur(offset: CGFloat, width: CGFloat) -> CGFloat {
+    maximumBlur * min(abs(offset) / max(width, 1), 1)
   }
 }
 
@@ -113,42 +101,30 @@ struct MenuTitle: View {
   }
 }
 
-/// Swiping the feed sideways moves to the neighboring section. At the swipe's
-/// selected live feed itself moves and blurs with the finger; nothing is
-/// rasterized. The incoming section is an inert preview and never opens relay
-/// work. Outgoing blur grows and incoming blur clears with the finger. When the
-/// swipe commits, `onCommit` switches to the cached presentation for the target.
-struct FeedSectionPager<Section: Hashable, Content: View, Preview: View>: View {
+/// The selected section and its one adjacent page are keyed by section. A
+/// commit promotes the incoming page in place, including its collection view.
+struct FeedSectionPager<Section: Hashable, Page: View>: View {
   let sections: [Section]
   let selection: Section
   let isEnabled: Bool
-  let onCommit: (Section) -> Void
-  private let content: Content
-  private let preview: (Section) -> Preview
+  var showsHeaderBackdrop = false
+  let onCommit: (Section, ContinuousClock.Instant) -> Void
+  @ViewBuilder let page: (Section, Bool, ContinuousClock.Instant) -> Page
 
-  @State private var translation: CGFloat = 0
   @State private var width: CGFloat = 1
   @State private var safeAreaInsets = EdgeInsets()
-  /// A swipe is moving the selected live feed and an inert incoming preview.
-  @State private var isTransitioning = false
-  /// The animation that ends a swipe, if any. One at a time: while it runs,
-  /// no new swipe starts, and only its own completion applies.
-  @State private var pendingEnd: UUID?
+  @State private var swipe: Swipe?
 
-  init(
-    sections: [Section],
-    selection: Section,
-    isEnabled: Bool,
-    onCommit: @escaping (Section) -> Void,
-    @ViewBuilder content: () -> Content,
-    @ViewBuilder preview: @escaping (Section) -> Preview
-  ) {
-    self.sections = sections
-    self.selection = selection
-    self.isEnabled = isEnabled
-    self.onCommit = onCommit
-    self.content = content()
-    self.preview = preview
+  private struct Swipe {
+    let origin: Section
+    let startedAt = ContinuousClock().now
+    var translation: CGFloat = 0
+    var settlement: Settlement?
+  }
+
+  private struct Settlement {
+    let id = UUID()
+    let side: FeedSectionPaging.Side?
   }
 
   private var index: Int { sections.firstIndex(of: selection) ?? 0 }
@@ -156,125 +132,126 @@ struct FeedSectionPager<Section: Hashable, Content: View, Preview: View>: View {
   private var next: Section? { index + 1 < sections.count ? sections[index + 1] : nil }
 
   var body: some View {
-    let progress = min(abs(translation) / width, 1)
-    ZStack {
-      content
-        .offset(x: isTransitioning ? translation : 0)
-        .blur(radius: isTransitioning ? FeedSectionPaging.maximumBlur * progress : 0)
-        .modifier(SteadyHostLayer(extent: safeAreaInsets))
-
-      if isTransitioning {
-        transitionLayer
-        fullScreenShade(strength: progress)
+    let currentSwipe = swipe?.origin == selection ? swipe : nil
+    let translation = currentSwipe?.translation ?? 0
+    let side = currentSwipe?.settlement?.side ?? FeedSectionPaging.Side(translation: translation)
+    let incoming = side == .previous ? previous : (side == .next ? next : nil)
+    let now = currentSwipe?.startedAt ?? ContinuousClock().now
+    FeedSectionPages(
+      selection: selection,
+      incoming: incoming,
+      translation: translation,
+      incomingOffset: side?.incomingOffset(translation: translation, width: width) ?? 0,
+      width: width,
+      safeAreaInsets: safeAreaInsets
+    ) { section, isActive in
+      page(section, isActive, now)
+    }
+    .feedUsesSharedTopEdge(showsHeaderBackdrop)
+    .overlay(alignment: .top) {
+      if showsHeaderBackdrop, safeAreaInsets.top > 0 {
+        headerBackdrop
       }
     }
-    .onGeometryChange(for: CGFloat.self) { proxy in
-      proxy.size.width
-    } action: { newWidth in
-      width = max(1, newWidth)
-    }
-    .onGeometryChange(for: EdgeInsets.self) { proxy in
-      proxy.safeAreaInsets
-    } action: { insets in
-      safeAreaInsets = insets
-    }
-    .onChange(of: selection) { oldValue, newValue in
-      FeedSectionPaging.log(
-        "selection \(oldValue) -> \(newValue) translation=\(Int(translation)) transitioning=\(isTransitioning)"
-      )
-    }
+    .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = max(1, $0) }
+    .onGeometryChange(for: EdgeInsets.self) { $0.safeAreaInsets } action: { safeAreaInsets = $0 }
+    .onChange(of: selection) { swipe = nil }
     .gesture(
       FeedSectionPanGesture(
-        isEnabled: isEnabled && pendingEnd == nil,
+        isEnabled: isEnabled && currentSwipe?.settlement == nil,
         onChanged: update(translation:),
         onEnded: finish(translation:velocity:)
       )
     )
   }
 
-  /// The inert incoming page. The selected live feed is moved directly above.
-  private var transitionLayer: some View {
-    let progress = min(abs(translation) / width, 1)
-    return ZStack(alignment: .top) {
-      if translation > 0, let previous {
-        incomingPage(previous, progress: progress)
-          .offset(x: FeedSectionPaging.incomingOffset(translation: translation, width: width))
+  /// The navigation controls stay put while both pages slide under them.
+  /// Fade one material over their shared viewport so the edge stays put too.
+  private var headerBackdrop: some View {
+    Rectangle()
+      .fill(.regularMaterial)
+      .overlay(Color(uiColor: .systemBackground).opacity(0.65))
+      .mask {
+        LinearGradient(
+          stops: [
+            .init(color: .black, location: 0),
+            .init(color: .black, location: 0.42),
+            .init(color: .clear, location: 1),
+          ],
+          startPoint: .top,
+          endPoint: .bottom
+        )
       }
-      if translation < 0, let next {
-        incomingPage(next, progress: progress)
-          .offset(x: FeedSectionPaging.incomingOffset(translation: translation, width: width))
-      }
-    }
-    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-    .modifier(SteadyHostLayer(extent: safeAreaInsets))
-    .allowsHitTesting(false)
-    .accessibilityHidden(true)
-  }
-
-  /// The depth shade, as tall as what the feed draws: the feed goes on under
-  /// the bars, past this view's safe-area frame.
-  private func fullScreenShade(strength: CGFloat) -> some View {
-    FeedSectionPaging.depthShade(strength: strength)
+      .frame(height: safeAreaInsets.top)
       .padding(.top, -safeAreaInsets.top)
-      .padding(.bottom, -safeAreaInsets.bottom)
+      // As wide as the bar, past the margins of a reading column.
+      .ignoresSafeArea(.container, edges: .horizontal)
       .allowsHitTesting(false)
       .accessibilityHidden(true)
   }
 
-  private func incomingPage(_ section: Section, progress: CGFloat) -> some View {
-    preview(section)
-      .blur(radius: FeedSectionPaging.incomingBlur(progress: progress))
-  }
-
   private func update(translation newTranslation: CGFloat) {
-    guard pendingEnd == nil else { return }
-    if !isTransitioning {
-      isTransitioning = true
-      FeedSectionPaging.log("transition starts live-content")
-    }
-    translation = FeedSectionPaging.shownTranslation(
+    var current = swipe ?? Swipe(origin: selection)
+    guard current.origin == selection, current.settlement == nil else { return }
+    current.translation = FeedSectionPaging.shownTranslation(
       newTranslation,
       hasPrevious: previous != nil,
       hasNext: next != nil
     )
+    swipe = current
   }
 
   private func finish(translation endTranslation: CGFloat, velocity: CGFloat) {
-    guard pendingEnd == nil else {
-      FeedSectionPaging.log("finish ignored: a swipe is still ending")
-      return
-    }
-    guard isTransitioning else { return }
+    guard var current = swipe, current.origin == selection, current.settlement == nil else { return }
     let step = FeedSectionPaging.step(translation: endTranslation, velocity: velocity, width: width)
-    let target: Section? = step > 0 ? next : (step < 0 ? previous : nil)
-    FeedSectionPaging.log(
-      "finish translation=\(Int(endTranslation)) velocity=\(Int(velocity)) step=\(step) commits=\(target != nil)"
-    )
+    let target = step > 0 ? next : (step < 0 ? previous : nil)
+    let destination: CGFloat = target == nil ? 0 : (step > 0 ? -width : width)
+    let end = Settlement(side: FeedSectionPaging.Side(translation: target == nil ? current.translation : destination))
+    current.settlement = end
+    swipe = current
+    let startedAt = current.startedAt
 
-    let end = UUID()
-    pendingEnd = end
-    withAnimation(.smooth(duration: 0.25)) {
-      if target == nil {
-        translation = 0
-      } else {
-        translation = step > 0 ? -width : width
-      }
+    withAnimation(.easeOut(duration: 0.25), completionCriteria: .removed) {
+      swipe?.translation = destination
     } completion: {
-      guard pendingEnd == end else {
-        FeedSectionPaging.log("stale swipe completion ignored")
-        return
-      }
+      guard swipe?.settlement?.id == end.id else { return }
       var transaction = Transaction()
       transaction.disablesAnimations = true
       withTransaction(transaction) {
-        translation = 0
-        isTransitioning = false
-        pendingEnd = nil
-        if let target {
-          onCommit(target)
-        }
+        swipe = nil
+        if let target { onCommit(target, startedAt) }
       }
-      FeedSectionPaging.log("swipe ended target=\(target.map { "\($0)" } ?? "none")")
+    }
+  }
+
+}
+
+/// Each section keeps its view identity as it moves from adjacent to selected.
+struct FeedSectionPages<Section: Hashable, Page: View>: View {
+  let selection: Section
+  let incoming: Section?
+  let translation: CGFloat
+  let incomingOffset: CGFloat
+  let width: CGFloat
+  let safeAreaInsets: EdgeInsets
+  @ViewBuilder let page: (Section, Bool) -> Page
+
+  var body: some View {
+    let mounted = [selection] + (incoming.map { [$0] } ?? [])
+    ZStack {
+      ForEach(mounted, id: \.self) { section in
+        let isActive = section == selection
+        let offset = isActive ? translation : incomingOffset
+        page(section, isActive)
+          .background {
+            Color(uiColor: .systemBackground).ignoresSafeArea(.container, edges: .vertical)
+          }
+          .offset(x: offset)
+          .blur(radius: FeedSectionPaging.blur(offset: offset, width: width))
+          .modifier(SteadyHostLayer(extent: safeAreaInsets))
+          .allowsHitTesting(isActive)
+          .accessibilityHidden(!isActive)
+      }
     }
   }
 }

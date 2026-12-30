@@ -997,6 +997,12 @@ private enum ThreadItemPreviewText {
 }
 
 private struct ThreadReplyComposerBar: View {
+  /// On the iPad the bar is the page's own background: a material would show as
+  /// a gray band across the margins beside the reading column.
+  private static let barStyle =
+    UITraitCollection.current.userInterfaceIdiom == .pad
+    ? AnyShapeStyle(Color(uiColor: .systemBackground)) : AnyShapeStyle(.bar)
+
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @EnvironmentObject private var contentSafety: ContentSafetyStore
   @EnvironmentObject private var keyManager: KeyManager
@@ -1120,7 +1126,7 @@ private struct ThreadReplyComposerBar: View {
     .padding(.horizontal, 16)
     .padding(.top, 10)
     .padding(.bottom, 12)
-    .background(.bar)
+    .background(Self.barStyle)
     .overlay(alignment: .top) { Divider() }
     .composerAttachmentPickers(
       attachments: $attachments,

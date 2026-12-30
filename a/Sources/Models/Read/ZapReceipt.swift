@@ -271,7 +271,66 @@ private final class LNURLSessionDelegate: NSObject, URLSessionTaskDelegate, @unc
   }
 }
 
+/// What a zap receipt says, read from a well-formed event. Nothing here is
+/// proof of payment: that takes `ValidatedZapReceipt`.
+struct ZapReceiptContents: Hashable, Sendable {
+  let eventID: String
+  let targetEventID: String?
+  let targetPublicKey: String
+  let senderPublicKey: String
+  let amountMillisatoshis: Int64
+  let comment: String
+  let isAnonymous: Bool
+  let createdAt: Date
+}
+
+/// NIP-57 validation of a receipt, kept apart from reading it.
+enum ZapVerification: Hashable, Sendable {
+  case pending
+  /// Signed by the recipient's Lightning provider.
+  case verified
+  /// The provider could not be determined, so nothing vouches for the amount.
+  case unverified
+  /// Malformed, or signed by someone other than the recipient's provider.
+  case invalid
+
+  init(_ outcome: ZapReceiptValidationOutcome) {
+    switch outcome {
+    case .accepted: self = .verified
+    case .deferred: self = .unverified
+    case .rejected: self = .invalid
+    }
+  }
+}
+
+/// A receipt named by a mention, quote or repost. It is display data only:
+/// totals and Activity count stored `RZapReceipt` rows, never this.
+struct ReferencedZap: Hashable, Sendable {
+  let eventID: String
+  let signerPublicKey: String
+  let createdAt: Date
+  let expiresAt: Date?
+  /// Nil when the receipt cannot be read, which makes it invalid.
+  let contents: ZapReceiptContents?
+  var verification: ZapVerification
+  /// The signed event, handed back to the validator.
+  let encodedReceipt: Data
+
+  init(receipt: Event, expiresAt: Date?) {
+    eventID = receipt.id
+    signerPublicKey = receipt.publicKey.lowercased()
+    createdAt = Date(timeIntervalSince1970: Double(receipt.createdAt.timestamp))
+    self.expiresAt = expiresAt
+    contents = ZapReceiptParser.contents(of: receipt)
+    verification = contents == nil ? .invalid : .pending
+    encodedReceipt = (try? JSONEncoder().encode(receipt)) ?? Data()
+  }
+}
+
 enum ZapReceiptParser {
+  /// NIP-57 zap receipt.
+  static let kind = 9735
+
   static func targetPublicKey(in receipt: Event) -> String? {
     guard receipt.kind == .custom(9735),
       (try? NostrEventFactory.validateEventSignature(receipt)) != nil,
@@ -287,21 +346,10 @@ enum ZapReceiptParser {
     return targetPublicKey
   }
 
-  static func validatedReceipt(
-    from receipt: Event,
-    authorizedProviderPublicKey: String
-  ) -> ValidatedZapReceipt? {
-    let providerPublicKey = authorizedProviderPublicKey.lowercased()
-    guard receipt.kind == .custom(9735),
-      receipt.publicKey.lowercased() == providerPublicKey,
-      isPublicKey(providerPublicKey),
-      (try? NostrEventFactory.validateEventSignature(receipt)) != nil,
+  /// Everything that can be checked without knowing the recipient's provider.
+  static func contents(of receipt: Event) -> ZapReceiptContents? {
+    guard let targetPublicKey = targetPublicKey(in: receipt),
       let request = zapRequest(in: receipt),
-      request.kind == .custom(9734),
-      (try? NostrEventFactory.validateEventSignature(request)) != nil,
-      let targetPublicKey = tagValue("p", in: request)?.lowercased(),
-      isPublicKey(targetPublicKey),
-      tagValue("p", in: receipt)?.lowercased() == targetPublicKey,
       let bolt11 = tagValue("bolt11", in: receipt),
       let invoiceAmount = Bolt11Amount.millisatoshis(from: bolt11)
     else {
@@ -322,16 +370,40 @@ enum ZapReceiptParser {
       ? ""
       : String(request.content.trimmingCharacters(in: .whitespacesAndNewlines).prefix(280))
 
-    return ValidatedZapReceipt(
+    return ZapReceiptContents(
       eventID: receipt.id,
       targetEventID: requestEventID,
       targetPublicKey: targetPublicKey,
       senderPublicKey: request.publicKey.lowercased(),
-      providerPublicKey: providerPublicKey,
       amountMillisatoshis: invoiceAmount,
       comment: comment,
       isAnonymous: isAnonymous,
       createdAt: Date(timeIntervalSince1970: Double(receipt.createdAt.timestamp))
+    )
+  }
+
+  static func validatedReceipt(
+    from receipt: Event,
+    authorizedProviderPublicKey: String
+  ) -> ValidatedZapReceipt? {
+    let providerPublicKey = authorizedProviderPublicKey.lowercased()
+    guard receipt.publicKey.lowercased() == providerPublicKey,
+      isPublicKey(providerPublicKey),
+      let contents = contents(of: receipt)
+    else {
+      return nil
+    }
+
+    return ValidatedZapReceipt(
+      eventID: contents.eventID,
+      targetEventID: contents.targetEventID,
+      targetPublicKey: contents.targetPublicKey,
+      senderPublicKey: contents.senderPublicKey,
+      providerPublicKey: providerPublicKey,
+      amountMillisatoshis: contents.amountMillisatoshis,
+      comment: contents.comment,
+      isAnonymous: contents.isAnonymous,
+      createdAt: contents.createdAt
     )
   }
 

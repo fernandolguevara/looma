@@ -527,9 +527,6 @@ private final class LinkPreviewCacheEntry: NSObject {
 struct LinkPreviewCard: View {
   let descriptor: LinkPreviewDescriptor
 
-  /// The shape Open Graph pictures are made for.
-  private static let artworkAspectRatio: CGFloat = 1.91
-
   @Environment(\.openURL) private var openURL
   @State private var preview: ResolvedLinkPreview?
   @State private var didFail = false
@@ -548,6 +545,8 @@ struct LinkPreviewCard: View {
         framed(loadingCard)
       }
     }
+    .animation(.contentArrival, value: preview?.destinationURL)
+    .animation(.contentArrival, value: didFail)
     .task(id: descriptor.id) {
       await loadMetadata()
     }
@@ -558,6 +557,7 @@ struct LinkPreviewCard: View {
       .frame(maxWidth: .infinity, alignment: .leading)
       .clipShape(RoundedRectangle(cornerRadius: EmbedCardChrome.cornerRadius, style: .continuous))
       .mediaBorder(cornerRadius: EmbedCardChrome.cornerRadius)
+      .frame(maxWidth: EventMediaLayout.maximumLandscapeWidth, alignment: .leading)
   }
 
   private func resolvedCard(_ preview: ResolvedLinkPreview) -> some View {
@@ -567,7 +567,7 @@ struct LinkPreviewCard: View {
       VStack(alignment: .leading, spacing: 0) {
         if let artwork = preview.artwork {
           Color.clear
-            .aspectRatio(Self.artworkAspectRatio, contentMode: .fit)
+            .mediaShape(EventMediaLayout.bannerAspectRatio)
             .overlay {
               Image(uiImage: artwork)
                 .resizable()

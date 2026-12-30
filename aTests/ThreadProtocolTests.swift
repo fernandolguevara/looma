@@ -842,6 +842,28 @@ final class ThreadProtocolTests: XCTestCase {
 
 @MainActor
 final class ThreadControllerTests: XCTestCase {
+  func testCompletedEmptyReplyReadDoesNotShowAnErrorWhenAnotherRelayTimesOut() async {
+    let target = ThreadTarget(focused: .event(id: "post", kind: 1, publicKey: "author", relayHints: []))
+    let processed = NostrThreadRepository.processRelayPage(relayPages: [
+      ThreadRelayPage(events: [], outcome: .answered),
+      ThreadRelayPage(events: [], outcome: .timedOut)
+    ], target: target, cursor: nil, limit: 10, rawPageSize: 40)
+    XCTAssertTrue(processed.hasCompletedEmptyRead)
+    XCTAssertTrue(processed.isIncomplete)
+    XCTAssertNil(processed.nextCursor)
+
+    let repository = ThreadRepositorySpy()
+    let controller = ThreadController(target: target)
+    controller.start(repository: repository)
+    repository.completeReplies(with: ThreadPage(items: processed.directItems, cursor: processed.nextCursor,
+      exhausted: processed.rawExhausted, isIncomplete: processed.isIncomplete,
+      hasCompletedEmptyRead: processed.hasCompletedEmptyRead))
+    await settle()
+    XCTAssertTrue(controller.directReplies.isEmpty)
+    XCTAssertNil(controller.errorMessage)
+    XCTAssertTrue(controller.canLoadOlderReplies)
+  }
+
   func testInitialRelayPageMergesNewRepliesWithCachedReplies() async {
     let target = ThreadTarget(focused: .event(id: "poll", kind: 1068, publicKey: "author", relayHints: []))
     let repository = ThreadRepositorySpy()

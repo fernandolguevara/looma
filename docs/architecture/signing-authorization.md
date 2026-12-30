@@ -62,7 +62,9 @@ reuse an existing action whose label and security meaning match.
 `Moderation` covers every request to the moderation service that the person
 starts with this account: an appeal, and the staff tools that publish, review,
 decide, recover signed evidence, return a review, send official notifications or change roles. A report
-filed from the moderation form uses `Public Report`. Requests the app makes on
+filed from the moderation form uses `Public Report`. Submitting a technical
+report uses `Report a Bug`. Resolving one or sending its official reply uses
+`Moderation`. Requests the app makes on
 its own, such as reading the session, account status or a moderation queue,
 are reads and never prompt.
 
@@ -89,6 +91,7 @@ effect immediately. A successful entry authentication creates only a transient
 grant for the selected public key. Relay detail screens and the eventual list
 publication reuse that grant instead of prompting twice. Changing accounts or
 backgrounding the app invalidates it.
+The relay health notice uses the same action when it replaces a write relay.
 
 `Open Messages` protects the inbox, the recipient picker and chats entered
 directly from profiles. Unlocking grants access only to that messaging visit
@@ -134,6 +137,11 @@ including a report's evidence) and profiles:
 
 The indexer relays used to discover NIP-65 relay lists and profiles are shared
 discovery infrastructure, as for event lookups, and are not gated.
+
+Chats also use shared discovery to find the peer's published NIP-17 inbox
+relays. With protection enabled, automatic chat recovery reads only on those
+that are already configured for the selected key. With it disabled, it can
+read on the rest of the peer's advertised inbox relays as well.
 
 [Circle of Trust and Crew feed reads](feed-relays.md#circle-of-trust-and-relay-privacy)
 run automatically with either setting. This includes relay discovery, fetching

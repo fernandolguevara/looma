@@ -17,7 +17,7 @@ struct YouTubeEventPlayer: View {
 
   var body: some View {
     Color.black
-      .aspectRatio(embed.aspectRatio, contentMode: .fit)
+      .mediaShape(embed.aspectRatio)
       .overlay {
         if isPlaying {
           YouTubeInlineWebPlayer(embed: embed)

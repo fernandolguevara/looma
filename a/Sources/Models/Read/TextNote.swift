@@ -92,7 +92,9 @@ enum TextNoteFeedPolicy {
   }
 
   static func isTechnicalTransportEnvelope(_ content: String) -> Bool {
+    guard content.hasPrefix(technicalRosterHeader) else { return false }
     let lines = content.split(
+      maxSplits: 2,
       omittingEmptySubsequences: false,
       whereSeparator: { $0.isNewline }
     )
@@ -556,6 +558,25 @@ struct FeedPage<Item: Sendable>: Sendable {
   let cursor: FeedCursor?
   let exhausted: Bool
   var hasUnansweredSources = false
+  var answeredCoverage: FeedAnsweredCoverage? = nil
+
+  var completedCoverage: FeedAnsweredCoverage {
+    answeredCoverage ?? (hasUnansweredSources ? .none : exhausted ? .exhausted : .page)
+  }
+
+  /// The answering relays ran out of rows for this range. With partial
+  /// coverage the other relays still own their original cursors.
+  var hasCompletedEmptyHistory: Bool {
+    items.isEmpty && cursor == nil && completedCoverage == .exhausted
+  }
+}
+
+enum FeedAnsweredCoverage: Equatable, Sendable {
+  case none, exhausted, page
+
+  mutating func merge(_ other: Self) {
+    if self == .none || other == .page { self = other }
+  }
 }
 
 struct NostrEventReference: Hashable, Sendable, Identifiable {
@@ -763,10 +784,6 @@ enum NostrEventLinks {
       }
   }
 
-  static func firstReference(in content: String) -> NostrEventReference? {
-    matches(in: content).first?.reference
-  }
-
   static func references(in content: String, limit: Int) -> [NostrEventReference] {
     guard limit > 0 else { return [] }
     var seen = Set<String>()
@@ -792,13 +809,6 @@ enum NostrEventLinks {
       result.removeSubrange(match.range)
     }
     return result.trimmingCharacters(in: .whitespacesAndNewlines)
-  }
-
-  static func isOnlyEventLink(_ content: String) -> Bool {
-    let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard let match = matches(in: trimmed).first else { return false }
-    return match.range.lowerBound == trimmed.startIndex
-      && match.range.upperBound == trimmed.endIndex
   }
 
   static func removingFirstReference(from content: String) -> String {

@@ -58,6 +58,7 @@ struct NostrArticleDocument: Hashable, Sendable {
   let address: NostrAddressReference?
   let title: String
   let summary: String
+  let excerpt: String
   let imageURL: URL?
   let publishedAt: Date
   let tags: [NostrTag]
@@ -67,7 +68,7 @@ struct NostrArticleDocument: Hashable, Sendable {
   var article: NostrArticle {
     NostrArticle(
       title: title, summary: summary, publishedAt: publishedAt, publicKey: publicKey,
-      wordCount: wordCount
+      wordCount: wordCount, excerpt: excerpt, imageURL: imageURL
     )
   }
 
@@ -97,7 +98,8 @@ struct NostrArticleDocument: Hashable, Sendable {
   }
 
   init?(
-    id: String, publicKey: String, kind: Int, createdAt: Date, tags: [NostrTag], content: String
+    id: String, publicKey: String, kind: Int, createdAt: Date, tags: [NostrTag], content: String,
+    draftImageURL: ((String) -> URL?)? = nil
   ) {
     guard kind == NostrAddressReference.articleKind else { return nil }
 
@@ -121,12 +123,13 @@ struct NostrArticleDocument: Hashable, Sendable {
     )
     self.title = title
     self.summary = String((tag("summary") ?? "").prefix(NostrArticle.maximumSummaryLength))
+    self.excerpt = NostrArticle.excerpt(summary: summary, body: body)
     self.imageURL = tag("image").flatMap(Self.webURL)
     self.publishedAt = Date(
       timeIntervalSince1970: published.flatMap { $0 > 0 ? $0 : nil } ?? createdAt.timeIntervalSince1970
     )
     self.tags = tags
-    self.blocks = Self.blocks(from: body)
+    self.blocks = Self.blocks(from: body, draftImageURL: draftImageURL)
     self.wordCount = content.split { $0.isWhitespace || $0.isNewline }.count
   }
 
@@ -156,7 +159,9 @@ struct NostrArticleDocument: Hashable, Sendable {
         timeIntervalSince1970: published.flatMap { $0 > 0 ? $0 : nil } ?? createdAt.timeIntervalSince1970
       ),
       publicKey: publicKey.lowercased(),
-      wordCount: content.split { $0.isWhitespace || $0.isNewline }.count
+      wordCount: content.split { $0.isWhitespace || $0.isNewline }.count,
+      excerpt: NostrArticle.excerpt(summary: tag("summary") ?? "", body: content),
+      imageURL: tag("image").flatMap(Self.webURL)
     )
   }
 
@@ -165,7 +170,7 @@ struct NostrArticleDocument: Hashable, Sendable {
   /// The block structure of CommonMark-style text: headings, paragraphs,
   /// quotes, lists, fenced code, rules and pictures on their own line. Inline
   /// emphasis and links stay in the text for the renderer.
-  static func blocks(from markdown: String) -> [Block] {
+  static func blocks(from markdown: String, draftImageURL: ((String) -> URL?)? = nil) -> [Block] {
     var blocks: [Block] = []
     var paragraph: [String] = []
     var quote: [String] = []
@@ -226,7 +231,7 @@ struct NostrArticleDocument: Hashable, Sendable {
         blocks.append(.rule)
         continue
       }
-      if let image = Self.image(in: trimmed) {
+      if let image = Self.image(in: trimmed, draftImageURL: draftImageURL) {
         flushAll()
         blocks.append(.image(url: image.url, alt: image.alt))
         continue
@@ -278,14 +283,14 @@ struct NostrArticleDocument: Hashable, Sendable {
     return characters.allSatisfy { $0 == first }
   }
 
-  private static func image(in line: String) -> (alt: String, url: URL)? {
+  private static func image(in line: String, draftImageURL: ((String) -> URL?)?) -> (alt: String, url: URL)? {
     guard line.hasPrefix("!["), line.hasSuffix(")"),
       let separator = line.range(of: "](")
     else { return nil }
     let alt = String(line[line.index(line.startIndex, offsetBy: 2)..<separator.lowerBound])
     let address = String(line[separator.upperBound..<line.index(before: line.endIndex)])
       .split(separator: " ", maxSplits: 1).first.map(String.init) ?? ""
-    guard let url = webURL(address) else { return nil }
+    guard let url = webURL(address) ?? draftImageURL?(address) else { return nil }
     return (alt, url)
   }
 
@@ -302,7 +307,7 @@ struct NostrArticleDocument: Hashable, Sendable {
     return text.isEmpty ? nil : (true, text)
   }
 
-  private static func webURL(_ value: String) -> URL? {
+  static func webURL(_ value: String) -> URL? {
     let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty, !trimmed.contains(where: \.isWhitespace),
       let url = URL(string: trimmed),

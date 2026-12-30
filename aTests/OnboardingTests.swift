@@ -262,19 +262,22 @@ final class NavigationContractTests: XCTestCase {
           sections: [0, 1],
           selection: 0,
           isEnabled: true,
-          onCommit: { _ in }
-        ) {
+          showsHeaderBackdrop: true,
+          onCommit: { _, _ in }
+        ) { _, isActive, _ in
           FeedCollectionView(
             rows: diagRows,
             footer: 0,
             rowSpacing: 16,
             contentInsets: NSDirectionalEdgeInsets(top: 16, leading: 0, bottom: 16, trailing: 0),
+            isInteractive: isActive,
+            registersAsContentScrollView: isActive,
             rowContent: { row in Text(row.id).frame(height: 120) },
             footerContent: { _ in EmptyView() },
             onNearEnd: {}
           )
           .ignoresSafeArea(.container, edges: .vertical)
-        } preview: { _ in EmptyView() }
+        }
         .navigationTitle("Home")
         .toolbarVisibility(.automatic, for: .tabBar)
       }
@@ -323,6 +326,8 @@ final class NavigationContractTests: XCTestCase {
     let cv = find(UICollectionView.self, in: host.view)
 
     XCTAssertNotNil(cv)
+    XCTAssertEqual(cv?.topEdgeEffect.isHidden, true)
+    XCTAssertEqual(cv?.bottomEdgeEffect.isHidden, false)
     XCTAssertEqual(tbc?.tabBarMinimizeBehavior, .onScrollDown)
     XCTAssertTrue(topVC?.contentScrollView(for: .bottom) === cv)
     XCTAssertTrue(topVC?.contentScrollView(for: .top) === cv)

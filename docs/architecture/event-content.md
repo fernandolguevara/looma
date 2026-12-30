@@ -21,12 +21,15 @@ and the start of its path. A post that shows nothing else of its own (no
 picture, video, player or quote) also gets a preview card for its first link:
 the page's picture when it has one, then its icon, domain and title. A page that
 can't be read gets no card. Pictures and videos in posts and chat are at most
-`EventMediaLayout.maximumHeight` tall; a taller one is drawn narrower, against
-the leading edge. A post with several of them shows a horizontal carousel: every
+`EventMediaLayout.maximumHeight` tall (a little more on iPad); a taller one is drawn narrower, against
+the leading edge. Wide ones and link preview cards are at most
+`EventMediaLayout.maximumLandscapeWidth` wide. A post with several of them shows a horizontal carousel: every
 item is `EventMediaLayout.carouselHeight` tall, in the order written, starting in
 line with the text and scrolling out to the screen's edges (a card clips it at
 its border). Full screen swipes sideways through the same pictures and videos;
-only the video on screen plays.
+only the video on screen plays. On a wide screen the tabs' content is one
+centered column (`ReadingColumn`); on iPad a carousel is clipped, with rounded corners, at its row's
+leading and trailing margins.
 Parsing is pure and testable. A renderer may use a narrowly
 isolated platform bridge only when SwiftUI has no equivalent, such as WKWebView
 for a user-initiated YouTube player.
@@ -49,11 +52,24 @@ for a user-initiated YouTube player.
   in full are made tappable. Articles (kind 30023) are markdown and keep it.
 - Nostr tokens inside an ordinary web URL are not extracted from that URL.
 - Only tokens represented by a card are removed from visible text.
+- Messages render the same ordered reference cards as posts, including
+  articles and unsupported addresses, inside the message bubble. A shared
+  repost shows its attribution and the original on the same card surface.
+  Shared posts retain their media, typed content and one level of quoted
+  references. Their engagement bar and overflow menu are omitted.
+- Shared cards apply the selected account's relay-read and attachment
+  preferences, content warnings and hidden or blocked events. An article
+  preview retains the edition ID, warning tags and expiration used to check
+  its visibility before showing the title or summary.
 - YouTube watch, short, live, embed, `youtu.be` and YouTube Music links use one
   validated model. A web player is not created before the user taps Play.
 - If a post contains both YouTube and a direct video file, a permanent local
   playback failure replaces the file's preview with a link to the file.
   Playable files and temporary failures keep their normal controls.
+- A failed video is covered by one notice on its own surface, not a card inside
+  it, in the fullest of its layouts that fits the tile and type size. Temporary
+  failures offer Try Again; permanent ones do not. Sound and full screen
+  controls are hidden while it shows.
 - Unknown links remain ordinary links or use the generic link-preview path.
 - Sensitive-content and attachment-loading policies still apply at rendering.
 
@@ -81,6 +97,37 @@ route `.article(ArticleReaderTarget)`; no card opens the web by tapping.
   names its address (`a:30023:pubkey:d`), so the reader pushes `.thread` and
   comments publish as NIP-22 with the `A` root. Thread screens show the article
   as its card (`ThreadArticleCard`), never its body.
+
+## Article composer
+
+New Post opens the separate `ArticleComposerView` full screen, in its own
+navigation stack. `ArticleComposerModel` owns the active account's workspace
+and keeps drafts in protected local files. The reader and the editor's preview
+use `NostrArticleDocument` and one article renderer. At wide widths the editor
+and its preview sit side by side; at narrow widths a toolbar button pushes the
+preview. Markdown formatting and photos are in a bar above the keyboard, the
+content warning and relay settings in the toolbar menu, and the draft's saved
+or synced state under the title.
+
+- Publication uses NIP-23 (kind 30023) with a stable `d` tag. A positive relay
+  acknowledgment admits the article to the local store and closes the draft.
+  Its `naddr` can then be shared. Direct articles use the existing address-based
+  lookup and rendering contract.
+- NIP-37 wraps an unsigned kind 30023 draft in a self-encrypted kind 31234
+  event. Relay Manager manages kind 10013, advertised on the account's write
+  relays with encrypted private relay URLs. Draft requests and writes go only
+  to those private relays, using NIP-42 when requested. Private traffic stays
+  outside the shared feed connections and event-ingestion pipeline.
+- The current account's stored draft opens before relay results. A newer
+  remote revision and unpublished local changes can coexist as two drafts.
+  Closing a tab keeps the draft. Deletion and acknowledged publication send an
+  empty NIP-37 wrap for the original draft coordinate. Failed sync stays
+  pending on the device.
+- A local photo is referenced by an opaque identifier in the encrypted draft.
+  The reference may sync; the file stays on the device where it was added.
+  Publish requires replacing or removing any unavailable file and uploads the
+  selected photos via the existing media provider. Without a private relay
+  configured, drafting stays local.
 
 ## Replies of every kind
 
@@ -145,6 +192,23 @@ is created at all; the caches below only make a created view cheaper.
   page): a paused, muted player that buffers its first seconds. Parked and
   prepared players are released on a memory warning. Autoplay policy is
   unchanged.
+- **Full-screen video** (opened from a post) plays on opening. A tap shows or
+  hides its controls (play/pause, sound and the scrubber); only the button
+  pauses or resumes. They leave after three seconds of playback and stay while
+  paused or with VoiceOver on. A tap on the scrubber jumps to that place (on a
+  reel it only pauses). It follows the shared sound preference and does not
+  loop: at the end it stays paused at the start.
+- **Video engagement**: the video grid and reel ask the relays for each video's
+  likes, replies and reposts once per session. Replies and reposts, like thread
+  reply pages, are written through `RelayEventIngester`, never straight to the
+  store, so every screen counting them updates.
+- **Reel sound**: the reel's sound button sits above the play button and shows
+  only with it, while the video is paused. It sets the shared sound preference,
+  applied when the video plays again.
+- **Reel progress**: each reel page draws its video's progress along the bottom,
+  under the footer. Touching it pauses, dragging shows the frame and time (one
+  seek at a time), and lifting resumes if the page was playing. The footer is
+  hidden meanwhile. Only the bar follows the player's clock.
 - **Video bytes** are cached by `RemoteVideoCache` while the viewer watches: an
   `AVAssetResourceLoader` serves the ranges AVFoundation requests from disk and
   stores the ones it downloads. Only HTTP(S) files are cached. Anything the
@@ -159,12 +223,14 @@ Direct messages play decrypted local files and never go through this cache.
 
 The app resolves these references by id or `naddr` coordinate. Polls,
 voice posts, picture posts, video posts, file metadata and highlights also
-have a direct feed role. Articles and other addressable events are requested
-when referenced or reposted via `kind: 16`.
+have a direct feed role. Profile Articles reads an author's kind 30023 events
+on demand. The main profile activity and other feeds still display them through
+references and kind 16 reposts.
 
 | Embed | Kind | Model | Card |
 | --- | --- | --- | --- |
 | Article (NIP-23) | 30023 via `naddr` / `kind: 16` | `NostrAddressReference`, `NostrArticle` | `ArticleReferencePreview`, `RepostedArticlePreview` |
+| Zap receipt (NIP-57), by reference only | 9735 | `ReferencedZap` | `ZapReferenceCard` |
 | Addressable event | `10000..<20000`, `30000..<40000` (non-30023) | `NostrAddressReference` | `AddressableReferencePreview` (unsupported) |
 | Poll (NIP-88) | 1068 | `NostrPoll`, `NostrPollTally` | `NostrPollView` |
 | Voice message (NIP-A0) | 1222, 1244 | `NostrVoiceMessage` | `VoiceMessageEmbed` |
@@ -172,6 +238,12 @@ when referenced or reposted via `kind: 16`.
 | Video post (NIP-71) | 21, 22 | `NostrVideoPost` | `MediaPostCaption` and the note media renderer |
 | File metadata (NIP-94) | 1063 | `NostrFileMetadata` | Note media renderer, `VoiceMessageEmbed`, or `FileMetadataCard` |
 | Highlight (NIP-84) | 9802 | `NostrHighlight` | `NostrHighlightView` |
+
+New Post's **Reel** format publishes a kind 22 with a required title,
+optional caption and one uploaded video's NIP-92 metadata, plus a cover (the
+`image` field): the video's first frame unless another frame or a photo is
+chosen. The **Note** format publishes kind 1 with any attached video as
+ordinary note media.
 
 A highlight shows one block of text (`HighlightPassage`): the fragment in bold
 inside its `context`, or the fragment alone when the context is missing or does
@@ -305,9 +377,24 @@ keeps the fragment in view.
   warnings, and uses NIP-22 for comments.
 - **Articles** open in the app's reader (see Article reader). Only published
   articles get a card, never drafts.
+- **Zap receipts** named by a mention, quote or repost show `ZapReferenceCard`.
+  Reading a receipt and validating it are separate: a readable 9735 is never an
+  unsupported event. The card is pending while checked, then verified (signed by
+  the recipient's Lightning provider), unverified (no provider can be
+  determined; the amount is labelled as such) or invalid (malformed or signed by
+  another key; no amount or parties are shown). Only stored, verified receipts
+  count in zap totals and Activity. The card has no action row and does not send
+  zaps.
 - **Events the app cannot open** (unsupported kinds, blank notes and other
   addressable events) offer Copy ID on their card. A repost row opens the
   repost instead.
+- **Reposted articles** have the post action row under their card, acting on the
+  original article by its address. Quoted and mentioned articles have none.
+- **Article previews**: the card shows the title and up to three lines of the
+  summary, or of the text when there is no summary, in the reader's serif.
+  An article with an `image` tag shows it across the top of the card at 1.91,
+  like a link preview, in a space reserved from the start; with attachments set
+  to Ask First the card has no picture, and the reader offers to load it.
 - **Articles by id**: a `nevent` (or `note`) that names a kind 30023 edition
   shows the same article card, and opens that edition in the reader.
 - **Article cards** tell the two misses apart like any other reference:

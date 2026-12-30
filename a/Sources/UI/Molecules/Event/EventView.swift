@@ -547,6 +547,8 @@ private struct RepostOverflowMenu<OriginalActions: View>: View {
         Label("Copy Repost Link", systemImage: "link")
       }
 
+      BugReportLink(postID: repost.eventId)
+
       if let article {
         Menu {
           Button {
@@ -617,8 +619,7 @@ private struct RepostOverflowMenu<OriginalActions: View>: View {
         }
       }
     } label: {
-      Image(systemName: "ellipsis")
-        .font(.system(size: 17, weight: .semibold))
+      EventOverflowIcon()
         .foregroundStyle(.primary)
         .frame(width: 32, height: 32)
         .contentShape(Rectangle())
@@ -737,6 +738,8 @@ private struct EventCardSurface<HeaderAccessory: View, ActionsMenu: View, Conten
           VStack(alignment: .leading, spacing: EventCardLayoutMetrics.contentSpacing) {
             content()
           }
+          .environment(
+            \.carouselRowInset, avatarMetrics.columnWidth + avatarMetrics.contentSpacing)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
       }
@@ -1185,6 +1188,8 @@ struct FeedEventView: View, Equatable {
   private let presentation: EventPresentationModel
 
   @State private var isPublishingFollow = false
+  /// A finger is on the reel's progress bar; its footer steps aside.
+  @State private var isScrubbingReel = false
   @State private var justFollowedAuthor = false
   @State private var isPublishingReport = false
   @State private var isPublishingReaction = false
@@ -1328,7 +1333,7 @@ struct FeedEventView: View, Equatable {
 
   // MARK: Reel
 
-  /// A page of the Search reel: the video fills the page (fit, never cropped),
+  /// A page of the Search reel: the video is centered edge to edge,
   /// the author and two lines of text sit at the bottom, and the feed's own
   /// actions stand in a column on the right, so publishing, safety and reports
   /// behave exactly as on the card.
@@ -1338,18 +1343,7 @@ struct FeedEventView: View, Equatable {
 
       switch contentPresentationDecision {
       case .display:
-        reelMedia
-          .padding(.top, insets.top)
-          .padding(.bottom, insets.bottom)
-
-        LinearGradient(
-          colors: [.clear, .black.opacity(0.7)],
-          startPoint: .top,
-          endPoint: .bottom
-        )
-        .frame(height: 280)
-        .frame(maxHeight: .infinity, alignment: .bottom)
-        .allowsHitTesting(false)
+        reelMedia(insets: insets)
 
         VideoReelFooter(insets: insets) {
           reelAuthor
@@ -1358,6 +1352,10 @@ struct FeedEventView: View, Equatable {
         } actions: {
           reelActions
         }
+        .opacity(isScrubbingReel ? 0 : 1)
+        .allowsHitTesting(!isScrubbingReel)
+        .accessibilityHidden(isScrubbingReel)
+        .animation(.easeOut(duration: 0.15), value: isScrubbingReel)
 
       case .sensitiveUnavailable:
         sensitiveContentUnavailableView
@@ -1370,19 +1368,23 @@ struct FeedEventView: View, Equatable {
   }
 
   @ViewBuilder
-  private var reelMedia: some View {
+  private func reelMedia(insets: EdgeInsets) -> some View {
     if let videoUrl = presentation.videoUrl {
       if shouldLoadAttachment(videoUrl) {
-        EventReelVideo(url: videoUrl)
+        EventReelVideo(
+          url: videoUrl, insets: insets, aspectRatioHint: presentation.aspectRatio(for: videoUrl),
+          onScrubbingChange: { isScrubbingReel = $0 })
       } else {
         attachmentPlaceholder(for: [videoUrl], includesVideo: true)
           .padding(24)
           .frame(maxHeight: .infinity)
+          .overlay(alignment: .bottom) { VideoReelShade() }
       }
     } else {
       mediaContent
         .padding(.horizontal, 16)
         .frame(maxHeight: .infinity)
+        .overlay(alignment: .bottom) { VideoReelShade() }
     }
   }
 
@@ -1410,7 +1412,7 @@ struct FeedEventView: View, Equatable {
 
   @ViewBuilder
   private var reelCaption: some View {
-    if let content = presentation.contentWithoutImageLinks ?? presentation.contentFormatted,
+    if let content = reelCaptionContent,
       !content.characters.isEmpty
     {
       Button(action: navigateToOriginalPost) {
@@ -1429,6 +1431,13 @@ struct FeedEventView: View, Equatable {
       .buttonStyle(.plain)
       .accessibilityHint("Opens the post")
     }
+  }
+
+  private var reelCaptionContent: AttributedString? {
+    if case .video(let video) = event.typedContent {
+      return AttributedString([video.title, video.description].filter { !$0.isEmpty }.joined(separator: "\n"))
+    }
+    return presentation.contentWithoutImageLinks ?? presentation.contentFormatted
   }
 
   private var reelActions: some View {
@@ -1546,7 +1555,8 @@ struct FeedEventView: View, Equatable {
       switch contentPresentationDecision {
       case .display:
         if let article = event.repostedArticle {
-          RepostedArticlePreview(article: article)
+          RepostedArticlePreview(
+            article: article, actionableVersion: repostedArticleVersion, showsActions: true)
             .padding(.leading, EventCardLayoutMetrics.contentLeadingInset)
         } else if let address = event.repostedAddress {
           AddressableReferencePreview(address: address)
@@ -1568,6 +1578,12 @@ struct FeedEventView: View, Equatable {
         ? { hasRevealedContentWarning = true }
         : nil
     )
+  }
+
+  private var repostedArticleVersion: ReferencedArticle? {
+    guard case .version(let reference, let article) = event.repostedArticle else { return nil }
+    return ReferencedArticle(
+      reference: reference, article: article, tags: event.tags, createdAt: event.createdAt)
   }
 
   private var originalPostContent: some View {
@@ -1877,8 +1893,7 @@ struct FeedEventView: View, Equatable {
             ProgressView()
               .controlSize(.small)
           } else {
-            Image(systemName: "ellipsis")
-              .font(.system(size: 17, weight: .semibold))
+            EventOverflowIcon()
           }
         }
         .foregroundColor(.primary)
@@ -1926,6 +1941,8 @@ struct FeedEventView: View, Equatable {
     } label: {
       Label("QR Code", systemImage: "qrcode")
     }
+
+    BugReportLink(postID: event.id)
 
     Divider()
 
@@ -2619,6 +2636,9 @@ final class FeedEventPresenter: ObservableObject {
   /// A follow change that waits for the person: some relays did not return
   /// their follow list.
   @Published var followConfirmation: FollowConfirmation?
+  /// Accounts whose follow change is being published, so every button for one
+  /// shows it, however the publish started (a tap or a confirmation).
+  @Published var publishingFollowTargets: Set<String> = []
 }
 
 /// A follow or unfollow to confirm because only some relays returned the
@@ -2654,6 +2674,9 @@ enum FollowListChange {
     contentSafety: ContentSafetyStore,
     presenter: FeedEventPresenter
   ) async -> Bool? {
+    presenter.publishingFollowTargets.insert(targetPublicKey)
+    defer { presenter.publishingFollowTargets.remove(targetPublicKey) }
+
     let relayURLs = nostrData.storedRelays.activeRelayAddresses.compactMap(URL.init(string:))
     guard !relayURLs.isEmpty else {
       EfimerousManager.shared.showMessage("Select at least one relay")
@@ -2785,27 +2808,26 @@ private struct FocusedPostFollowButton: View {
   @EnvironmentObject private var eventPresenter: FeedEventPresenter
 
   @State private var following: AccountFollowing?
-  @State private var isPublishing = false
+
+  private var isPublishing: Bool {
+    eventPresenter.publishingFollowTargets.contains(targetPublicKey)
+  }
 
   var body: some View {
     let isFollowing = following?.follows(targetPublicKey) == true
     Button {
       changeFollow(shouldFollow: !isFollowing)
     } label: {
-      if isPublishing {
-        ProgressView()
-          .controlSize(.mini)
-      } else {
-        Text(isFollowing ? "Following" : "Follow")
-          .font(.caption.weight(.semibold))
-      }
+      Text(isFollowing ? "Following" : "Follow")
+        .font(.caption.weight(.semibold))
+        .skeletonShimmer(isActive: isPublishing)
     }
     .buttonStyle(.bordered)
     .buttonBorderShape(.capsule)
     .controlSize(.small)
     .tint(.primary)
-    .disabled(isPublishing)
     .accessibilityLabel(isFollowing ? "Following" : "Follow")
+    .accessibilityValue(isPublishing ? "Updating" : "")
     .accessibilityHint(isFollowing ? "Stops following this account" : "Follows this account")
     .observingFollowing(of: ownerPublicKey, into: $following)
   }
@@ -2817,9 +2839,7 @@ private struct FocusedPostFollowButton: View {
       return
     }
 
-    isPublishing = true
     Task { @MainActor in
-      defer { isPublishing = false }
       guard keyManager.selectedPublicKeyHex == ownerPublicKey else { return }
       _ = await FollowListChange.publish(
         targetPublicKey: targetPublicKey,
@@ -3251,6 +3271,8 @@ struct EventView: View {
         Label("QR Code", systemImage: "qrcode")
       }
 
+      BugReportLink(postID: event.id)
+
       Divider()
 
       if keyManager.canSignWithSelectedIdentity && NIP09.canDelete(event.eventReference, as: selectedPublicKeyHex) {
@@ -3283,8 +3305,7 @@ struct EventView: View {
           ProgressView()
             .controlSize(.small)
         } else {
-          Image(systemName: "ellipsis")
-            .font(.system(size: 17, weight: .semibold))
+          EventOverflowIcon()
         }
       }
       .foregroundColor(.primary)
@@ -4500,8 +4521,8 @@ enum EventActionMetrics {
   /// The empty space below an icon inside its row.
   static let rowSlack: CGFloat = (rowHeight - iconFrame) / 2
 
-  static let columnIconSize: CGFloat = 17
-  static let columnIconFrame: CGFloat = 24
+  static let columnIconSize: CGFloat = 21
+  static let columnIconFrame: CGFloat = 28
   static let columnHeight: CGFloat = 44
 
   static func iconFont(_ axis: EventActionLabelAxis) -> Font {
@@ -4530,6 +4551,16 @@ private extension View {
       alignment: axis == .vertical ? .center : .leading
     )
     .contentShape(Rectangle())
+  }
+}
+
+/// The ellipsis of an event's menu, sized like the actions it sits with.
+private struct EventOverflowIcon: View {
+  @Environment(\.eventActionLabelAxis) private var axis
+
+  var body: some View {
+    Image(systemName: "ellipsis")
+      .font(.system(size: axis == .vertical ? EventActionMetrics.columnIconSize : 17, weight: .semibold))
   }
 }
 
@@ -5388,6 +5419,7 @@ private struct EventReferencePreviewModel: Equatable {
   let item: FeedItem
   let profile: FeedProfileSnapshot?
   var mentionProfileNames: [String: String] = [:]
+  var reposterProfile: FeedProfileSnapshot?
 }
 
 /// A quoted poll or voice message: resolved by id only, never a thread.
@@ -5962,16 +5994,28 @@ private struct ReplyContextThumbnail: View {
   }
 }
 
-private struct EventEmbeddedReferences: View {
+struct EventEmbeddedReferences: View {
+  enum Style {
+    case feed, message, compact
+  }
+
   let presentation: EventPresentationModel
   let sourceEventID: String
+  var style: Style = .feed
 
   var body: some View {
     ForEach(presentation.referenceEmbeds, id: \.self) { embed in
       switch embed {
       case .event(let reference):
         EventReferencePreview(
-          reference: reference, sourceEventID: sourceEventID, showsEventActions: true
+          reference: reference,
+          sourceEventID: sourceEventID,
+          missingTitle: style == .message ? "Shared post not found." : "Mentioned note not found.",
+          unavailableTitle: style == .message ? "Shared post unavailable." : "Mentioned note unavailable.",
+          loadingTitle: style == .message ? "Loading shared post" : "Loading mentioned note",
+          accessibilityNoun: style == .message ? "shared post" : "mentioned note",
+          role: style == .message ? .message : .quote,
+          showsEventActions: style == .feed
         )
       case .article(let reference):
         ArticleReferencePreview(reference: reference)
@@ -6001,6 +6045,10 @@ struct EventReferencePreview: View {
   enum Role {
     /// A note quoted in another one's text: a card inside that note.
     case quote
+    /// A post shared into a chat: the compact card, with an embedded repost's
+    /// original on the same surface.
+    case message
+    case messageRepostOriginal
     /// The content of a repost, in the regular post layout under its attribution.
     case repostOriginal
     /// The repost itself, opened from its share link.
@@ -6012,6 +6060,18 @@ struct EventReferencePreview: View {
 
     var rendersReferencedPostInline: Bool {
       self == .repostOriginal || self == .replyParent
+    }
+
+    var usesRepostOriginalLookup: Bool {
+      self == .repostOriginal || self == .messageRepostOriginal
+    }
+
+    var framesPreview: Bool {
+      self == .quote || self == .message
+    }
+
+    var showsMessageContent: Bool {
+      self == .message || self == .messageRepostOriginal
     }
   }
 
@@ -6144,6 +6204,12 @@ struct EventReferenceStatus: View {
   }
 }
 
+extension Animation {
+  /// For content that arrives after its row is on screen and changes its height.
+  /// What is already known when a row appears shows without it.
+  static let contentArrival = Animation.smooth(duration: 0.25)
+}
+
 private struct EventReferenceCard: View {
   private struct LookupScope: Equatable {
     let reference: NostrEventReference
@@ -6161,6 +6227,7 @@ private struct EventReferenceCard: View {
     case resolved(EventReferencePreviewModel)
     case resolvedLookupOnly(LookupOnlyPreviewModel)
     case resolvedArticle(ReferencedArticle)
+    case resolvedZap(ReferencedZap)
     case unsupportedKind(Int)
     case externalRelayAuthorization([URL])
     /// Every relay that was asked answered without it.
@@ -6190,18 +6257,24 @@ private struct EventReferenceCard: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
       switch configuration.role {
-      case .quote:
-        phaseContent
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .embedCard()
+      case .quote, .message:
+        if previewOwnsCardFrame {
+          phaseContent
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+          phaseContent
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .embedCard()
+        }
       case .repostOriginal:
         repostOriginalContent
-      case .repost:
+      case .repost, .messageRepostOriginal:
         phaseContent
       case .replyParent:
         replyParentContent
       }
     }
+    .animation(.contentArrival, value: phase)
     .task(id: lookupRequest) {
       await resolveReference(lookupRequest)
     }
@@ -6224,11 +6297,25 @@ private struct EventReferenceCard: View {
     }
   }
 
+  private var previewOwnsCardFrame: Bool {
+    guard configuration.role == .quote || configuration.role == .message else { return false }
+    switch displayPhase {
+    case .resolvedArticle(let found):
+      return !shouldHide(found)
+    case .resolved(let preview):
+      return !shouldHide(preview.item) && preview.item.repostedArticle != nil && preview.item.repost != nil
+    default:
+      return false
+    }
+  }
+
   private var originalExpiration: Date? {
     switch displayPhase {
-    case .resolved(let preview): return preview.item.expiresAt
+    case .resolved(let preview):
+      return EventViewModel(feedItem: preview.item).expiresAt
     case .resolvedLookupOnly(let preview): return preview.event.expiresAt
     case .resolvedArticle(let article): return article.expiresAt
+    case .resolvedZap(let zap): return zap.expiresAt
     default: return nil
     }
   }
@@ -6252,7 +6339,7 @@ private struct EventReferenceCard: View {
     case .resolvedLookupOnly(let preview) where !shouldHide(preview.event):
       resolvedLookupOnlyPreview(preview)
         .padding(.leading, EventCardLayoutMetrics.contentLeadingInset)
-    case .resolvedArticle, .externalRelayAuthorization:
+    case .resolvedArticle, .resolvedZap, .externalRelayAuthorization:
       phaseContent
         .padding(.leading, EventCardLayoutMetrics.contentLeadingInset)
     default:
@@ -6267,7 +6354,7 @@ private struct EventReferenceCard: View {
     switch phase {
     case .loading, .couldNotLoad, .notFound, .externalRelayAuthorization:
       return cachedResolvedPhase ?? phase
-    case .resolved, .resolvedLookupOnly, .resolvedArticle, .unsupportedKind, .expired:
+    case .resolved, .resolvedLookupOnly, .resolvedArticle, .resolvedZap, .unsupportedKind, .expired:
       return phase
     }
   }
@@ -6278,6 +6365,8 @@ private struct EventReferenceCard: View {
       return .resolved(resolvedPreviewModel(for: item))
     case .lookupOnly(let event):
       return resolvedPhase(for: event)
+    case .zap(let zap):
+      return .resolvedZap(zap)
     case nil:
       return nil
     }
@@ -6348,7 +6437,7 @@ private struct EventReferenceCard: View {
           if let identifier { EventIDClipboard.copy(identifier) }
         } label: {
           // A quote is already drawn on the card surface.
-          if configuration.role == .quote {
+          if configuration.role.framesPreview {
             UnsupportedEventCard(kind: kind, action: identifier == nil ? nil : "Copy ID")
           } else {
             UnsupportedEventCard(kind: kind, action: identifier == nil ? nil : "Copy ID")
@@ -6389,25 +6478,33 @@ private struct EventReferenceCard: View {
               applyResolvedOriginal(repost)
             }
           }
-        } else if let article = preview.item.repostedArticle, let repost = preview.item.repost {
-          RepostedArticlePreview(article: article, isFramed: configuration.role != .quote) {
-            navigation.push(.event(reference: repost.reference))
-          }
-        } else if let address = preview.item.repostedAddress, let repost = preview.item.repost {
-          AddressableReferencePreview(address: address, isFramed: configuration.role != .quote) {
-            navigation.push(.event(reference: repost.reference))
-          }
-        } else if preview.item.unresolvedRepostReference != nil, let repost = preview.item.repost {
-          NavigationLink("Open Repost", value: AppNavigation.Route.event(reference: repost.reference))
-            .buttonStyle(.inlineAction)
         } else {
-          resolvedPreview(preview)
+          if configuration.role == .message, let repost = preview.item.repost {
+            VStack(alignment: .leading, spacing: QuoteCardLayoutMetrics.contentSpacing) {
+              messageRepostAttribution(repost, profile: preview.reposterProfile)
+              resolvedPostContent(preview)
+            }
+          } else {
+            resolvedPostContent(preview)
+          }
         }
       case .resolvedLookupOnly(let preview):
         if shouldHide(preview.event) {
           statusLabel(configuration.unavailableTitle, systemImage: "eye.slash")
         } else {
           resolvedLookupOnlyPreview(preview)
+        }
+      case .resolvedZap(let zap):
+        if NIP40.hasExpired(zap.expiresAt)
+          || contentSafety.shouldHide(
+            eventID: zap.eventID,
+            authorPublicKey: zap.contents?.senderPublicKey ?? zap.signerPublicKey)
+        {
+          statusLabel(configuration.unavailableTitle, systemImage: "eye.slash")
+        } else if configuration.role.framesPreview || configuration.role == .messageRepostOriginal {
+          ZapReferenceCard(zap: zap)
+        } else {
+          ZapReferenceCard(zap: zap).embedCard()
         }
       case .resolvedArticle(let found):
         if shouldHide(found) {
@@ -6416,11 +6513,61 @@ private struct EventReferenceCard: View {
           // A quote is already drawn on the card surface.
           RepostedArticlePreview(
             article: .version(found.reference, found.article),
-            isFramed: configuration.role != .quote
+            isFramed: previewOwnsCardFrame || (!configuration.role.framesPreview && configuration.role != .messageRepostOriginal),
+            actionableVersion: found,
+            showsActions: configuration.role == .repostOriginal
           )
         }
       }
     }
+  }
+
+  @ViewBuilder
+  private func resolvedPostContent(_ preview: EventReferencePreviewModel) -> some View {
+    if let article = preview.item.repostedArticle, let repost = preview.item.repost {
+      RepostedArticlePreview(article: article, isFramed: previewOwnsCardFrame || !configuration.role.framesPreview) {
+        navigation.push(.event(reference: repost.reference))
+      }
+    } else if let address = preview.item.repostedAddress, let repost = preview.item.repost {
+      AddressableReferencePreview(address: address, isFramed: !configuration.role.framesPreview) {
+        navigation.push(.event(reference: repost.reference))
+      }
+    } else if let original = preview.item.unresolvedRepostReference, let repost = preview.item.repost {
+      if configuration.role == .message {
+        EventReferencePreview(
+          reference: original, sourceEventID: repost.eventId,
+          missingTitle: "Reposted note not found.",
+          unloadableTitle: "Couldn’t load the reposted note.",
+          unavailableTitle: "Reposted note unavailable.",
+          loadingTitle: "Loading reposted note", accessibilityNoun: "reposted note",
+          role: .messageRepostOriginal
+        )
+      } else {
+        NavigationLink("Open Repost", value: AppNavigation.Route.event(reference: repost.reference))
+          .buttonStyle(.inlineAction)
+      }
+    } else {
+      resolvedPreview(preview)
+    }
+  }
+
+  private func messageRepostAttribution(_ repost: FeedRepost, profile: FeedProfileSnapshot?) -> some View {
+    let name = QuotedAuthorHeader(publicKey: repost.publicKey, profile: profile, date: repost.createdAt)
+      .displayName
+    return Button {
+      navigation.push(.event(reference: repost.reference))
+    } label: {
+      HStack(spacing: 6) {
+        Image(systemName: "arrow.2.squarepath")
+          .foregroundStyle(.secondary)
+        AvatarView(publicKey: repost.publicKey, url: profile?.avatarURL, size: 18)
+        EventRepostAttribution(displayName: name, isVerified: profile?.isNIP05Verified == true)
+        EventPublicationTimeView(date: repost.createdAt, updatesPeriodically: false, font: .caption)
+      }
+      .font(.caption)
+    }
+    .buttonStyle(.plain)
+    .accessibilityLabel("Open repost by \(name)")
   }
 
   private func statusLabel(
@@ -6469,6 +6616,8 @@ private struct EventReferenceCard: View {
                 .lineLimit(3)
                 .multilineTextAlignment(.leading)
                 .frame(maxWidth: .infinity, alignment: .leading)
+            } else if case .highlight = typedContent, configuration.role.showsMessageContent {
+              EmptyView()
             } else {
               TypedPostBody(
                 content: typedContent,
@@ -6481,7 +6630,7 @@ private struct EventReferenceCard: View {
             Text(excerpt)
               .font(.subheadline)
               .foregroundStyle(.primary)
-              .lineLimit(3)
+              .lineLimit(configuration.role.showsMessageContent ? 6 : 3)
               .multilineTextAlignment(.leading)
               .frame(maxWidth: .infinity, alignment: .leading)
           } else if preview.item.isBlankNote {
@@ -6500,10 +6649,30 @@ private struct EventReferenceCard: View {
           : "Open repost of \(displayName(for: preview))’s post"
       )
 
+      if configuration.role.showsMessageContent {
+        EventEmbeddedReferences(presentation: quotedPresentation, sourceEventID: quotedEvent.id, style: .compact)
+        if case .highlight = quotedEvent.typedContent {
+          TypedPostBody(
+            content: quotedEvent.typedContent, sourceEventID: quotedEvent.id,
+            descriptionLineLimit: 4, showsSourceEventActions: false
+          )
+        }
+      }
+
       EventInlineMedia(presentation: quotedPresentation)
 
+      if configuration.role.showsMessageContent,
+        coordinator.selectedAttachmentLoadingMode == .automatically,
+        let linkPreview = quotedPresentation.linkPreview
+      {
+        LinkPreviewCard(descriptor: linkPreview)
+      }
+
       if quotedEvent.typedContent != nil {
-        TypedPostInteraction(content: quotedEvent.typedContent)
+        TypedPostInteraction(
+          content: quotedEvent.typedContent,
+          isAudioFramed: !configuration.role.framesPreview
+        )
       }
 
       if configuration.showsEventActions {
@@ -6581,11 +6750,15 @@ private struct EventReferenceCard: View {
           content: preview.event.content,
           sourceEventID: preview.event.id,
           descriptionLineLimit: 4,
-          showsSourceCard: configuration.role != .quote
+          showsSourceCard: configuration.role != .quote,
+          showsSourceEventActions: !configuration.role.showsMessageContent
         )
       }
 
-      TypedPostInteraction(content: preview.event.content)
+      TypedPostInteraction(
+        content: preview.event.content,
+        isAudioFramed: !configuration.role.framesPreview
+      )
 
       if configuration.showsEventActions, let event {
         EventActionBar(
@@ -6611,7 +6784,7 @@ private struct EventReferenceCard: View {
       applyStoredQuotedAuthorProfile(for: preview.event.publicKey)
       requestQuotedAuthorProfileIfNeeded(for: preview.event.publicKey)
       return
-    case .resolvedArticle:
+    case .resolvedArticle, .resolvedZap:
       return
     default:
       guard completedLookup != request else { return }
@@ -6629,7 +6802,7 @@ private struct EventReferenceCard: View {
         reference: reference,
         allowsExternalRelayReads: externalRelayReadsAreAllowed,
         nostrData: nostrData,
-        repostEventID: configuration.role == .repostOriginal ? sourceEventID : nil
+        repostEventID: configuration.role.usesRepostOriginalLookup ? sourceEventID : nil
       )
     )
     guard !Task.isCancelled, request == lookupRequest else { return }
@@ -6643,6 +6816,8 @@ private struct EventReferenceCard: View {
       applyResolvedTypedEvent(event)
     case .article(let article):
       phase = .resolvedArticle(article)
+    case .zap(let zap):
+      phase = .resolvedZap(zap)
     case .unsupportedKind(let kind):
       phase = .unsupportedKind(kind)
     case .needsExternalRelayApproval(let relayURLs):
@@ -6796,7 +6971,7 @@ private struct EventReferenceCard: View {
   @discardableResult
   private func promoteFromCachedQuoteIfAvailable() -> Bool {
     switch phase {
-    case .resolved, .resolvedLookupOnly, .resolvedArticle, .unsupportedKind, .expired:
+    case .resolved, .resolvedLookupOnly, .resolvedArticle, .resolvedZap, .unsupportedKind, .expired:
       return true
     case .loading, .couldNotLoad, .notFound, .externalRelayAuthorization:
       break
@@ -6808,6 +6983,9 @@ private struct EventReferenceCard: View {
       return true
     case .lookupOnly(let event):
       applyResolvedTypedEvent(event)
+      return true
+    case .zap(let zap):
+      phase = .resolvedZap(zap)
       return true
     case nil:
       return false
@@ -6898,7 +7076,8 @@ private struct EventReferenceCard: View {
         EventReferencePreviewModel(
           item: preview.item,
           profile: snapshot,
-          mentionProfileNames: preview.mentionProfileNames
+          mentionProfileNames: preview.mentionProfileNames,
+          reposterProfile: preview.reposterProfile
         )
       )
     case .resolvedLookupOnly(let preview) where preview.event.publicKey == key:
@@ -6917,7 +7096,7 @@ private struct EventReferenceCard: View {
     }
     let authorKey = item.pubkey.lowercased()
     let mentionKeys = Array(NostrInlineText.profileMentionPublicKeys(in: item.content).prefix(8))
-    let stored = storedProfilesByPublicKey(for: [authorKey] + mentionKeys)
+    let stored = storedProfilesByPublicKey(for: quotedProfileKeys(for: item, mentionKeys: mentionKeys))
     let authorSnapshot = stored[authorKey].map(FeedProfileSnapshot.init)
     let mentionNames = Dictionary(
       mentionKeys.compactMap { key -> (String, String)? in
@@ -6930,19 +7109,23 @@ private struct EventReferenceCard: View {
     return EventReferencePreviewModel(
       item: item,
       profile: authorSnapshot,
-      mentionProfileNames: mentionNames
+      mentionProfileNames: mentionNames,
+      reposterProfile: item.repost.flatMap { stored[$0.publicKey.lowercased()] }.map(FeedProfileSnapshot.init)
     )
   }
 
-  private func quotedProfileKeys(for item: FeedItem) -> [String] {
+  private func quotedProfileKeys(for item: FeedItem, mentionKeys: [String]? = nil) -> [String] {
     var keys = [item.pubkey]
-    keys.append(contentsOf: NostrInlineText.profileMentionPublicKeys(in: item.content).prefix(8))
+    if configuration.role == .message, let reposter = item.repost?.publicKey {
+      keys.append(reposter)
+    }
+    keys.append(contentsOf: mentionKeys ?? Array(NostrInlineText.profileMentionPublicKeys(in: item.content).prefix(8)))
     var seen = Set<String>()
     return keys.map { $0.lowercased() }.filter { !$0.isEmpty && seen.insert($0).inserted }
   }
 
   private var cachedReference: NostrEventReference {
-    guard configuration.role == .repostOriginal else { return reference }
+    guard configuration.role.usesRepostOriginalLookup else { return reference }
     return NostrEventReference(id: reference.id, publicKey: reference.publicKey)
   }
 
@@ -7003,13 +7186,8 @@ private struct EventReferenceCard: View {
   }
 
   private func shouldHide(_ found: ReferencedArticle) -> Bool {
-    let warning = ContentSafetyPolicy.contentWarning(from: found.tags)
-    return ContentSafetyPolicy.presentationDecision(
-      isSensitive: warning.isSensitive,
-      reason: warning.reason,
-      tags: found.tags,
-      hideGeneralWarnings: coordinator.hideGeneralContentWarnings
-    ) == .sensitiveUnavailable
+    NIP40.hasExpired(found.expiresAt)
+      || found.contentPresentation(hideGeneralWarnings: coordinator.hideGeneralContentWarnings) == .sensitiveUnavailable
       || contentSafety.shouldHide(
         eventID: found.reference.id, authorPublicKey: found.article.publicKey)
   }
@@ -7023,11 +7201,7 @@ private struct EventReferenceCard: View {
       hideGeneralWarnings: coordinator.hideGeneralContentWarnings
     )
       == .sensitiveUnavailable
-      || contentSafety.shouldHide(
-        eventID: item.eventId,
-        authorPublicKey: item.pubkey,
-        actorPublicKey: item.repost?.publicKey
-      )
+      || contentSafety.shouldHide(feedItem: item)
   }
 }
 
@@ -7268,15 +7442,32 @@ struct EventMediaDimensions: Hashable, Sendable {
 
 enum EventMediaLayout {
   static let fallbackAspectRatio: CGFloat = 4 / 3
+  /// The shape Open Graph and article banners are made for.
+  static let bannerAspectRatio: CGFloat = 1.91
   private static let minimumAspectRatio: CGFloat = 2 / 5
   private static let maximumAspectRatio: CGFloat = 5 / 2
 
   /// Tall media is shown narrower instead of taller than this.
-  static let maximumHeight: CGFloat = 400
+  /// The iPad, with room to spare, gets a little more.
+  static let maximumHeight: CGFloat =
+    UITraitCollection.current.userInterfaceIdiom == .pad ? 430 : 400
+  /// Wide media and link previews stop here, so on a wide screen they are all
+  /// as wide as each other: a 4:3 picture at the full height.
+  static let maximumLandscapeWidth = maximumHeight * 4 / 3
 
   /// The widest a picture or video of this shape can be drawn.
   static func maximumWidth(aspectRatio: CGFloat) -> CGFloat {
-    maximumHeight * aspectRatio
+    min(maximumHeight * aspectRatio, maximumLandscapeWidth)
+  }
+
+  /// On iPad a carousel stops at its row's trailing margin, so no item is cut
+  /// at the edge of the reading column. Elsewhere it runs to the screen's edge.
+  static let carouselTrailingOverflow: CGFloat =
+    UITraitCollection.current.userInterfaceIdiom == .pad ? 0 : 1_000
+  /// How far past its own leading edge a carousel can be seen: without limit,
+  /// or on the iPad up to the row's margin, the given inset away.
+  static func carouselLeadingOverflow(rowInset: CGFloat) -> CGFloat {
+    UITraitCollection.current.userInterfaceIdiom == .pad ? rowInset : 1_000
   }
 
   /// Every item of a carousel is this tall.
@@ -7317,13 +7508,24 @@ extension View {
 }
 
 extension View {
+  /// The shape of a picture or video in a list: as wide as it is offered, with
+  /// the height that follows from that width alone. A list measuring a row may
+  /// offer less height than that, and a plain `.fit` would shrink the media
+  /// inside its post. Cap tall media by width (`EventMediaLayout.maximumWidth`).
+  func mediaShape(_ aspectRatio: CGFloat) -> some View {
+    self.aspectRatio(aspectRatio, contentMode: .fit)
+      .fixedSize(horizontal: false, vertical: true)
+  }
+}
+
+extension View {
   /// `aspectRatio(_:contentMode:)` that leaves the view alone without a ratio.
   /// The system version with `nil` sizes by the view's ideal size, which for a
   /// `GeometryReader` is a fixed square.
   @ViewBuilder
   fileprivate func fittingAspectRatio(_ aspectRatio: CGFloat?) -> some View {
     if let aspectRatio {
-      self.aspectRatio(aspectRatio, contentMode: .fit)
+      mediaShape(aspectRatio)
     } else {
       self
     }
@@ -7416,6 +7618,12 @@ private struct EventImageAttachment: View {
   }
 }
 
+extension EnvironmentValues {
+  /// How far the content column sits in from its row's leading margin: the
+  /// avatar column, where there is one.
+  @Entry var carouselRowInset: CGFloat = 0
+}
+
 /// Several pictures and videos side by side, all of one height and each as wide
 /// as its shape asks. It starts in line with the text and, while scrolling,
 /// runs out to the screen's edges over whatever is beside the post. A card that
@@ -7424,6 +7632,7 @@ private struct EventMediaCarousel<ItemContent: View>: View {
   let items: [EventMediaItem]
   let aspectRatio: (EventMediaItem) -> CGFloat
   @ViewBuilder let itemContent: (EventMediaItem) -> ItemContent
+  @Environment(\.carouselRowInset) private var rowInset
 
   var body: some View {
     ScrollView(.horizontal) {
@@ -7439,6 +7648,18 @@ private struct EventMediaCarousel<ItemContent: View>: View {
     }
     .scrollIndicators(.hidden)
     .scrollClipDisabled()
+    .mask {
+      // Rounded like the media, so an item cut at either edge keeps its shape.
+      UnevenRoundedRectangle(
+        topLeadingRadius: EmbedCardChrome.cornerRadius,
+        bottomLeadingRadius: EmbedCardChrome.cornerRadius,
+        bottomTrailingRadius: EmbedCardChrome.cornerRadius,
+        topTrailingRadius: EmbedCardChrome.cornerRadius,
+        style: .continuous
+      )
+      .padding(.leading, -EventMediaLayout.carouselLeadingOverflow(rowInset: rowInset))
+      .padding(.trailing, -EventMediaLayout.carouselTrailingOverflow)
+    }
     .frame(height: EventMediaLayout.carouselHeight)
   }
 }
@@ -7808,7 +8029,7 @@ private struct EventDecodedImageAttachment: View {
       .resizable()
       .coveringMediaFrame()
       .blur(radius: isBlurred ? 40 : 0)
-      .aspectRatio(aspectRatio, contentMode: .fit)
+      .mediaShape(aspectRatio)
       .frame(maxWidth: EventMediaLayout.maximumWidth(aspectRatio: aspectRatio))
       .background {
         if isBlurred {
@@ -7830,9 +8051,13 @@ private struct EventDecodedImageAttachment: View {
 }
 
 private struct EventMediaSkeleton: View {
+  /// Follows the media it stands in for: rounded in a post, square in the
+  /// full-screen viewer, where pictures reach the screen edges.
+  var cornerRadius: CGFloat = EmbedCardChrome.cornerRadius
+
   var body: some View {
     ZStack {
-      RoundedRectangle(cornerRadius: EmbedCardChrome.cornerRadius, style: .continuous)
+      RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         .fill(SkeletonTone.soft)
 
       Image(systemName: "photo")
@@ -7936,6 +8161,7 @@ struct EventFullscreenMediaViewer: View {
   @Environment(\.accessibilityReduceMotion) private var accessibilityReduceMotion
   @State private var settledZoomScale: CGFloat = 1
   @State private var settledPanOffset = CGSize.zero
+  @State private var screenInsets = EdgeInsets()
   @State private var index: Int
   // The drag springs back with the same motion that changes the page.
   @GestureState(resetTransaction: Transaction(animation: EventFullscreenMediaViewer.spring))
@@ -7966,8 +8192,6 @@ struct EventFullscreenMediaViewer: View {
               let isCurrent = position == index
               mediaContent(page, isCurrent: isCurrent, size: proxy.size)
                 .frame(width: proxy.size.width, height: proxy.size.height)
-                .scaleEffect(isCurrent ? zoomScale : 1, anchor: .center)
-                .offset(isCurrent ? panOffset(in: proxy.size) : .zero)
                 .offset(x: CGFloat(position - index) * proxy.size.width)
             }
           }
@@ -7984,7 +8208,6 @@ struct EventFullscreenMediaViewer: View {
             scale: settledZoomScale
           )
         }
-        .accessibilityHidden(true)
       }
       .ignoresSafeArea()
 
@@ -8003,6 +8226,11 @@ struct EventFullscreenMediaViewer: View {
       .accessibilityLabel("Close")
     }
     .contentShape(Rectangle())
+    .onGeometryChange(for: EdgeInsets.self) { proxy in
+      proxy.safeAreaInsets
+    } action: { insets in
+      screenInsets = insets
+    }
     .animation(
       .spring(response: 0.28, dampingFraction: 0.86),
       value: dismissalOffset
@@ -8041,6 +8269,9 @@ struct EventFullscreenMediaViewer: View {
   private func mediaContent(
     _ item: EventFullscreenMediaItem, isCurrent: Bool, size: CGSize
   ) -> some View {
+    // Zoom moves the picture only, never a video's controls.
+    let scale = isCurrent ? zoomScale : 1
+    let pan = isCurrent ? panOffset(in: size) : .zero
     switch item.kind {
     case .image:
       if item.isAnimatedImage {
@@ -8053,24 +8284,30 @@ struct EventFullscreenMediaViewer: View {
             )
           ]
         )
-          .placeholder { EventMediaSkeleton() }
+          .placeholder { EventMediaSkeleton(cornerRadius: 0) }
           .resizable()
           .scaledToFit()
           .frame(width: size.width, height: size.height)
+          .scaleEffect(scale)
+          .offset(pan)
+          .accessibilityHidden(true)
       } else {
         KFImage(item.url)
-          .placeholder { EventMediaSkeleton() }
+          .placeholder { EventMediaSkeleton(cornerRadius: 0) }
           .resizable()
           .cacheOriginalImage()
           .transition(.fade(duration: 0.16))
           .scaledToFit()
           .frame(width: size.width, height: size.height)
+          .scaleEffect(scale)
+          .offset(pan)
+          .accessibilityHidden(true)
       }
 
     case .video:
       // Only the page on screen plays.
       if isCurrent {
-        EventFullscreenVideoPlayer(url: item.url)
+        EventFullscreenVideo(url: item.url, insets: screenInsets, scale: scale, pan: pan)
           .frame(width: size.width, height: size.height)
       } else {
         Color.clear
@@ -8254,58 +8491,144 @@ enum EventMediaZoomPolicy {
   }
 }
 
-private struct EventFullscreenVideoPlayer: UIViewRepresentable {
+/// A video opened full screen: it plays on opening, a tap shows or hides its
+/// controls, and unlike a reel it stops at the end, back at the start.
+private struct EventFullscreenVideo: View {
   let url: URL
+  let insets: EdgeInsets
+  let scale: CGFloat
+  let pan: CGSize
 
-  func makeUIView(context: Context) -> PlayerView {
-    let view = PlayerView()
-    view.playerLayer.videoGravity = .resizeAspect
-    view.playerLayer.player = context.coordinator.player
-    context.coordinator.player.play()
-    return view
-  }
+  private static let controlsDuration = Duration.seconds(3)
 
-  func updateUIView(_ uiView: PlayerView, context: Context) {
-    if uiView.playerLayer.player !== context.coordinator.player {
-      uiView.playerLayer.player = context.coordinator.player
-    }
-  }
+  @Environment(\.scenePhase) private var scenePhase
+  @Environment(\.accessibilityVoiceOverEnabled) private var isVoiceOverOn
+  @StateObject private var controller = EventInlineVideoController()
+  @State private var isPlaying = false
+  @State private var isFrameReady = false
+  @State private var isShowingControls = false
+  @State private var isScrubbing = false
 
-  func makeCoordinator() -> Coordinator {
-    Coordinator(url: url)
-  }
+  /// A paused video always shows them.
+  private var showsControls: Bool { isShowingControls || !isPlaying || isVoiceOverOn }
 
-  static func dismantleUIView(_ uiView: PlayerView, coordinator: Coordinator) {
-    EventVideoSessionStore.shared.setPosition(
-      EventVideoSessionStore.resumablePosition(of: coordinator.player),
-      for: coordinator.url
-    )
-    coordinator.player.pause()
-    uiView.playerLayer.player = nil
-  }
+  private var isSoundOn: Bool { isPlaying ? !controller.isMuted : controller.prefersSound }
 
-  @MainActor
-  final class Coordinator {
-    let player: AVPlayer
-    let url: URL
-
-    init(url: URL) {
-      self.url = url
-      let player = RemoteVideoCache.shared.makePlayer(for: url)
-      if let position = EventVideoSessionStore.shared.position(for: url) {
-        player.seek(to: CMTime(seconds: position, preferredTimescale: 600))
+  var body: some View {
+    ZStack {
+      ZStack {
+        if let player = controller.player {
+          EventInlinePlayerLayer(player: player, videoGravity: .resizeAspect) { ready in
+            isFrameReady = ready
+          }
+        }
+        if !isFrameReady, !controller.didFail {
+          EventMediaSkeleton(cornerRadius: 0)
+        }
       }
-      self.player = player
+      .scaleEffect(scale)
+      .offset(pan)
+      .contentShape(Rectangle())
+      .onTapGesture { isShowingControls.toggle() }
+      .accessibilityHidden(true)
+
+      if controller.didFail {
+        EventVideoFailureNotice(failureKind: controller.failureKind) {
+          controller.retry(url: url)
+          isPlaying = true
+        }
+      } else {
+        controls
+      }
+    }
+    .overlay(alignment: .bottom) {
+      if let player = controller.player, !controller.didFail {
+        VideoScrubber(
+          player: player, isPlaying: isPlaying, seeksOnTap: true,
+          onScrubbingChange: { isScrubbing = $0 }
+        )
+        .padding(.bottom, VideoScrubberMetrics.bottomPadding(insets))
+        .opacity(showsControls ? 1 : 0)
+        .allowsHitTesting(showsControls)
+        .accessibilityHidden(!showsControls)
+      }
+    }
+    .onAppear {
+      controller.onEnded = {
+        controller.player?.seek(to: .zero)
+        isPlaying = false
+      }
+      isPlaying = true
+      syncPlayback()
+      // The feed may have left a parked player somewhere else.
+      controller.continueFromStoredPosition()
+    }
+    .onDisappear {
+      controller.recordPosition()
+      controller.suspend()
+    }
+    .onChange(of: isPlaying) { _, _ in syncPlayback() }
+    .animation(.easeOut(duration: 0.18), value: showsControls)
+    // Over a playing video they leave on their own, once the finger is off.
+    .task(id: [isShowingControls, isPlaying, isScrubbing, controller.isMuted]) {
+      guard isShowingControls, isPlaying, !isScrubbing else { return }
+      try? await Task.sleep(for: Self.controlsDuration)
+      guard !Task.isCancelled else { return }
+      isShowingControls = false
+    }
+    .onChange(of: scenePhase) { _, phase in
+      if phase != .active { isPlaying = false }
     }
   }
 
-  final class PlayerView: UIView {
-    override static var layerClass: AnyClass {
-      AVPlayerLayer.self
-    }
+  /// The sound button right above the play button.
+  private var controls: some View {
+    ZStack {
+      Button(action: togglePlayback) {
+        Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+          .font(.system(size: 30, weight: .semibold))
+          .foregroundStyle(.white)
+          .frame(width: 72, height: 72)
+          .background(.ultraThinMaterial, in: Circle())
+      }
+      .buttonStyle(.plain)
+      .accessibilityLabel(isPlaying ? "Pause video" : "Play video")
 
-    var playerLayer: AVPlayerLayer {
-      layer as! AVPlayerLayer
+      Button {
+        if isPlaying {
+          controller.toggleMute(isPlaying: true)
+        } else {
+          controller.toggleSoundPreference()
+        }
+      } label: {
+        Image(systemName: isSoundOn ? "speaker.wave.2.fill" : "speaker.slash.fill")
+          .font(.system(size: 14, weight: .semibold))
+          .foregroundStyle(.white)
+          .frame(width: 44, height: 44)
+          .background(.ultraThinMaterial, in: Circle())
+      }
+      .buttonStyle(.plain)
+      .accessibilityLabel(isSoundOn ? "Mute" : "Turn sound on")
+      // Half the play button, the gap and half of this one.
+      .offset(y: -(36 + 12 + 22))
+    }
+    .opacity(showsControls ? 1 : 0)
+    .allowsHitTesting(showsControls)
+    .accessibilityHidden(!showsControls)
+  }
+
+  private func togglePlayback() {
+    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    isPlaying.toggle()
+    // Resuming keeps them a moment, to change one's mind.
+    isShowingControls = true
+  }
+
+  private func syncPlayback() {
+    if isPlaying {
+      if !controller.play(url: url) { isPlaying = false }
+    } else {
+      controller.pause()
     }
   }
 }
@@ -8493,6 +8816,8 @@ final class EventVideoPlaybackCenter: ObservableObject {
 private final class EventInlineVideoController: ObservableObject {
   @Published private(set) var player: AVPlayer?
   @Published private(set) var isMuted = true
+  /// The viewer's sound choice. A paused video keeps it though its player is muted.
+  @Published private(set) var prefersSound = EventVideoSessionStore.shared.prefersSound
   /// The video could not be played (its item failed). Reported to
   /// `VideoPlayabilityStore`, which hides it when it will not play again.
   @Published private(set) var didFail = false
@@ -8541,6 +8866,13 @@ private final class EventInlineVideoController: ObservableObject {
     releaseAudio()
     player?.isMuted = true
     isMuted = true
+    prefersSound = sessions.prefersSound
+  }
+
+  /// For a paused video: the next `play` applies the choice.
+  func toggleSoundPreference() {
+    sessions.prefersSound.toggle()
+    prefersSound = sessions.prefersSound
   }
 
   func toggleMute(isPlaying: Bool) {
@@ -8567,7 +8899,9 @@ private final class EventInlineVideoController: ObservableObject {
 
   /// Continues from the position another surface left behind.
   func continueFromStoredPosition() {
-    guard let player, let loadedURL, let position = sessions.position(for: loadedURL) else { return }
+    guard let player, let loadedURL else { return }
+    // No stored position means the start, or a video watched to its end.
+    let position = sessions.position(for: loadedURL) ?? 0
     player.seek(to: CMTime(seconds: position, preferredTimescale: 600))
   }
 
@@ -8747,12 +9081,15 @@ private struct EventInlinePlayerLayer: UIViewRepresentable {
   }
 }
 
-/// The video of a reel page: fitted to the page, never cropped, playing while
+/// The video of a reel page: centered at full width, playing while
 /// its page is the one in view. Opening the reel is the request to watch, so it
 /// plays even when feed autoplay is off; it starts muted, keeps the viewer's
 /// sound choice like every inline video, and loops.
 private struct EventReelVideo: View {
   let url: URL
+  let insets: EdgeInsets
+  let aspectRatioHint: CGFloat?
+  let onScrubbingChange: (Bool) -> Void
 
   @Environment(\.displayScale) private var displayScale
   @Environment(\.scenePhase) private var scenePhase
@@ -8760,18 +9097,28 @@ private struct EventReelVideo: View {
   @StateObject private var controller = EventInlineVideoController()
   @State private var playbackID = UUID().uuidString
   @State private var posterImage: UIImage?
+  @State private var sourceAspectRatio: CGFloat?
   /// The player has drawn its first frame. Until then the poster stays.
   @State private var isFrameReady = false
   @State private var handoffToken = UUID()
 
-  init(url: URL) {
+  init(
+    url: URL, insets: EdgeInsets, aspectRatioHint: CGFloat?,
+    onScrubbingChange: @escaping (Bool) -> Void
+  ) {
+    self.onScrubbingChange = onScrubbingChange
     self.url = url
+    self.insets = insets
+    self.aspectRatioHint = aspectRatioHint
     let storedPoster = ChatMediaDerivativeStore.shared.storedPoster(for: url)
     _posterImage = State(
       initialValue: storedPoster.flatMap {
         ChatAttachmentImageStore.shared.cachedImage(for: $0.url)
       }
     )
+    _sourceAspectRatio = State(initialValue: storedPoster.flatMap {
+      VideoReelMediaLayout.aspectRatio(of: $0.pixelSize)
+    })
   }
 
   private var isPlaying: Bool {
@@ -8784,47 +9131,50 @@ private struct EventReelVideo: View {
     isPlaying && !isFrameReady && !controller.didFail
   }
 
-  var body: some View {
-    ZStack {
-      if let posterImage {
-        // The shimmer is laid on the picture itself, in its fitted frame, not
-        // over the black around it.
-        Image(uiImage: posterImage)
-          .resizable()
-          .scaledToFit()
-          .overlay {
-            if isWaitingForFrame {
-              Rectangle()
-                .fill(Color.white.opacity(0.22))
-                .skeletonShimmer()
-                .allowsHitTesting(false)
+  private var media: some View {
+    let ratio = sourceAspectRatio ?? posterImage.flatMap { VideoReelMediaLayout.aspectRatio(of: $0.size) }
+      ?? aspectRatioHint ?? VideoReelMediaLayout.fallbackAspectRatio
+    return VideoReelMediaPlane(aspectRatio: ratio) {
+      ZStack {
+        if let posterImage {
+          Image(uiImage: posterImage)
+            .resizable()
+            .scaledToFill()
+            .overlay {
+              if isWaitingForFrame {
+                Rectangle()
+                  .fill(Color.white.opacity(0.22))
+                  .skeletonShimmer()
+                  .allowsHitTesting(false)
+              }
             }
-          }
-      }
+        }
 
-      if let player = controller.player {
-        EventInlinePlayerLayer(
-          player: player,
-          videoGravity: .resizeAspect,
-          onReadyForDisplay: { isFrameReady = $0 }
-        )
-        .opacity(isFrameReady ? 1 : 0)
-      }
+        if let player = controller.player {
+          EventInlinePlayerLayer(
+            player: player,
+            onReadyForDisplay: { ready in
+              if ready, let size = controller.player?.currentItem?.presentationSize,
+                let ratio = VideoReelMediaLayout.aspectRatio(of: size)
+              {
+                sourceAspectRatio = ratio
+              }
+              isFrameReady = ready
+            }
+          )
+          .opacity(isFrameReady ? 1 : 0)
+        }
 
-      if posterImage == nil, !isFrameReady {
-        Rectangle()
-          .fill(SkeletonTone.soft)
-          .aspectRatio(9.0 / 16.0, contentMode: .fit)
-          .skeletonShimmer()
-          .allowsHitTesting(false)
-      }
-
-      if controller.didFail {
-        EventVideoFailureNotice(failureKind: controller.failureKind) {
-          controller.retry(url: url)
-          if !isPlaying { playback.toggle(playbackID) }
+        if posterImage == nil, !isFrameReady {
+          VideoReelMediaSkeleton()
         }
       }
+    }
+  }
+
+  var body: some View {
+    ZStack {
+      media
 
       Image(systemName: "play.fill")
         .font(.system(size: 30, weight: .semibold))
@@ -8844,20 +9194,41 @@ private struct EventReelVideo: View {
     .accessibilityElement(children: .ignore)
     .accessibilityLabel(isPlaying ? "Pause video" : "Play video")
     .accessibilityAddTraits(.isButton)
-    .overlay(alignment: .topTrailing) {
-      if controller.player != nil {
+    .overlay(alignment: .bottom) { VideoReelShade() }
+    .overlay {
+      if controller.didFail {
+        EventVideoFailureNotice(failureKind: controller.failureKind) {
+          controller.retry(url: url)
+          if !isPlaying { playback.toggle(playbackID) }
+        }
+      }
+    }
+    .overlay {
+      // Comes and goes with the play button, right above it.
+      if controller.player != nil, !controller.didFail {
         Button {
-          controller.toggleMute(isPlaying: isPlaying)
+          controller.toggleSoundPreference()
         } label: {
-          Image(systemName: controller.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+          Image(systemName: controller.prefersSound ? "speaker.wave.2.fill" : "speaker.slash.fill")
             .font(.system(size: 14, weight: .semibold))
             .foregroundStyle(.white)
             .frame(width: 44, height: 44)
             .background(.ultraThinMaterial, in: Circle())
         }
         .buttonStyle(.plain)
-        .padding(12)
-        .accessibilityLabel(controller.isMuted ? "Turn sound on" : "Mute")
+        .accessibilityLabel(controller.prefersSound ? "Mute" : "Turn sound on")
+        // Half the play button, the gap and half of this one.
+        .offset(y: -(36 + 12 + 22))
+        .opacity(isPlaying ? 0 : 1)
+        .allowsHitTesting(!isPlaying)
+        .accessibilityHidden(isPlaying)
+        .animation(.easeOut(duration: 0.18), value: isPlaying)
+      }
+    }
+    .overlay(alignment: .bottom) {
+      if let player = controller.player, !controller.didFail {
+        VideoScrubber(player: player, isPlaying: isPlaying, onScrubbingChange: onScrubbingChange)
+          .padding(.bottom, VideoScrubberMetrics.bottomPadding(insets))
       }
     }
     .onGeometryChange(for: CGRect.self) { proxy in
@@ -8944,28 +9315,111 @@ private struct EventReelVideo: View {
 /// Shown over a video that failed. A transient failure (offline, a timeout)
 /// can be tried again; a permanent one (a dead link, a format this device
 /// cannot show) says so instead of offering a retry that cannot work.
+///
+/// It covers the video's own surface rather than drawing a card inside it, and
+/// takes the fullest layout that fits, so narrow tiles and large type never
+/// truncate the message.
 private struct EventVideoFailureNotice: View {
   let failureKind: VideoFailureKind?
   let onRetry: () -> Void
 
+  private static let message: LocalizedStringKey = "This video can't be played."
+  /// The width the full message wraps at, and the least it is shown in.
+  private static let fullWidth: CGFloat = 220
+
+  private var canRetry: Bool { failureKind != .permanent }
+
   var body: some View {
-    VStack(spacing: 12) {
-      Image(systemName: "exclamationmark.triangle")
-        .font(.system(size: 30, weight: .regular))
-      Text("This video can't be played.")
-        .font(.headline)
-      if failureKind == .permanent {
-        Text("Its link no longer works or its format isn't supported on this device.")
-          .font(.subheadline)
-          .multilineTextAlignment(.center)
-      } else {
-        Button("Try Again", action: onRetry)
-          .buttonStyle(.inlineAction)
-      }
+    ViewThatFits(in: [.horizontal, .vertical]) {
+      full
+      compact
+      minimal
     }
     .foregroundStyle(.white)
-    .padding(24)
-    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+    .padding(8)
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
+    .background(.ultraThinMaterial)
+    .environment(\.colorScheme, .dark)
+  }
+
+  private var icon: some View {
+    Image(systemName: "exclamationmark.triangle")
+      .font(.title)
+  }
+
+  private var full: some View {
+    VStack(spacing: 8) {
+      icon.accessibilityHidden(true)
+      Text(Self.message)
+        .font(.headline)
+      if canRetry {
+        retryButton
+      } else {
+        Text("Its link no longer works or its format isn't supported on this device.")
+          .font(.subheadline)
+      }
+    }
+    .multilineTextAlignment(.center)
+    .fixedSize(horizontal: false, vertical: true)
+    .frame(idealWidth: Self.fullWidth)
+  }
+
+  private var compact: some View {
+    VStack(spacing: 8) {
+      icon.accessibilityLabel(Self.message)
+      if canRetry {
+        retryButton
+      } else {
+        Text("Can't play")
+          .font(.subheadline.weight(.semibold))
+          .lineLimit(1)
+          .accessibilityHidden(true)
+      }
+    }
+    .fixedSize()
+  }
+
+  /// For a tile too small even for words.
+  @ViewBuilder
+  private var minimal: some View {
+    if canRetry {
+      Button(action: onRetry) {
+        Image(systemName: "arrow.clockwise")
+          .font(.title3.weight(.semibold))
+          .frame(width: 44, height: 44)
+          .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .accessibilityLabel("Try Again")
+      .accessibilityHint(Self.message)
+    } else {
+      icon.accessibilityLabel(Self.message)
+    }
+  }
+
+  private var retryButton: some View {
+    Button(action: onRetry) {
+      Text("Try Again")
+        .lineLimit(1)
+        .frame(minWidth: 44, minHeight: 44)
+        .contentShape(Rectangle())
+    }
+    .buttonStyle(.inlineAction)
+  }
+}
+
+#Preview("Video failure") {
+  VStack(spacing: 12) {
+    EventVideoFailureNotice(failureKind: .transient, onRetry: {})
+      .frame(width: 320, height: 200)
+    HStack(spacing: 12) {
+      EventVideoFailureNotice(failureKind: .transient, onRetry: {})
+      EventVideoFailureNotice(failureKind: .permanent, onRetry: {})
+    }
+    .frame(width: 280, height: 220)
+    EventVideoFailureNotice(failureKind: .transient, onRetry: {})
+      .frame(width: 140, height: 220)
+      .environment(\.dynamicTypeSize, .accessibility3)
   }
 }
 
@@ -9065,36 +9519,37 @@ private struct EventVideoAttachment: View {
             controller.retry(url: url)
             if !isPlaying { playback.toggle(playbackID) }
           }
-          .padding(12)
         }
       }
 
-      HStack(spacing: 8) {
-        if controller.player != nil {
-          Button {
-            controller.toggleMute(isPlaying: isPlaying)
-          } label: {
-            Image(systemName: controller.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+      if !controller.didFail {
+        HStack(spacing: 8) {
+          if controller.player != nil {
+            Button {
+              controller.toggleMute(isPlaying: isPlaying)
+            } label: {
+              Image(systemName: controller.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 44, height: 44)
+                .background(.ultraThinMaterial, in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(controller.isMuted ? "Turn sound on" : "Mute")
+          }
+
+          Button(action: openFullscreen) {
+            Image(systemName: "arrow.up.left.and.arrow.down.right")
               .font(.system(size: 13, weight: .semibold))
               .foregroundStyle(.white)
               .frame(width: 44, height: 44)
               .background(.ultraThinMaterial, in: Circle())
           }
           .buttonStyle(.plain)
-          .accessibilityLabel(controller.isMuted ? "Turn sound on" : "Mute")
+          .accessibilityLabel("Full screen")
         }
-
-        Button(action: openFullscreen) {
-          Image(systemName: "arrow.up.left.and.arrow.down.right")
-            .font(.system(size: 13, weight: .semibold))
-            .foregroundStyle(.white)
-            .frame(width: 44, height: 44)
-            .background(.ultraThinMaterial, in: Circle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Full screen")
+        .padding(8)
       }
-      .padding(8)
     }
     .onGeometryChange(for: CGRect.self) { proxy in
       proxy.frame(in: .global)
@@ -9236,7 +9691,7 @@ private struct EventAttachmentPlaceholder: View {
       }
     }
     .buttonStyle(.plain)
-    .aspectRatio(aspectRatio, contentMode: .fit)
+    .mediaShape(aspectRatio)
     .frame(maxWidth: EventMediaLayout.maximumWidth(aspectRatio: aspectRatio))
     .clipShape(RoundedRectangle(cornerRadius: EmbedCardChrome.cornerRadius, style: .continuous))
     .contentShape(RoundedRectangle(cornerRadius: EmbedCardChrome.cornerRadius, style: .continuous))

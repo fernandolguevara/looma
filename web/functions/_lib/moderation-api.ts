@@ -2,8 +2,10 @@ import { Hono } from "hono";
 import { finalizeEvent, getPublicKey } from "nostr-tools/pure";
 import { reportReasons } from "./report.ts";
 import { authenticate, canManageRole, isPublicKey, ModerationError, parseSignedEvent, type ModerationRole } from "./moderation-auth.ts";
+import { bugReportsAPI } from "./bug-reports.ts";
+import { officialEnvelopes } from "./moderation-inbox.ts";
 
-type Bindings = {
+export type ModerationBindings = {
   Bindings: Env;
   Variables: {
     db: D1DatabaseSession;
@@ -30,7 +32,7 @@ type ReviewRow = {
   reason: string; report_version: number; status: string; created_at: number;
 };
 
-export const moderationAPI = new Hono<Bindings>().basePath("/api/moderation");
+export const moderationAPI = new Hono<ModerationBindings>().basePath("/api/moderation");
 
 moderationAPI.onError((error, context) => {
   if (error instanceof ModerationError) return context.json({ error: error.message }, error.status);
@@ -203,6 +205,8 @@ moderationAPI.use("/admin/*", async (context, next) => {
   await next();
 });
 
+moderationAPI.route("/", bugReportsAPI);
+
 moderationAPI.get("/admin/notifications", async context => {
   if (context.get("role") !== "owner") throw new ModerationError(403, "Only the principal account can sign official messages.");
   const commit = context.req.query("commit") ?? null;
@@ -221,22 +225,14 @@ moderationAPI.post("/admin/notifications/:id", async context => {
     .bind(context.req.param("id")).first<{ id: string; recipient_pubkey: string; delivered_at: number | null }>();
   if (!job) throw new ModerationError(404, "Notification not found.");
   if (job.delivered_at !== null) return context.json({ status: "delivered" });
-  const input = context.get("input");
-  if (!Array.isArray(input.events)) throw new ModerationError(400, "Encrypted envelopes are required.");
-  const recipients = [...new Set([job.recipient_pubkey, context.env.MODERATION_OWNER_PUBLIC_KEY])];
-  const events = input.events.map(parseSignedEvent);
-  if (events.length !== recipients.length || recipients.some(recipient => events.filter(event =>
-    event.kind === 1059 && event.tags.filter(tag => tag[0] === "p").length === 1
-    && event.tags.some(tag => tag[0] === "p" && tag[1] === recipient)).length !== 1)) {
-    throw new ModerationError(400, "Provide one signed gift wrap for the recipient and the principal account.");
-  }
+  const envelopes = officialEnvelopes(context.get("input").events, job.recipient_pubkey, context.env.MODERATION_OWNER_PUBLIC_KEY);
   // Both copies and the delivery receipt commit together; retries cannot duplicate a message.
   await database.batch([
-    ...events.map(event => database.prepare(`INSERT INTO moderation_inbox
+    ...envelopes.map(({ event, recipient }) => database.prepare(`INSERT INTO moderation_inbox
       (notification_id, recipient_pubkey, event_id, event_json) SELECT ?, ?, ?, ?
       WHERE EXISTS (SELECT 1 FROM moderation_notifications WHERE id=? AND delivered_at IS NULL)
       ON CONFLICT(notification_id, recipient_pubkey) DO NOTHING`)
-      .bind(job.id, event.tags.find(tag => tag[0] === "p")![1], event.id, JSON.stringify(event), job.id)),
+      .bind(job.id, recipient, event.id, JSON.stringify(event), job.id)),
     database.prepare("UPDATE moderation_notifications SET delivered_at=? WHERE id=? AND delivered_at IS NULL")
       .bind(context.get("now"), job.id),
   ]);

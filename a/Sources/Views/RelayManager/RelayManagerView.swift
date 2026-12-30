@@ -286,6 +286,42 @@ class StoredRelays: ObservableObject {
     return true
   }
 
+  @discardableResult
+  func replaceWriteRelay(_ oldAddress: String, with newAddress: String) -> Bool {
+    loadData()
+    guard let oldAddress = normalizedRelayAddress(oldAddress),
+      let newAddress = normalizedRelayAddress(newAddress), oldAddress != newAddress,
+      let old = relayItems.first(where: { $0.address == oldAddress }),
+      isActive(old), old.writes
+    else { return false }
+
+    var updatedItems = relayItems
+    if let existing = updatedItems.first(where: { $0.address == newAddress }) {
+      guard !isActive(existing) || !existing.writes else { return false }
+      existing.state = Self.activeState
+      existing.reads = true
+      existing.writes = true
+    } else {
+      let replacement = RelayItem(
+        address: newAddress, state: Self.activeState, reads: true, writes: true, isDmInbox: false
+      )
+      modelContext.insert(replacement)
+      updatedItems.append(replacement)
+    }
+
+    old.writes = false
+    if !old.reads && !old.isDmInbox { old.state = Self.inactiveState }
+    do {
+      try modelContext.save()
+    } catch {
+      modelContext.rollback()
+      return false
+    }
+    savePersistedRelayItems(updatedItems.map(PersistedRelayItem.init))
+    loadData()
+    return true
+  }
+
   func deleteItems(withIDs ids: [String]) {
     for item in relayItems where ids.contains(item.id) {
       modelContext.delete(item)
@@ -841,6 +877,8 @@ struct RelayDetailView: View {
   let relayID: String
   @ObservedObject var storedRelays: StoredRelays
 
+  @EnvironmentObject private var keyManager: KeyManager
+
   init(relayID: String, storedRelays: StoredRelays = NostrData.shared.storedRelays) {
     self.relayID = relayID
     self._storedRelays = ObservedObject(initialValue: storedRelays)
@@ -881,6 +919,13 @@ struct RelayDetailView: View {
           Text("Published Roles")
         } footer: {
           Text(rolesFooter(for: item))
+        }
+
+        if storedRelays.isActive(item) {
+          RelayHealthSections(
+            target: RelayHealthStore.Target(
+              address: item.address,
+              authPrivateKeyHex: item.isDmInbox ? keyManager.selectedPrivateKeyHex : nil))
         }
       } else {
         ContentUnavailableView("Relay Removed", systemImage: "antenna.radiowaves.left.and.right.slash")
@@ -1015,13 +1060,11 @@ struct RelayManager: View {
           } else {
             ForEach(storedRelays.relayItems, id: \.id) { item in
               NavigationLink(value: AppNavigation.Route.relayDetail(relayID: item.id)) {
-                VStack(alignment: .leading, spacing: 3) {
-                  Text(item.address)
-                    .lineLimit(1)
-                  Text(roleSummary(for: item))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                }
+                RelayHealthRow(
+                  address: item.address,
+                  isActive: storedRelays.isActive(item),
+                  roles: roleSummary(for: item)
+                )
               }
               .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                 Button(role: .destructive) {
@@ -1036,6 +1079,16 @@ struct RelayManager: View {
           Text("Relays")
         } footer: {
           Text("Relays found in lists you published earlier are saved here without connecting, so older messages stay reachable.")
+        }
+
+        if keyManager.canSignWithSelectedIdentity {
+          Section {
+            NavigationLink {
+              ArticlePrivateRelaysView()
+            } label: {
+              Label("Private Storage", systemImage: "lock")
+            }
+          }
         }
 
         if !availableRecommendedRelays.isEmpty {
@@ -1112,6 +1165,11 @@ struct RelayManager: View {
     }
     .navigationTitle("Relays")
     .navigationBarTitleDisplayMode(.inline)
+    // Runs on entering and again when the connected relays change; leaving
+    // the screen cancels it.
+    .task(id: healthTargets) {
+      await RelayHealthStore.shared.check(healthTargets)
+    }
     .onAppear {
       storedRelays.activate(ownerPublicKey: keyManager.selectedPublicKeyHex)
       harvestPublishedLists()
@@ -1150,14 +1208,23 @@ struct RelayManager: View {
     }
   }
 
+  /// The connected relays to check. A DM inbox relay signs in, as the inbox
+  /// does.
+  private var healthTargets: [RelayHealthStore.Target] {
+    storedRelays.relayItems.filter { storedRelays.isActive($0) }.map {
+      RelayHealthStore.Target(
+        address: $0.address,
+        authPrivateKeyHex: $0.isDmInbox ? keyManager.selectedPrivateKeyHex : nil)
+    }
+  }
+
   private func roleSummary(for item: RelayItem) -> String {
-    guard storedRelays.isActive(item) else { return "Saved, not connected" }
     let roles = [
       item.reads ? "Read" : nil,
       item.writes ? "Write" : nil,
       item.isDmInbox ? "DM Inbox" : nil,
     ].compactMap { $0 }
-    return roles.isEmpty ? "Connected" : "Connected · " + roles.joined(separator: ", ")
+    return roles.joined(separator: ", ")
   }
 
   private var availableRecommendedRelays: [OfficialRecommendedRelay] {
