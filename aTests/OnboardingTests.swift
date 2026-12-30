@@ -475,6 +475,92 @@ final class NavigationContractTests: XCTestCase {
     XCTAssertLessThan(Date().timeIntervalSince(pushStarted), 5.0)
   }
 
+  /// The search field stays in reach on every visit to the Search tab, not
+  /// only on the first one.
+  func testSearchFieldStaysVisibleAfterReturningToTheSearchTab() async throws {
+    let nostrData = NostrData.shared.initPreview()
+    let scene = try XCTUnwrap(
+      UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+    )
+    VideoFeedStore.shared.controller(for: .forYou).seedItemsForTesting([])
+
+    let tabs = TabSelectionBox()
+    let host = UIHostingController(
+      rootView: TabSelectionHost(tabs: tabs) {
+        SearchView(onMenuTap: {}, onNewPostTap: {})
+      }
+      .environmentObject(nostrData)
+      .environmentObject(KeyManager())
+      .environmentObject(Coordinator())
+      .environmentObject(ContentSafetyStore())
+      .environmentObject(ModerationStore())
+      .environmentObject(EventMediaPresenter())
+      .modelContainer(nostrData.modelContainer)
+    )
+    let window = UIWindow(windowScene: scene)
+    window.frame = CGRect(x: 0, y: 0, width: 393, height: 852)
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer {
+      window.isHidden = true
+      VideoFeedStore.shared.reset()
+    }
+    try await Task.sleep(for: .milliseconds(400))
+
+    tabs.selected = .search
+    let firstFrame = try await settledSearchFieldFrame(in: window)
+    let firstVisit = try XCTUnwrap(firstFrame, "The search field never appeared.")
+    XCTAssertGreaterThan(firstVisit.height, 30)
+
+    for _ in 0..<2 {
+      tabs.selected = .home
+      try await Task.sleep(for: .milliseconds(600))
+      XCTAssertNil(searchFieldFrame(in: window))
+      tabs.selected = .search
+      let nextFrame = try await settledSearchFieldFrame(in: window)
+      let nextVisit = try XCTUnwrap(
+        nextFrame, "The search field is gone after returning to Search."
+      )
+      XCTAssertEqual(nextVisit.height, firstVisit.height, accuracy: 1)
+      XCTAssertEqual(nextVisit.minY, firstVisit.minY, accuracy: 1)
+    }
+  }
+
+  /// The visible search field once it holds still for five reads, or nil when
+  /// it does not within sixty. Reads are counted instead of time, because the
+  /// app's own launch work can hold the main thread for seconds.
+  private func settledSearchFieldFrame(in window: UIWindow) async throws -> CGRect? {
+    var last: CGRect?
+    var steadyReads = 0
+    for _ in 0..<60 {
+      let frame = searchFieldFrame(in: window)
+      steadyReads = frame != nil && frame == last ? steadyReads + 1 : 0
+      if steadyReads == 5 { return frame }
+      last = frame
+      try await Task.sleep(for: .milliseconds(100))
+    }
+    return nil
+  }
+
+  /// The part of the search field a person can see, or nil when it is
+  /// collapsed, hidden or out of the window.
+  private func searchFieldFrame(in window: UIWindow) -> CGRect? {
+    func fields(in view: UIView) -> [UISearchTextField] {
+      ((view as? UISearchTextField).map { [$0] } ?? []) + view.subviews.flatMap(fields(in:))
+    }
+    for field in fields(in: window) {
+      var visible = field.convert(field.bounds, to: window).intersection(window.bounds)
+      var ancestor: UIView? = field
+      while let view = ancestor {
+        if view.isHidden || view.alpha < 0.01 { visible = .null }
+        if view.clipsToBounds { visible = visible.intersection(view.convert(view.bounds, to: window)) }
+        ancestor = view.superview
+      }
+      if !visible.isNull, visible.height > 1 { return visible }
+    }
+    return nil
+  }
+
   func testProfilePrincipalAvatarHidesOnlyWhenTabRootAlreadyShowsAccountMenuAvatar() {
     XCTAssertFalse(
       ProfileDetailView.showsPrincipalAvatar(
@@ -963,4 +1049,30 @@ final class NavigationContractTests: XCTestCase {
 
 private struct DiagnosticFeedRow: Identifiable, Equatable {
   let id: String
+}
+
+/// Drives a real tab bar from a test, as a tap on its items does.
+@MainActor
+@Observable
+private final class TabSelectionBox {
+  var selected: PrimaryTab = .home
+}
+
+/// Home and Search as `RootView` builds them on iPhone.
+private struct TabSelectionHost<SearchContent: View>: View {
+  @Bindable var tabs: TabSelectionBox
+  @ViewBuilder let search: SearchContent
+
+  var body: some View {
+    TabView(selection: $tabs.selected) {
+      Tab("Home", systemImage: "house", value: PrimaryTab.home) {
+        NavigationStack { Text("Home") }
+      }
+      Tab("Search", systemImage: "magnifyingglass", value: PrimaryTab.search, role: .search) {
+        NavigationStack { search }
+      }
+    }
+    .tabBarMinimizeBehavior(.onScrollDown)
+    .environment(\.horizontalSizeClass, .compact)
+  }
 }

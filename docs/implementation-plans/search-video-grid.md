@@ -14,6 +14,8 @@ people keeps working as before.
   grid back, at the same scroll position and source.
 - The search field is the system `.searchable` field, so focus, cancel, keyboard
   and VoiceOver behave like every Apple app.
+- The field is always shown under the navigation bar. It does not hide while
+  the grid scrolls, and it is there again on every return to the Search tab.
 - Suggested Accounts are read and ranked only while the active scene shows
   the empty people search. The read uses a worker-owned SwiftData context and
   is cancelled when that view is dismissed, the query changes, or the app
@@ -212,3 +214,5 @@ again for a while.
 - Like counting: distinct likers only, non-like reactions ignored, cache and
   fetched likers merged.
 - Verse pills: one per enabled watcher of the active identity, in order.
+- The search field stays visible, in the same place, after leaving the Search
+  tab and returning.

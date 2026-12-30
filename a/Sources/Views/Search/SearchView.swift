@@ -43,9 +43,12 @@ struct SearchView: View {
     .navigationTitle("Search")
     .navigationBarTitleDisplayMode(.inline)
     .primaryRootChromeToolbar(onMenuTap: onMenuTap, onNewPostTap: onNewPostTap)
+    // Always shown: the automatic drawer hides with scrolling, and comes back
+    // collapsed when the person returns to this tab.
     .searchable(
       text: $searchText,
       isPresented: $isSearchPresented,
+      placement: .navigationBarDrawer(displayMode: .always),
       prompt: "Name, npub, note, nevent"
     )
     .textInputAutocapitalization(.never)
