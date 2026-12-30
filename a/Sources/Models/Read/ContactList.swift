@@ -1273,6 +1273,66 @@ class VerseWatcher {
   }
 }
 
+/// Pure hashtag membership rules for My Verse watchers, shared by the
+/// editor and by the hashtag feed's "Add to My Verse" path. Terms are the
+/// parsed, lowercased, deduplicated terms of a watcher; a `#`-marked term
+/// is a hashtag and any other term is a person.
+extension VerseWatcher {
+  /// `terms` with `tag` added. Already present → unchanged (same array order
+  /// and identity), so the caller can tell whether anything changed.
+  static func terms(withHashtag tag: String, in terms: [String]) -> [String] {
+    let normalized = NostrInlineText.normalizedHashtagName(tag)
+    guard !normalized.isEmpty else { return terms }
+    guard !terms.contains(where: {
+      $0.hasPrefix("#") && NostrInlineText.normalizedHashtagName($0) == normalized
+    }) else {
+      return terms
+    }
+    return terms + ["#\(normalized)"]
+  }
+
+  /// `terms` without `tag`. A tag absent already leaves the terms alone;
+  /// person terms never match, even if their normalized form looks like the
+  /// tag (a bare `npub1`-style term is person identity, not a hashtag).
+  static func terms(withoutHashtag tag: String, in terms: [String]) -> [String] {
+    let normalized = NostrInlineText.normalizedHashtagName(tag)
+    guard !normalized.isEmpty else { return terms }
+    return terms.filter {
+      !$0.hasPrefix("#") || NostrInlineText.normalizedHashtagName($0) != normalized
+    }
+  }
+}
+
+extension VerseWatcher {
+  /// Adds or removes `tag`. Adding also turns the watcher on, even when a
+  /// paused watcher already carries the tag. False when nothing changed.
+  @discardableResult
+  func setHashtag(_ tag: String, isOn: Bool) -> Bool {
+    let currentTerms = terms
+    let newTerms = isOn
+      ? Self.terms(withHashtag: tag, in: currentTerms)
+      : Self.terms(withoutHashtag: tag, in: currentTerms)
+    let turnsOn = isOn && !isEnabled
+    guard newTerms != currentTerms || turnsOn else { return false }
+
+    if newTerms != currentTerms {
+      termsText = newTerms.joined(separator: " ")
+    }
+    if turnsOn {
+      isEnabled = true
+    }
+    updatedAt = Date()
+    return true
+  }
+}
+
+extension Notification.Name {
+  /// Posted when the owner's watchers change outside the My Verse settings
+  /// sheet (the hashtag feed's "Add to My Verse" path), so Home refreshes
+  /// the My Verse section when the user pops back to it.
+  static let verseSourceChanged = Notification.Name("verseSourceChanged")
+}
+
 private extension Array where Element: Hashable {
   func uniqued() -> [Element] {
     var seen = Set<Element>()

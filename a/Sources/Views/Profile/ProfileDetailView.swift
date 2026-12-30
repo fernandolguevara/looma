@@ -56,7 +56,7 @@ struct ProfileDetailView: View {
   @State private var loadedBanner: (url: URL, image: UIImage)?
   @State private var avatarRetry = 0
   @State private var bannerRetry = 0
-  @StateObject private var profileFeedController = HomeFeedController()
+  @StateObject private var profileFeedController = HomeFeedController(ownsHomeLiveCollection: false)
   @StateObject private var supplementStore = FeedEventSupplementStore()
   @StateObject private var eventPresenter = FeedEventPresenter()
   @StateObject private var pullRefresh = FeedPullRefresh()

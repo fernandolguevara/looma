@@ -144,6 +144,16 @@ control their own copies.
   eligible rows as the ingester commits them. A repost row
   shown as a reference is completed in place when its card finds the note
   (`NostrData.observeResolvedReposts`), whichever source the row came from.
+- Only Home's controller counts, acknowledges and resets the live backlog
+  (`ownsHomeLiveCollection`). Profiles and the hashtag feed queue every newly
+  stored post their scope shows above their first row, and never take one from
+  Home's counter.
+- A hashtag feed on screen has its own live subscription on every relay
+  (`NostrData.openLiveHashtagFeed`), so its counter works whichever section
+  Home shows. It closes when the feed leaves the screen and is requested again
+  after a reconnection. A new post it delivers that Home also shows is offered
+  to Home's counter too, because the store announces each event only once. It
+  never moves Home's live cursor.
 - Home's short pull past the top inserts one eligible pending newer post,
   using the store and then the latest relay query when the queue is empty.
   It prepares the next eligible queued row's profile metadata while it waits
@@ -203,7 +213,12 @@ control their own copies.
   profile cache pruning. Reads that need only ids, keys or tags
   (`recentEventSummariesNow`, `recentTagValuesNow`, `hasEvent`) never
   decode the stored events.
-- Hashtags (`t` tags) are stored lowercased and matched without case.
+- Hashtags (`t` tags) are stored lowercased and matched without case. A
+  hashtag scope (My Verse, the hashtag feed) selects a note by its `t` tags or
+  by a whole tag written in its text (`NIP24.hashtagNames`), never by a
+  substring: `#ai` does not select "again".
+- Written hashtags use letters and digits of any script (`#café`), the same for
+  links and published `t` tags. Text inside a web address is never a hashtag.
 - The event store keeps other people's events for 30 days
   (`NostrEventStore.retention`). Pruning runs at most once a day when the app
   becomes active, never removes events by a stored key, gift wraps whose `p`

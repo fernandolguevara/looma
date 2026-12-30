@@ -407,6 +407,12 @@ struct HomeView: View {
         feedViewportHeight = rounded
       }
     }
+    // An "Add to My Verse" done from the hashtag feed changes the owner's
+    // watchers: re-read the committed section's scope so the My Verse view
+    // reflects the change the moment this screen is back.
+    .onReceive(NotificationCenter.default.publisher(for: .verseSourceChanged)) { _ in
+      applyFeedScope()
+    }
   }
 
   /// The open section's name in the navigation bar, with a menu to pick

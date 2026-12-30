@@ -619,6 +619,9 @@ private final class FollowedByScanCoordinator: @unchecked Sendable {
 final class NostrRelay: NSObject, @unchecked Sendable {
 
   private static let textNoteSubscriptionLimit = 80
+  /// Saved posts a live hashtag request asks for, so a feed that comes back on
+  /// screen or a relay that reconnects catches up.
+  private static let liveHashtagSubscriptionLimit = 20
   private static let feedEventKinds = TextNoteFeedPolicy.homeEventKinds
   private static let rawFeedEventKinds = TextNoteFeedPolicy.homeRawEventKinds
   private static let reactionHistoryWindow: TimeInterval = -6 * 60 * 60
@@ -708,6 +711,9 @@ final class NostrRelay: NSObject, @unchecked Sendable {
   private var profileSearchSubs: [ProfileSearchSub] = []
   private var muteListSubs: [MuteListSub] = []
   private var textNoteFeedScope: TextNoteFeedScope = .global
+  /// Live subscriptions of the hashtag feeds on screen, by subscription id.
+  /// They outlive a disconnect and are requested again on the next connection.
+  private var liveHashtagSubs: [String: LiveHashtagSub] = [:]
   private var pendingProfileEvents: [Event] = []
   private var pendingReactionEvents: [Event] = []
   private var pendingZapReceipts: [ValidatedZapReceipt] = []
@@ -944,6 +950,39 @@ final class NostrRelay: NSObject, @unchecked Sendable {
       }
     }
     self.textNoteSub = nil
+  }
+
+  func openLiveHashtagFeed(id: String, hashtags: [String]) {
+    if liveHashtagSubs[id] != nil {
+      unsubscribe(subscriptionID: id)
+    }
+    liveHashtagSubs[id] = LiveHashtagSub(hashtags: hashtags)
+    sendLiveHashtagSubscribe(id: id)
+  }
+
+  func closeLiveHashtagFeed(id: String) {
+    guard liveHashtagSubs.removeValue(forKey: id) != nil else { return }
+    unsubscribe(subscriptionID: id)
+  }
+
+  private func sendLiveHashtagSubscribe(id: String) {
+    guard let hashtags = liveHashtagSubs[id]?.hashtags else { return }
+    liveHashtagSubs[id]?.isLive = false
+    let filters = rawTextNoteFilters(
+      scope: .verse(authors: [], hashtags: hashtags),
+      since: nil,
+      until: nil,
+      limit: Self.liveHashtagSubscriptionLimit
+    )
+    guard !filters.isEmpty else { return }
+    sendRawSubscribe(id: id, filters: filters)
+  }
+
+  /// Whether a post on this subscription may be new to Home. A new post on a
+  /// hashtag feed's subscription counts too: both subscriptions can carry it,
+  /// and the store announces it only once, for whichever came first.
+  private func isLiveSource(_ subscriptionID: String) -> Bool {
+    textNoteSub?.id == subscriptionID || liveHashtagSubs[subscriptionID]?.isLive == true
   }
 
   func subscribeOlderFeedItems(
@@ -1413,6 +1452,13 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     var receivedEvents: [Event]
     let onItem: (@Sendable (FeedItem) -> Void)?
     let completion: (FeedPage<FeedItem>) -> Void
+  }
+
+  private struct LiveHashtagSub {
+    let hashtags: [String]
+    /// Whether the relay has finished sending saved posts, so the next ones
+    /// are new.
+    var isLive = false
   }
 
   private struct EventLookupSub {
@@ -2327,6 +2373,9 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     DispatchQueue.main.async {
       self.subscribeProfiles()
       self.subscribeTextNotes()
+      for id in self.liveHashtagSubs.keys {
+        self.sendLiveHashtagSubscribe(id: id)
+      }
       self.subscribeReactions()
       self.subscribeZapReceiptsForCurrentTargets()
       for sub in self.activitySubs {
@@ -2366,6 +2415,9 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     DispatchQueue.main.async {
       self.unsubscribeProfiles()
       self.unsubscribeTextNotes()
+      for id in self.liveHashtagSubs.keys {
+        self.unsubscribe(subscriptionID: id)
+      }
       self.unsubscribeReactions()
       self.unsubscribeZapReceipts()
       self.unsubscribeContactListForAll()
@@ -2898,8 +2950,10 @@ final class NostrRelay: NSObject, @unchecked Sendable {
         onItem(feedItem)
       }
     }
-    guard textNoteSub?.id == id, item.isEligibleForFeed, textNoteFeedScope.matches(item) else { return }
-    advanceHomeLiveCursor(to: timestamp)
+    guard isLiveSource(id), item.isEligibleForFeed, textNoteFeedScope.matches(item) else { return }
+    if textNoteSub?.id == id {
+      advanceHomeLiveCursor(to: timestamp)
+    }
     guard !NostrEventIngestionGate.shared.hasClaimed(event.id) else { return }
     if bootstrapedTextNotes {
       _ = homeLiveAdmission(event.id, timestamp, item)
@@ -2912,7 +2966,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     guard TextNoteFeedPolicy.accepts(createdAt: eventDate) else { return }
 
     let pageIndex = textNotePageSubs.firstIndex(where: { $0.subscription.id == id })
-    let isFeedLiveEvent = textNoteSub?.id == id
+    let isFeedLiveEvent = isLiveSource(id)
     let pageScope = pageIndex.map { textNotePageSubs[$0].scope }
     let feedItem = FeedItem(networkEvent: event)
     let scopeAllowsLookup =
@@ -2936,7 +2990,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
 
     guard isFeedRequestEvent else { return }
 
-    if isFeedLiveEvent {
+    if textNoteSub?.id == id {
       advanceHomeLiveCursor(to: Int64(event.createdAt.timestamp))
     }
 
@@ -3045,7 +3099,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
         }
         let pageIndex = textNotePageSubs.firstIndex(where: { $0.subscription.id == id })
         let isProfileFetchEvent = profileTextNoteSubs.contains { $0.subscription.id == id }
-        let isFeedLiveEvent = textNoteSub?.id == id
+        let isFeedLiveEvent = isLiveSource(id)
         let isEventLookupEvent = lookupIndex != nil
         let pageScope = pageIndex.map { textNotePageSubs[$0].scope }
 
@@ -3078,7 +3132,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
         guard isFeedRequestEvent else { return }
         guard !event.content.isEmpty else { return }
 
-        if isFeedLiveEvent {
+        if textNoteSub?.id == id {
           advanceHomeLiveCursor(to: Int64(event.createdAt.timestamp))
         }
 
@@ -3303,6 +3357,9 @@ final class NostrRelay: NSObject, @unchecked Sendable {
             self.flushPendingEvents()
             self.scheduleProfileRefresh()
           }
+
+          // MARK: - Handle live hashtag feed EOSE
+          self.liveHashtagSubs[subscriptionId]?.isLive = true
 
           // MARK: - Handle older text note page EOSE
           if self.textNotePageSubs.contains(where: { $0.subscription.id == subscriptionId }) {

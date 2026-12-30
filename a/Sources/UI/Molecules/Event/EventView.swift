@@ -2043,6 +2043,11 @@ struct FeedEventView: View, Equatable {
         return .handled
       }
 
+      if let hashtag = NostrInlineText.hashtag(from: url) {
+        navigation.push(.hashtag(hashtag: hashtag))
+        return .handled
+      }
+
       return .systemAction
     })
   }
@@ -3381,6 +3386,11 @@ struct EventView: View {
 
       if let reference = NostrEventReference(url: url) {
         navigation.push(.event(reference: reference))
+        return .handled
+      }
+
+      if let hashtag = NostrInlineText.hashtag(from: url) {
+        navigation.push(.hashtag(hashtag: hashtag))
         return .handled
       }
 
@@ -7767,6 +7777,14 @@ final class EventRenderCache: @unchecked Sendable {
       }
 
       emphasized[start..<end].font = .body.weight(.semibold)
+
+      // Only `#`-marked tags open the hashtag feed; `$` tags stay emphasis.
+      guard String(plainText[textRange.lowerBound]) == "#",
+        let url = NostrInlineText.hashtagURL(for: String(plainText[textRange]))
+      else {
+        continue
+      }
+      emphasized[start..<end].link = url
     }
 
     for target in mentionTargets {

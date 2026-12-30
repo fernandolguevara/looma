@@ -65,6 +65,8 @@ final class AppNavigation: ObservableObject {
     case thread(target: ThreadTarget)
     /// The reader of a NIP-23 article: its newest edition or one fixed edition.
     case article(ArticleReaderTarget)
+    /// The feed of posts carrying one hashtag, like My Verse but for the tag.
+    case hashtag(hashtag: String)
     case messages
     case newChat
     case notifications
@@ -200,6 +202,7 @@ final class AppNavigation: ObservableObject {
       case .mediaUpload: return "media-upload"
       case .search: return "search"
       case .videoReel: return "video-reel"
+      case .hashtag: return "hashtag"
       case .safety: return "safety"
       case .moderation: return "moderation"
       case .moderationCase: return "moderation-case"

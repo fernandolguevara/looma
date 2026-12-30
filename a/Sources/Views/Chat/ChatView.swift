@@ -151,6 +151,9 @@ struct ChatView: View {
           onNostrProfileLinkTap: { publicKey in
             navigation.push(.profile(publicKey: publicKey))
           },
+          onHashtagTap: { hashtag in
+            navigation.push(.hashtag(hashtag: hashtag))
+          },
           onRetryMessage: retryFailedMessage,
           onDeleteMessage: deleteFailedMessage,
           olderHistoryState: conversationController.olderHistoryState,
