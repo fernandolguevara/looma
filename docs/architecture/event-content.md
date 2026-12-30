@@ -248,7 +248,13 @@ ordinary note media.
 A highlight shows one block of text (`HighlightPassage`): the fragment in bold
 inside its `context`, or the fragment alone when the context is missing or does
 not contain it. Collapsed it takes six lines (fewer in compact previews) and
-keeps the fragment in view.
+keeps the fragment in view. Its `comment` is shown above as post text: names,
+hashtags and addresses are tappable, and missing profiles are requested.
+
+The NIP-84 marker is the last value of a tag, with or without a relay before it,
+and is never read as a relay. Tags marked `mention` belong to the comment and
+never name the source or its author; a tag marked `source` goes ahead of an
+unmarked one of the same name.
 
 - **Parsing** lives in `NostrAddressReference.swift` and `LookupOnlyEvents.swift`.
   `LookupOnlyEvent` is the typed result: it keeps the id, kind, author, creation
