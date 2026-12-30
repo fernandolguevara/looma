@@ -1608,10 +1608,19 @@ enum NIP24 {
     return hashtags
   }
 
-  /// Letters and digits of any script, so `#café` is one whole tag.
-  private static let hashtagRegex = try? NSRegularExpression(
-    pattern: #"(?<![\p{L}\p{M}\p{N}_])[$#]([\p{L}\p{N}_][\p{L}\p{M}\p{N}_-]{0,63})"#
-  )
+  /// Letters and digits of any script, so `#café` is one whole tag. A `#` tag
+  /// may also join them with `&` (`#B&W`), but not with an HTML entity such as
+  /// `&nbsp;`, and a `&` at the end is punctuation. `$` tags never hold a `&`.
+  private static let hashtagRegex: NSRegularExpression? = {
+    let first = #"[\p{L}\p{N}_]"#
+    let rest = #"[\p{L}\p{M}\p{N}_-]"#
+    let ampersand =
+      #"(?<=[\p{L}\p{M}\p{N}])&(?=[\p{L}\p{N}])(?!(?:amp|lt|gt|quot|apos|nbsp);)"#
+    return try? NSRegularExpression(
+      pattern: #"(?<![\p{L}\p{M}\p{N}_])[$#]"#
+        + "((?<=#)\(first)(?:\(rest)|\(ampersand)){0,63}|(?<=\\$)\(first)\(rest){0,63})"
+    )
+  }()
 
   private static func hashtagMatches(in content: String) -> [NSTextCheckingResult] {
     guard let hashtagRegex else { return [] }

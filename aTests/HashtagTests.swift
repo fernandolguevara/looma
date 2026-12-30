@@ -70,6 +70,32 @@ final class HashtagTests: XCTestCase {
     }
   }
 
+  func testAnAmpersandJoinsAHashtag() throws {
+    let content = "Foggy Morning\n#nature #photography #B&W #Lakeside"
+    XCTAssertEqual(
+      NIP24.hashtagNames(in: content), ["nature", "photography", "b&w", "lakeside"]
+    )
+
+    let formatted = try XCTUnwrap(EventRenderCache.shared.rendered(
+      id: "test-ampersand-hashtag", content: content
+    ).contentFormatted)
+    let run = try XCTUnwrap(formatted.runs.first {
+      String(formatted[$0.range].characters) == "#B&W"
+    })
+    XCTAssertEqual(run.link.flatMap(NostrInlineText.hashtag(from:)), "b&w")
+
+    let scope = TextNoteFeedScope.verse(authors: [], hashtags: ["b&w"])
+    XCTAssertTrue(scope.matches(publicKey: "alice", content: content))
+    XCTAssertFalse(scope.matches(publicKey: "alice", content: "plan #b & w"))
+  }
+
+  func testAnAmpersandThatJoinsNothingEndsTheHashtag() {
+    XCTAssertEqual(
+      NIP24.hashtagNames(in: "#art& #music&#film #food&nbsp;now #R&B; $btc&eth"),
+      ["art", "music", "film", "food", "r&b", "btc"]
+    )
+  }
+
   func testWebAddressFragmentIsNotAHashtag() throws {
     let address = "https://example.com/#pricing"
     XCTAssertEqual(NIP24.hashtagNames(in: "\(address) #swift"), ["swift"])
@@ -297,6 +323,28 @@ final class HashtagTests: XCTestCase {
     XCTAssertTrue(scope.textNoteFeedScope.matches(event))
     _ = try await store.insert([event])
     XCTAssertEqual(FeedStoreReader.items(scope: scope, through: .now, limit: 20, store: store).map(\.id), [event.id])
+  }
+
+  func testStoredPostsAreIndexedAgainForAmpersandHashtags() async throws {
+    let queue = try DatabaseQueue()
+    let event = try note("fog #B&W", secondsAgo: 30)
+    _ = try await NostrEventStore(writer: queue).insert([event])
+    // The index as earlier versions wrote it.
+    try await queue.write { db in
+      try db.execute(sql: """
+        UPDATE tags SET value = 'b' WHERE name = 'feed-hashtag';
+        DELETE FROM grdb_migrations WHERE identifier = 'feed-text-hashtags-ampersand';
+        """)
+    }
+
+    let store = try NostrEventStore(writer: queue)
+    let feed = { (tag: String) in
+      FeedStoreReader.items(
+        scope: .verse(authors: [], hashtags: [tag]), through: .now, limit: 20, store: store
+      ).map(\.id)
+    }
+    XCTAssertEqual(feed("b&w"), [event.id])
+    XCTAssertEqual(feed("b"), [])
   }
 
   @MainActor
