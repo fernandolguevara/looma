@@ -308,15 +308,19 @@ struct ProfileZapTotal: Equatable, Sendable {
   var isCounting = false
 
   /// Adds up the receipts on the device, away from the main thread.
+  /// Nil when there are still only `knownCount` of them.
   nonisolated static func stored(
-    publicKey: String, direction: ActivityDirection, modelContainer: ModelContainer
-  ) async -> ProfileZapTotal {
-    await Task.detached(priority: .utility) {
+    publicKey: String, direction: ActivityDirection, modelContainer: ModelContainer,
+    knownCount: Int
+  ) async -> ProfileZapTotal? {
+    await Task.detached(priority: .utility) { () -> ProfileZapTotal? in
       let descriptor = FetchDescriptor<RZapReceipt>(
         predicate: direction == .given
           ? #Predicate { $0.senderPublicKey == publicKey }
           : #Predicate { $0.targetPublicKey == publicKey })
-      let receipts = (try? ModelContext(modelContainer).fetch(descriptor)) ?? []
+      let context = ModelContext(modelContainer)
+      guard (try? context.fetchCount(descriptor)) != knownCount else { return nil }
+      let receipts = (try? context.fetch(descriptor)) ?? []
       let amount = receipts.reduce(Int64(0)) { sum, receipt in
         let next = sum.addingReportingOverflow(max(0, receipt.amountMillisatoshis))
         return next.overflow ? .max : next.partialValue
@@ -348,22 +352,44 @@ final class ProfileZapTotalsController: ObservableObject {
   @Published private(set) var sent = ProfileZapTotal(isCounting: true)
 
   private struct Progress {
+    let startedAt = Int64(Date().timeIntervalSince1970)
     var cursor: ActivityCursor?
     var pages = 0
     var reachedEnd = false
+
+    /// Everything older than an earlier read's start was read by it, so once
+    /// this one gets there it goes on from where that one stopped.
+    mutating func adopt(_ earlier: Progress) -> Bool {
+      guard let cursor, cursor.until < earlier.startedAt else { return false }
+      self.cursor = earlier.cursor
+      pages = earlier.pages
+      reachedEnd = earlier.reachedEnd
+      return true
+    }
   }
+
+  private struct History: Hashable {
+    let scope: ProfileSectionScope
+    let direction: ActivityDirection
+  }
+
+  /// How far each history was read since the app started. Its receipts are on
+  /// the device, so opening the profile again only reads what is new.
+  private static var histories: [History: Progress] = [:]
+  private static let maximumHistories = 100
 
   private var scope: ProfileSectionScope?
   /// How many times the person refreshed; each one starts over.
   private var refreshes = 0
   private var progress: [ActivityDirection: Progress] = [:]
   private var request = 0
-  private static let pageSize = 40
+  /// As many as each relay is asked for, so nothing is fetched twice.
+  private static let pageSize = GivenActivityReader.relayPageSize
 
   /// Received zaps share one provider to check with. Each person zapped has
   /// their own, so sent ones stop sooner. Past this the total stays partial.
   nonisolated static func maximumPages(_ direction: ActivityDirection) -> Int {
-    direction == .received ? 50 : 10
+    direction == .received ? 25 : 5
   }
 
   func total(_ direction: ActivityDirection) -> ProfileZapTotal {
@@ -381,6 +407,11 @@ final class ProfileZapTotalsController: ObservableObject {
       sent = ProfileZapTotal(isCounting: true)
     }
     if self.scope != scope || self.refreshes != refreshes { progress = [:] }
+    if self.refreshes != refreshes {
+      for direction in [ActivityDirection.received, .given] {
+        Self.histories[History(scope: scope, direction: direction)] = nil
+      }
+    }
     self.scope = scope
     self.refreshes = refreshes
     request += 1
@@ -392,16 +423,19 @@ final class ProfileZapTotalsController: ObservableObject {
 
     let relays = scope.canUseNetwork ? await relayPlan(scope) : []
     async let receivedCount: Void = count(
-      .received, reader: makeReader(scope.author, .received), relays: relays, ticket: ticket)
+      .received, in: scope, reader: makeReader(scope.author, .received), relays: relays, ticket: ticket)
     async let sentCount: Void = count(
-      .given, reader: makeReader(scope.author, .given), relays: relays, ticket: ticket)
+      .given, in: scope, reader: makeReader(scope.author, .given), relays: relays, ticket: ticket)
     _ = await (receivedCount, sentCount)
   }
 
   private func count(
-    _ direction: ActivityDirection, reader: GivenActivityReader, relays: [URL], ticket: Int
+    _ direction: ActivityDirection, in scope: ProfileSectionScope, reader: GivenActivityReader,
+    relays: [URL], ticket: Int
   ) async {
     var progress = progress[direction] ?? Progress()
+    let history = History(scope: scope, direction: direction)
+    var earlier = Self.histories[history]
     let maximum = Self.maximumPages(direction)
     await publish(
       direction, reader: reader, progress: progress,
@@ -416,7 +450,12 @@ final class ProfileZapTotalsController: ObservableObject {
       progress.reachedEnd = page.exhausted
       progress.cursor = page.cursor ?? progress.cursor
       progress.pages += 1
+      if let known = earlier, progress.adopt(known) { earlier = nil }
       self.progress[direction] = progress
+      if earlier == nil || progress.reachedEnd {
+        if Self.histories.count >= Self.maximumHistories { Self.histories = [:] }
+        Self.histories[history] = progress
+      }
       await publish(direction, reader: reader, progress: progress, isCounting: true, ticket: ticket)
     }
 
@@ -428,11 +467,16 @@ final class ProfileZapTotalsController: ObservableObject {
     _ direction: ActivityDirection, reader: GivenActivityReader, progress: Progress,
     isCounting: Bool, ticket: Int
   ) async {
-    var total = await ProfileZapTotal.stored(
-      publicKey: reader.publicKey, direction: direction, modelContainer: reader.modelContainer)
+    let known = total(direction)
+    let updated = await ProfileZapTotal.stored(
+      publicKey: reader.publicKey, direction: direction, modelContainer: reader.modelContainer,
+      knownCount: known.zapCount)
     guard isCurrent(ticket) else { return }
+    var total = updated ?? known
     total.isPartial = !progress.reachedEnd
     total.isCounting = isCounting && !progress.reachedEnd
+    // Publishing redraws the profile, so only a change does.
+    guard total != known else { return }
     if direction == .received { received = total } else { sent = total }
   }
 

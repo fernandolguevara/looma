@@ -660,7 +660,7 @@ struct GivenActivityReader {
   nonisolated static let kinds: Set<ActivityKind> = [.reaction, .zap]
   /// How many relays are asked at once. Every relay is asked.
   nonisolated private static let maximumConcurrentRelays = 8
-  nonisolated private static let relayPageSize = 80
+  nonisolated static let relayPageSize = 80
 
   private enum Candidate {
     case reaction(NostrReaction)
@@ -750,19 +750,13 @@ struct GivenActivityReader {
   ) async -> ActivityPage<ActivityItem> {
     let (events, answered) = await relayEvents(through: until, relays: relays)
     let deletedAuthors = store.deletedAuthorsNow(for: Set(events.map(\.id)))
-    var candidatesByID: [String: Candidate] = [:]
-    for event in events where !(deletedAuthors[event.id]?.contains(event.publicKey) ?? false) {
-      guard let candidate = candidate(for: event),
-        until.map({ candidate.timestamp <= $0 }) ?? true
-      else {
-        continue
-      }
-      candidatesByID[event.id] = candidate
-    }
-    // Stored receipts are already validated, so they replace fetched ones.
-    for candidate in storedCandidates(through: until, limit: limit) {
-      candidatesByID[candidate.eventID] = candidate
-    }
+    // Stored receipts are already validated, so fetched copies are not read.
+    let stored = Dictionary(
+      storedCandidates(through: until, limit: limit).map { ($0.eventID, $0) },
+      uniquingKeysWith: { first, _ in first })
+    let candidatesByID = await Self.candidates(
+      in: events, adding: stored, deletedAuthors: deletedAuthors, publicKey: publicKey,
+      kinds: kinds, zapDirection: zapDirection, until: until)
 
     let sorted = candidatesByID.values.sorted(by: Self.newestFirst)
     guard let oldest = sorted.prefix(limit).last else {
@@ -793,7 +787,30 @@ struct GivenActivityReader {
     return Set(deleted.keys.map { prefix + $0 })
   }
 
-  private func candidate(for event: Event) -> Candidate? {
+  /// Checks what the relays sent away from the main thread: a receipt takes two
+  /// signatures and an invoice, and every relay may send the same one.
+  nonisolated private static func candidates(
+    in events: [Event], adding stored: [String: Candidate], deletedAuthors: [String: Set<String>],
+    publicKey: String, kinds: Set<ActivityKind>, zapDirection: ActivityDirection, until: Int64?
+  ) async -> [String: Candidate] {
+    await Task.detached(priority: .userInitiated) {
+      var candidates = stored
+      // An invalid copy never stands in for a valid one with the same id.
+      for event in events
+      where candidates[event.id] == nil
+        && !(deletedAuthors[event.id]?.contains(event.publicKey) ?? false)
+        && (until.map { event.createdAt.timestamp <= $0 } ?? true)
+      {
+        candidates[event.id] = candidate(
+          for: event, publicKey: publicKey, kinds: kinds, zapDirection: zapDirection)
+      }
+      return candidates
+    }.value
+  }
+
+  nonisolated private static func candidate(
+    for event: Event, publicKey: String, kinds: Set<ActivityKind>, zapDirection: ActivityDirection
+  ) -> Candidate? {
     switch event.kind.integerValue {
     case 7 where kinds.contains(.reaction):
       guard event.publicKey == publicKey, NostrEventVerifier.shared.isValid(event) else { return nil }

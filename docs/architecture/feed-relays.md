@@ -103,8 +103,11 @@ control their own copies.
 - Zaps lists what the owner received or sent, as its two total cards select.
   Each way has its own list and position. The totals add up the verified
   receipts on the device while a separate read walks back through the history,
-  up to 50 pages of 40 received and 10 of 40 sent. Until that read reaches the
-  end the amounts are marked as a lower bound. It runs only on the tab.
+  up to 25 pages of 80 received and 5 of 80 sent. Until that read reaches the
+  end the amounts are marked as a lower bound. It runs only on the tab. Opening
+  the profile again while the app runs reads what is new and then goes on from
+  where the last read stopped; a refresh starts over. Receipts are checked away
+  from the main thread, and those already stored are not checked again.
 
 ## Relay connections
 

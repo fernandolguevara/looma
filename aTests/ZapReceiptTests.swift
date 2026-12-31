@@ -480,6 +480,10 @@ final class ZapReceiptTests: XCTestCase {
     let settled = filters.count
     await loadReceived()
     XCTAssertEqual(filters.count, settled, "A finished count is not read again")
+    let (reopened, loadReopened) = try await totals(for: recipient)
+    await loadReopened()
+    XCTAssertEqual(filters.count, settled + 2, "Only the newest page, and the sent end, are read")
+    XCTAssertEqual(reopened.received, received.received)
 
     let (sent, loadSent) = try await totals(for: sender)
     await loadSent()
