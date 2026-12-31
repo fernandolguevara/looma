@@ -749,13 +749,15 @@ final class NostrEventStore: @unchecked Sendable {
     guard !kinds.isEmpty, limit > 0 else { return [] }
     var arguments = StatementArguments(kinds)
     arguments += [limit, name]
+    // SQLite can reorder an inner join and scan every tag with this name.
+    // CROSS JOIN keeps the limited events first so tags_event serves each lookup.
     let sql = """
       SELECT recent.id, tags.value FROM (
         SELECT rowid, id FROM events
         WHERE kind IN (\(Array(repeating: "?", count: kinds.count).joined(separator: ",")))
         ORDER BY created_at DESC, id ASC LIMIT ?
       ) AS recent
-      JOIN tags ON tags.event = recent.rowid
+      CROSS JOIN tags ON tags.event = recent.rowid
       WHERE tags.name = ?
       """
     return (try? synchronousReader.read { db in

@@ -1,6 +1,7 @@
 import Foundation
 import GRDB
 import NostrKit
+import SQLite3
 import XCTest
 
 @testable import a
@@ -498,6 +499,32 @@ final class NostrEventStoreTests: XCTestCase {
     later.submit(note)
     await later.flushNow()
     XCTAssertEqual(laterReports.ids, [])
+  }
+
+  func testRecentTagValuesLookupSkipsUnrelatedTags() throws {
+    let queue = try DatabaseQueue()
+    let store = try NostrEventStore(writer: queue)
+    try queue.write { db in
+      try db.execute(sql: """
+        INSERT INTO events(rowid, id, pubkey, kind, created_at, json) VALUES
+          (1, 'older', 'alice', 6, 100, '{}'),
+          (2, 'newer', 'bob', 6, 200, '{}');
+        INSERT INTO tags(event, name, value, kind, pubkey, created_at)
+          VALUES (2, 'p', 'target', 6, 'bob', 200);
+        WITH RECURSIVE members(n) AS (
+          VALUES(1) UNION ALL SELECT n + 1 FROM members WHERE n < 10000
+        )
+        INSERT INTO tags(event, name, value, kind, pubkey, created_at)
+          SELECT 1, 'p', n, 6, 'alice', 100 FROM members;
+        """)
+      // Interrupt a full scan of the older event's tags. An indexed lookup
+      // of the newest event needs only a few dozen SQLite instructions.
+      sqlite3_progress_handler(db.sqliteConnection, 10_000, { _ in 1 }, nil)
+    }
+
+    let tags = store.recentTagValuesNow(name: "p", kinds: [6], limit: 1)
+    XCTAssertEqual(tags.map(\.eventID), ["newer"])
+    XCTAssertEqual(tags.map(\.value), ["target"])
   }
 
   func testLightReadsReturnIdsKeysAndTagsWithoutTheEvents() async throws {

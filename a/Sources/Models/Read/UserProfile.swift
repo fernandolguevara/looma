@@ -428,7 +428,17 @@ struct ProfileCacheMaintenanceResult: Sendable {
 
 @ModelActor
 actor ProfileCacheMaintenance {
-  func prune(protecting seedPublicKeys: Set<String>) -> ProfileCacheMaintenanceResult {
+  // SwiftData chooses the context's queue at initialization. Create it off the main actor.
+  @concurrent
+  static func run(
+    modelContainer: ModelContainer,
+    protecting publicKeys: Set<String>
+  ) async -> ProfileCacheMaintenanceResult {
+    let maintenance = ProfileCacheMaintenance(modelContainer: modelContainer)
+    return await maintenance.prune(protecting: publicKeys)
+  }
+
+  private func prune(protecting seedPublicKeys: Set<String>) -> ProfileCacheMaintenanceResult {
     do {
       let emptyPredicate = #Predicate<RUserProfile> {
         $0.name == "" && $0.about == "" && $0.picture == "" && $0.nip05 == ""
