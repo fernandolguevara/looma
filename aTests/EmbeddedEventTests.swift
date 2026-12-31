@@ -2625,6 +2625,65 @@ final class HighlightPassageTests: XCTestCase {
 }
 
 final class QuoteExcerptTests: XCTestCase {
+  @MainActor
+  func testReadMoreProbeOnlyDetectsOverflowBeyondEightLines() {
+    let proposal = CGSize(width: 320, height: 2000)
+    func size(_ lineCount: Int) -> CGSize {
+      let content = AttributedString(Array(repeating: "One line", count: lineCount).joined(separator: "\n"))
+      return UIHostingController(
+        rootView: EventTextOverflowProbe(content: content, collapsedLineLimit: 8)
+      ).sizeThatFits(in: proposal)
+    }
+
+    let eightLines = size(8).height
+    XCTAssertFalse(EventTextExpansionPolicy.isTruncated(fullHeight: size(7).height, collapsedHeight: eightLines))
+    XCTAssertFalse(EventTextExpansionPolicy.isTruncated(fullHeight: eightLines, collapsedHeight: eightLines))
+    XCTAssertTrue(EventTextExpansionPolicy.isTruncated(fullHeight: size(9).height, collapsedHeight: eightLines))
+  }
+
+  @MainActor
+  func testReadMoreProbeHeightIsBoundedForVeryLongNotesAndDynamicType() {
+    let nineLines = Array(repeating: "#NOTE https://example.com", count: 9).joined(separator: "\n")
+    let longNote = Array(repeating: "#NOTE https://example.com", count: 5000).joined(separator: "\n")
+
+    for width: CGFloat in [180, 340] {
+      for typeSize in [DynamicTypeSize.large, .accessibility3] {
+        func height(_ text: String) -> CGFloat {
+          UIHostingController(rootView:
+            EventTextOverflowProbe(content: AttributedString(text), collapsedLineLimit: 8)
+              .dynamicTypeSize(typeSize)
+          ).sizeThatFits(in: CGSize(width: width, height: 100_000)).height
+        }
+
+        XCTAssertEqual(height(nineLines), height(longNote), accuracy: 0.5)
+      }
+    }
+  }
+
+  @MainActor
+  func testReadMoreProbeAlsoBoundsWrappedAttributedParagraphs() throws {
+    func height(repetitions: Int) throws -> CGFloat {
+      var content = AttributedString(String(repeating: "#NOTE 👩🏽‍💻 https://example.com/search ", count: repetitions))
+      content.link = try XCTUnwrap(URL(string: "https://example.com/search"))
+      return UIHostingController(rootView:
+        EventTextOverflowProbe(content: content, collapsedLineLimit: 8)
+      ).sizeThatFits(in: CGSize(width: 240, height: 100_000)).height
+    }
+
+    XCTAssertEqual(try height(repetitions: 40), try height(repetitions: 4000), accuracy: 0.5)
+  }
+
+  func testCollapsedBlankLineCheckIgnoresTheRestOfALongNote() {
+    let excerpt = "One\nTwo\n\n"
+    let longTail = String(repeating: "More content\n", count: 5000)
+    let limit = EventTextExpansionPolicy.collapsedLineLimit(
+      for: excerpt + longTail, width: 1000,
+      font: .preferredFont(forTextStyle: .body), maximum: 3
+    )
+
+    XCTAssertEqual(limit, 2)
+  }
+
   func testBlankLinesDoNotUseUpTheExcerpt() {
     let excerpt = EventReferenceExcerpt.collapsingBlankLines(AttributedString("One\n\n\nTwo\nThree"))
     XCTAssertEqual(String(excerpt.characters), "One\nTwo\nThree")

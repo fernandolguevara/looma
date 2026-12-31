@@ -914,11 +914,15 @@ enum EventTextExpansionPolicy {
   static func collapsedLineLimit(
     for text: String, width: CGFloat, font: UIFont, maximum: Int
   ) -> Int {
-    guard width > 0, text.contains("\n\n") else { return maximum }
+    guard width > 0, maximum > 0, text.contains("\n\n") else { return maximum }
     let storage = NSTextStorage(string: text, attributes: [.font: font])
     let layout = NSLayoutManager()
     let container = NSTextContainer(size: CGSize(width: width, height: .greatestFiniteMagnitude))
     container.lineFragmentPadding = 0
+    // Only the collapsed excerpt matters. Asking an unlimited container for
+    // its glyph range would lay out the entire note before enumeration stops.
+    container.maximumNumberOfLines = maximum
+    container.lineBreakMode = .byWordWrapping
     layout.addTextContainer(container)
     storage.addLayoutManager(layout)
 
@@ -942,7 +946,7 @@ enum EventTextExpansionPolicy {
   }
 }
 
-private struct EventTextFullHeightPreferenceKey: PreferenceKey {
+private struct EventTextOverflowHeightPreferenceKey: PreferenceKey {
   static var defaultValue: CGFloat = 0
 
   static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
@@ -958,12 +962,29 @@ private struct EventTextCollapsedHeightPreferenceKey: PreferenceKey {
   }
 }
 
+/// At most one line beyond the collapsed excerpt. SwiftUI measures the same
+/// attributed text and typography as the visible note, without laying out a
+/// second, unlimited copy just to decide whether Read More is needed.
+struct EventTextOverflowProbe: View {
+  let content: AttributedString
+  let collapsedLineLimit: Int
+
+  var body: some View {
+    Text(content)
+      .font(.body)
+      .lineSpacing(3)
+      .lineLimit(collapsedLineLimit + 1)
+      .fixedSize(horizontal: false, vertical: true)
+      .frame(maxWidth: .infinity, alignment: .leading)
+  }
+}
+
 private struct ExpandableEventText: View {
   private static let collapsedLineLimit = 8
 
   let content: AttributedString
   @Binding var isExpanded: Bool
-  @State private var fullHeight: CGFloat = 0
+  @State private var overflowHeight: CGFloat = 0
   @State private var collapsedHeight: CGFloat = 0
   @State private var textWidth: CGFloat = 0
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -978,8 +999,10 @@ private struct ExpandableEventText: View {
   }
 
   private var canToggleExpansion: Bool {
-    collapsedHeight > 0 && EventTextExpansionPolicy.isTruncated(
-      fullHeight: fullHeight,
+    // Keep Show Less available while an expanded note is remeasured, for
+    // example after rotation or a Dynamic Type change.
+    isExpanded || collapsedHeight > 0 && EventTextExpansionPolicy.isTruncated(
+      fullHeight: overflowHeight,
       collapsedHeight: collapsedHeight
     )
   }
@@ -993,7 +1016,7 @@ private struct ExpandableEventText: View {
         .fixedSize(horizontal: false, vertical: true)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(visibleHeightReader)
-        .background(fullTextMeasurement)
+        .background(overflowMeasurement)
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { textWidth = $0 }
 
       if canToggleExpansion {
@@ -1008,7 +1031,7 @@ private struct ExpandableEventText: View {
         .accessibilityLabel(isExpanded ? "Collapse post" : "Read full post")
       }
     }
-    .onPreferenceChange(EventTextFullHeightPreferenceKey.self) { fullHeight = $0 }
+    .onPreferenceChange(EventTextOverflowHeightPreferenceKey.self) { overflowHeight = $0 }
     .onPreferenceChange(EventTextCollapsedHeightPreferenceKey.self) { height in
       guard !isExpanded else { return }
       collapsedHeight = height
@@ -1024,12 +1047,12 @@ private struct ExpandableEventText: View {
     }
   }
 
-  private var fullTextMeasurement: some View {
-    measuredText
+  private var overflowMeasurement: some View {
+    EventTextOverflowProbe(content: content, collapsedLineLimit: Self.collapsedLineLimit)
       .background(
         GeometryReader { proxy in
           Color.clear.preference(
-            key: EventTextFullHeightPreferenceKey.self,
+            key: EventTextOverflowHeightPreferenceKey.self,
             value: proxy.size.height
           )
         }
@@ -1037,14 +1060,6 @@ private struct ExpandableEventText: View {
       .hidden()
       .allowsHitTesting(false)
       .accessibilityHidden(true)
-  }
-
-  private var measuredText: some View {
-    Text(content)
-      .font(.body)
-      .lineSpacing(3)
-      .fixedSize(horizontal: false, vertical: true)
-      .frame(maxWidth: .infinity, alignment: .leading)
   }
 }
 
@@ -1186,7 +1201,7 @@ struct FeedEventView: View, Equatable {
   var onInteractionRequiresKey: (() -> Void)?
   private let onResolvedRepost: ((FeedItem) -> Void)?
   private let initialPresentation: EventPresentationModel
-  @State private var pages = PostTextPages()
+  @State private var pages: PostTextPages
   private var presentation: EventPresentationModel {
     pages.presentation(for: event.id) ?? initialPresentation
   }
@@ -1230,9 +1245,10 @@ struct FeedEventView: View, Equatable {
     self.style = style
     self.onInteractionRequiresKey = onInteractionRequiresKey
     self.onResolvedRepost = onResolvedRepost
-    self.initialPresentation = event.usesPagedText
-      ? EventRenderCache.emptyPresentation
-      : EventRenderCache.shared.rendered(for: event)
+    let preparedPages = PostTextPages(event: event)
+    self._pages = State(initialValue: preparedPages)
+    self.initialPresentation = preparedPages.presentation(for: event.id)
+      ?? EventRenderCache.shared.rendered(for: event)
   }
 
   static func == (lhs: FeedEventView, rhs: FeedEventView) -> Bool {
@@ -2863,7 +2879,7 @@ struct EventView: View {
   private let showsActionsMenu: Bool
   private let showsReplyConversation: Bool
   private let initialPresentation: EventPresentationModel
-  @State private var pages = PostTextPages()
+  @State private var pages: PostTextPages
   private var presentation: EventPresentationModel {
     pages.presentation(for: event.id) ?? initialPresentation
   }
@@ -2932,9 +2948,10 @@ struct EventView: View {
     self.appliesVerticalPadding = appliesVerticalPadding
     self.showsActionsMenu = showsActionsMenu
     self.showsReplyConversation = showsReplyConversation
-    self.initialPresentation = event.usesPagedText
-      ? EventRenderCache.emptyPresentation
-      : EventRenderCache.shared.rendered(for: event)
+    let preparedPages = PostTextPages(event: event)
+    self._pages = State(initialValue: preparedPages)
+    self.initialPresentation = preparedPages.presentation(for: event.id)
+      ?? EventRenderCache.shared.rendered(for: event)
 
 
     let profilePublicKey = event.pubkey
@@ -7791,10 +7808,9 @@ struct PostTextPage {
   }
 }
 
-/// Serialize cache misses so a prefetch and a visible cell share the same render.
-/// Each page is independent of the full presentation used by other consumers.
-actor PostTextRenderer {
-  static let shared = PostTextRenderer()
+/// NSCache supports concurrent reads and writes. Pages are immutable once
+/// inserted, so a cell can read a prefetched page before its first layout.
+private final class PostTextPreviewCache: @unchecked Sendable {
   private final class Entry {
     let page: PostTextPage
     init(_ page: PostTextPage) { self.page = page }
@@ -7822,6 +7838,24 @@ actor PostTextRenderer {
     ), remainder: split.remainder)
     previews.setObject(Entry(page), forKey: key, cost: event.content.utf8.count + model.textCost)
     return page
+  }
+}
+
+/// Prefetch and subsequent pages run on this actor. First layout reads the
+/// shared cache synchronously; a cold miss prepares only the bounded excerpt,
+/// never an empty/spinner row that grows after a task starts.
+actor PostTextRenderer {
+  static let shared = PostTextRenderer()
+  private nonisolated let previews = PostTextPreviewCache()
+
+  func removeAll() { previews.removeAll() }
+
+  nonisolated func initialPage(for event: EventViewModel) -> PostTextPage {
+    previews.preview(for: event)
+  }
+
+  func preview(for event: EventViewModel) -> PostTextPage {
+    initialPage(for: event)
   }
 
   func next(_ source: Substring, tags: [NostrTag]) -> PostTextPage {
@@ -7883,7 +7917,15 @@ private struct PostBodyText: View {
 struct PostTextPages {
   private(set) var eventID: String?
   private(set) var pages: [PostTextPage] = []
+  private(set) var isExpanded = false
   private var attachments: EventPresentationModel?
+
+  init() {}
+
+  init(event: EventViewModel) {
+    guard event.usesPagedText else { return }
+    append(PostTextRenderer.shared.initialPage(for: event), for: event.id)
+  }
 
   func presentation(for id: String) -> EventPresentationModel? {
     eventID == id ? attachments : nil
@@ -7893,6 +7935,7 @@ struct PostTextPages {
     if eventID != id {
       eventID = id
       pages = []
+      isExpanded = false
     }
     pages.append(page)
     let first = pages[0].presentation
@@ -7903,13 +7946,19 @@ struct PostTextPages {
     )
   }
 
+  mutating func expand() {
+    guard !pages.isEmpty else { return }
+    isExpanded = true
+  }
+
   mutating func collapse() {
     pages = Array(pages.prefix(1))
     attachments = pages.first?.presentation
+    isExpanded = false
   }
 }
 
-private struct PagedPostText: View {
+struct PagedPostText: View {
   let event: EventViewModel
   let names: [String: String]
   @Binding var state: PostTextPages
@@ -7927,17 +7976,20 @@ private struct PagedPostText: View {
           Text(NostrInlineText.resolvingProfileMentions(in: text, displayNamesByPublicKey: names))
             .font(.body)
             .lineSpacing(3)
-            .lineLimit(pages.count == 1 && !loadingMore && !pages[0].remainder.isEmpty ? 8 : nil)
+            .lineLimit(state.isExpanded ? nil : 8)
             .fixedSize(horizontal: false, vertical: true)
         }
       }
-      if pages.isEmpty || loadingMore {
+      if loadingMore {
         ProgressView().accessibilityLabel("Loading post")
-      } else if let last = pages.last, !last.remainder.isEmpty {
-        Button("Read More") { loadingMore = true }
-          .buttonStyle(.expandText)
+      } else if let last = pages.last, !state.isExpanded || !last.remainder.isEmpty {
+        Button("Read More") {
+          state.expand()
+          loadingMore = !last.remainder.isEmpty
+        }
+        .buttonStyle(.expandText)
       }
-      if pages.count > 1 || loadingMore {
+      if state.isExpanded {
         Button("Show Less") {
           loadingMore = false
           state.collapse()
@@ -7946,13 +7998,8 @@ private struct PagedPostText: View {
       }
     }
     .task(id: loadingMore) {
-      guard pages.isEmpty || loadingMore else { return }
-      let page: PostTextPage
-      if let last = pages.last {
-        page = await PostTextRenderer.shared.next(last.remainder, tags: event.tags)
-      } else {
-        page = await PostTextRenderer.shared.preview(for: event)
-      }
+      guard loadingMore, let last = pages.last, !last.remainder.isEmpty else { return }
+      let page = await PostTextRenderer.shared.next(last.remainder, tags: event.tags)
       guard !Task.isCancelled else { return }
       state.append(page, for: event.id)
       loadingMore = false
