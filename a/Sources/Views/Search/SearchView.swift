@@ -3,12 +3,38 @@
 import SwiftData
 import SwiftUI
 
+/// Whether Search shows people or the video grid while the field is empty.
+struct PeopleSearchPresentation: Equatable {
+  /// The system search field is active.
+  private(set) var isFieldActive = false
+  /// The field is inactive and the suggestions stay until they are closed.
+  private(set) var isBrowsingSuggestions = false
+
+  var showsPeople: Bool { isFieldActive || isBrowsingSuggestions }
+
+  /// In a regular width the system cancels an empty search as soon as anything
+  /// outside the field scrolls, the suggestions included, and before the list
+  /// reports the scroll. Losing the field there is not leaving the search, so
+  /// the suggestions stay until `close()`. In a compact width only the system
+  /// Cancel deactivates the field, and it brings the grid back.
+  mutating func setFieldActive(_ isActive: Bool, isRegularWidth: Bool) {
+    isBrowsingSuggestions = !isActive && isRegularWidth && showsPeople
+    isFieldActive = isActive
+  }
+
+  mutating func close() {
+    isFieldActive = false
+    isBrowsingSuggestions = false
+  }
+}
+
 struct SearchView: View {
   var onMenuTap: (() -> Void)? = nil
   var onNewPostTap: (() -> Void)? = nil
 
   @Environment(\.modelContext) private var modelContext
   @Environment(\.scenePhase) private var scenePhase
+  @Environment(\.horizontalSizeClass) private var horizontalSizeClass
   @EnvironmentObject private var nostrData: NostrData
   @EnvironmentObject var keyManager: KeyManager
   @EnvironmentObject private var contentSafety: ContentSafetyStore
@@ -18,8 +44,8 @@ struct SearchView: View {
   @Query private var verseWatchers: [VerseWatcher]
 
   @State private var searchText = ""
-  /// The system search field is active: people search replaces the grid.
-  @State private var isSearchPresented = false
+  /// People search replaces the grid while the system search field is active.
+  @State private var presentation = PeopleSearchPresentation()
   @State private var selectedSourceID = VideoFeedStore.shared.selectedSourceID
   @State private var isVerseEditorPresented = false
   @State private var peopleSearch = ProfileSearchController()
@@ -43,9 +69,12 @@ struct SearchView: View {
     .navigationTitle("Search")
     .navigationBarTitleDisplayMode(.inline)
     .primaryRootChromeToolbar(onMenuTap: onMenuTap, onNewPostTap: onNewPostTap)
+    // Always shown: the automatic drawer hides with scrolling, and comes back
+    // collapsed when the person returns to this tab.
     .searchable(
       text: $searchText,
-      isPresented: $isSearchPresented,
+      isPresented: isSearchPresented,
+      placement: .navigationBarDrawer(displayMode: .always),
       prompt: "Name, npub, note, nevent"
     )
     .textInputAutocapitalization(.never)
@@ -83,10 +112,18 @@ struct SearchView: View {
     }
   }
 
-  /// People search shows while the search field is active or has text; at
-  /// rest the screen is the video grid.
+  /// People search shows while the search field is active or has text, or its
+  /// suggestions are being browsed; at rest the screen is the video grid.
   private var showsPeopleSearch: Bool {
-    isSearchPresented || !trimmedSearchText.isEmpty
+    presentation.showsPeople || !trimmedSearchText.isEmpty
+  }
+
+  private var isSearchPresented: Binding<Bool> {
+    Binding {
+      presentation.isFieldActive
+    } set: { isActive in
+      presentation.setFieldActive(isActive, isRegularWidth: horizontalSizeClass == .regular)
+    }
   }
 
   private struct SuggestionRequest: Equatable {
@@ -94,7 +131,7 @@ struct SearchView: View {
   }
 
   private var suggestionRequest: SuggestionRequest? {
-    guard scenePhase == .active, isSearchPresented, trimmedSearchText.isEmpty else { return nil }
+    guard scenePhase == .active, presentation.showsPeople, trimmedSearchText.isEmpty else { return nil }
     return SuggestionRequest(publicKey: activePublicKey)
   }
 
@@ -110,6 +147,16 @@ struct SearchView: View {
       }
     }
     .listStyle(.insetGrouped)
+    .toolbar {
+      // With the field inactive there is no system Cancel to leave with.
+      if presentation.isBrowsingSuggestions, trimmedSearchText.isEmpty {
+        ToolbarItem(placement: .topBarTrailing) {
+          Button("Close Suggestions", systemImage: "xmark", role: .close) {
+            presentation.close()
+          }
+        }
+      }
+    }
   }
 
   /// "For you" and one source per enabled My Verse watcher of the active

@@ -10,10 +10,16 @@ people keeps working as before.
   under them, and its pull to refresh shows the logo just below the pills.
 - **Searching** (the system search field is active, or it has text): the grid
   is replaced by the existing list: Suggested Accounts while the text is empty,
-  profile results while typing. Leaving the field with empty text brings the
+  profile results while typing. Leaving the search with empty text brings the
   grid back, at the same scroll position and source.
+- **Browsing suggestions** (regular width, field inactive, empty text): iPadOS
+  cancels an empty search as soon as the list scrolls, before the list reports
+  the scroll. Suggested Accounts stay, with a Close button in the toolbar that
+  brings the grid back. In a compact width the system Cancel does that.
 - The search field is the system `.searchable` field, so focus, cancel, keyboard
   and VoiceOver behave like every Apple app.
+- The field is always shown under the navigation bar. It does not hide while
+  the grid scrolls, and it is there again on every return to the Search tab.
 - Suggested Accounts are read and ranked only while the active scene shows
   the empty people search. The read uses a worker-owned SwiftData context and
   is cancelled when that view is dismissed, the query changes, or the app
@@ -212,3 +218,7 @@ again for a while.
 - Like counting: distinct likers only, non-like reactions ignored, cache and
   fetched likers merged.
 - Verse pills: one per enabled watcher of the active identity, in order.
+- The search field stays visible, in the same place, after leaving the Search
+  tab and returning.
+- In a regular width, Suggested Accounts outlive the search field until they
+  are closed; in a compact width they end with it.
