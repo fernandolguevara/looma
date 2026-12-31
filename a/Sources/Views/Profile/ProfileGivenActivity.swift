@@ -343,8 +343,9 @@ struct ProfileZapTotal: Equatable, Sendable {
 final class ProfileZapTotalsController: ObservableObject {
   typealias MakeReader = (_ publicKey: String, _ direction: ActivityDirection) -> GivenActivityReader
 
-  @Published private(set) var received = ProfileZapTotal()
-  @Published private(set) var sent = ProfileZapTotal()
+  // Loading from the first frame, never a zero that is not known yet.
+  @Published private(set) var received = ProfileZapTotal(isCounting: true)
+  @Published private(set) var sent = ProfileZapTotal(isCounting: true)
 
   private struct Progress {
     var cursor: ActivityCursor?
@@ -376,14 +377,18 @@ final class ProfileZapTotalsController: ObservableObject {
     relayPlan: ProfileGivenController.RelayPlan
   ) async {
     if self.scope?.author != scope.author || self.scope?.dataEpoch != scope.dataEpoch {
-      received = ProfileZapTotal()
-      sent = ProfileZapTotal()
+      received = ProfileZapTotal(isCounting: true)
+      sent = ProfileZapTotal(isCounting: true)
     }
     if self.scope != scope || self.refreshes != refreshes { progress = [:] }
     self.scope = scope
     self.refreshes = refreshes
     request += 1
     let ticket = request
+    if scope.canUseNetwork {
+      if received.zapCount == 0, received.isPartial { received.isCounting = true }
+      if sent.zapCount == 0, sent.isPartial { sent.isCounting = true }
+    }
 
     let relays = scope.canUseNetwork ? await relayPlan(scope) : []
     async let receivedCount: Void = count(
@@ -477,26 +482,27 @@ struct ProfileZapTotalsView: View {
             .font(.title2.weight(.bold))
             .monospacedDigit()
             .contentTransition(.numericText())
-            .skeletonShimmer(isActive: total.isCounting)
+            .skeletonShimmer(isActive: total.isCounting && !isLoading)
           Text("sats")
             .font(.footnote)
             .foregroundStyle(.secondary)
         }
         .lineLimit(1)
         .minimumScaleFactor(0.5)
+        .modifier(ZapTotalSkeleton(isActive: isLoading, height: 20, tone: SkeletonTone.strong))
 
         HStack(spacing: 6) {
           Text(count)
             .font(.footnote)
             .foregroundStyle(.secondary)
             .lineLimit(1)
-            .skeletonShimmer(isActive: total.isCounting)
+            .skeletonShimmer(isActive: total.isCounting && !isLoading)
           Spacer(minLength: 0)
           people(total.people)
         }
         .frame(minHeight: 22)
+        .modifier(ZapTotalSkeleton(isActive: isLoading, height: 12, tone: SkeletonTone.medium))
       }
-      .redacted(reason: isLoading ? .placeholder : [])
       .embedCard()
       .overlay {
         if isSelected {
@@ -523,5 +529,28 @@ struct ProfileZapTotalsView: View {
         }
       }
     }
+  }
+}
+
+/// A bar across the card in place of a line still loading. The line keeps its
+/// space, so nothing moves when the value arrives.
+private struct ZapTotalSkeleton<Tone: ShapeStyle>: ViewModifier {
+  let isActive: Bool
+  let height: CGFloat
+  let tone: Tone
+
+  func body(content: Content) -> some View {
+    content
+      .opacity(isActive ? 0 : 1)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .overlay {
+        if isActive {
+          Capsule()
+            .fill(tone)
+            .frame(maxWidth: .infinity)
+            .frame(height: height)
+            .skeletonShimmer()
+        }
+      }
   }
 }
