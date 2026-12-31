@@ -1508,6 +1508,75 @@ private struct HighlightPassageText: View {
   }
 }
 
+/// What the person wrote about the highlight. Names, hashtags and addresses
+/// open as they do in a post's own text.
+private struct HighlightCommentText: View {
+  private let text: AttributedString
+  private let mentionedPublicKeys: [String]
+  private let lineLimit: Int?
+
+  @EnvironmentObject private var nostrData: NostrData
+  @EnvironmentObject private var keyManager: KeyManager
+  @EnvironmentObject private var navigation: AppNavigation
+  @Query private var profiles: [RUserProfile]
+
+  init(comment: String, sourceEventID: String, lineLimit: Int?) {
+    text = EventRenderCache.shared.inlineText(id: sourceEventID, content: comment)
+    let publicKeys = Array(NostrInlineText.profileMentionPublicKeys(in: comment).prefix(8))
+    mentionedPublicKeys = publicKeys
+    self.lineLimit = lineLimit
+    _profiles = Query(
+      FetchDescriptor<RUserProfile>(predicate: #Predicate { publicKeys.contains($0.publicKey) })
+    )
+  }
+
+  private var names: [String: String] {
+    Dictionary(profiles.map { ($0.publicKey, $0.name) }, uniquingKeysWith: { first, _ in first })
+  }
+
+  private var missingPublicKeys: [String] {
+    let names = names
+    return mentionedPublicKeys.filter {
+      (names[$0] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+  }
+
+  var body: some View {
+    Text(NostrInlineText.resolvingProfileMentions(in: text, displayNamesByPublicKey: names))
+      .font(.subheadline)
+      .foregroundStyle(.primary)
+      .lineLimit(lineLimit)
+      .multilineTextAlignment(.leading)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .environment(\.openURL, OpenURLAction { open($0) })
+      .task(id: missingPublicKeys) { requestMissingProfiles() }
+  }
+
+  private func open(_ url: URL) -> OpenURLAction.Result {
+    if let publicKey = NostrInlineText.profilePublicKey(from: url) {
+      navigation.push(.profile(publicKey: publicKey))
+    } else if let reference = NostrEventReference(url: url) {
+      navigation.push(.event(reference: reference))
+    } else if let hashtag = NostrInlineText.hashtag(from: url) {
+      navigation.push(.hashtag(hashtag: hashtag))
+    } else {
+      return .systemAction
+    }
+    return .handled
+  }
+
+  /// A stored profile reaches `profiles` through SwiftData once it lands.
+  @MainActor
+  private func requestMissingProfiles() {
+    guard !missingPublicKeys.isEmpty else { return }
+    ProfileMetadataHydrator.shared.requestMissingProfiles(
+      publicKeys: missingPublicKeys,
+      nostrData: nostrData,
+      allowsExternalRelayReads: !keyManager.requiresAuthenticationForExternalRelayReads
+    )
+  }
+}
+
 struct NostrHighlightView: View {
   let highlight: NostrHighlight
   let sourceEventID: String
@@ -1521,12 +1590,11 @@ struct NostrHighlightView: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
       if !highlight.comment.isEmpty {
-        Text(highlight.comment)
-          .font(.subheadline)
-          .foregroundStyle(.primary)
-          .lineLimit(lineLimit)
-          .multilineTextAlignment(.leading)
-          .frame(maxWidth: .infinity, alignment: .leading)
+        HighlightCommentText(
+          comment: highlight.comment,
+          sourceEventID: sourceEventID,
+          lineLimit: lineLimit
+        )
       }
 
       if !highlight.quote.isEmpty {
@@ -1786,6 +1854,9 @@ struct VoiceMessageEmbed: View {
     .padding()
     .environmentObject(Coordinator())
     .environmentObject(AppNavigation())
+    .environmentObject(KeyManager())
+    .environmentObject(NostrData.shared.initPreview())
+    .modelContainer(NostrData.shared.modelContainer)
   }
 
   #Preview("Article card") {

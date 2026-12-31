@@ -792,47 +792,44 @@ struct NostrHighlight: Hashable, Sendable {
       .trimmingCharacters(in: .whitespacesAndNewlines)
     let context = (rawContext?.isEmpty == false && rawContext != quote) ? rawContext : nil
 
-    let pTags = tags.filter { $0.id == "p" }
-    let explicitAuthor = pTags.first { tag in
-      tag.values.dropFirst(2).first?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "author"
-    }?.values.first.flatMap(Self.normalizedPublicKey)
+    // Tags the comment brought in point at what it mentions, not at the source.
+    let attributionTags = tags.filter { Self.marker(of: $0) != "mention" }
+    let pTags = attributionTags.filter { $0.id == "p" }
+    let explicitAuthor = pTags.first { Self.marker(of: $0) == "author" }?
+      .values.first.flatMap(Self.normalizedPublicKey)
 
     let singleAuthorFallback: String? = {
-      guard pTags.count == 1, let only = pTags.first else { return nil }
-      let role = only.values.dropFirst(2).first?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-      guard role == nil || role?.isEmpty == true || role == "author" else { return nil }
+      guard pTags.count == 1, let only = pTags.first, Self.marker(of: only) == nil else { return nil }
       return only.values.first.flatMap(Self.normalizedPublicKey)
     }()
 
-    let addressSource = tags.lazy.filter { $0.id == "a" }.compactMap { tag -> NostrAddressReference? in
-      guard let coordinate = tag.values.first else { return nil }
-      return NostrAddressReference(
-        coordinate: coordinate.trimmingCharacters(in: .whitespacesAndNewlines),
-        relayHint: tag.values.dropFirst().first
-      )
-    }.first
+    let addressSource = Self.sourceFirst(attributionTags, id: "a").lazy
+      .compactMap { tag -> NostrAddressReference? in
+        guard let coordinate = tag.values.first else { return nil }
+        return NostrAddressReference(
+          coordinate: coordinate.trimmingCharacters(in: .whitespacesAndNewlines),
+          relayHint: Self.relayHint(of: tag)
+        )
+      }.first
 
     let sourceAuthor = explicitAuthor ?? addressSource?.publicKey ?? singleAuthorFallback
 
     let source: Source?
     if let addressSource {
       source = .address(addressSource)
-    } else if let eventTag = tags.first(where: {
-      $0.id == "e" && ($0.values.first.flatMap(Self.normalizedEventID) != nil)
+    } else if let eventTag = Self.sourceFirst(attributionTags, id: "e").first(where: {
+      $0.values.first.flatMap(Self.normalizedEventID) != nil
     }), let targetID = eventTag.values.first.flatMap(Self.normalizedEventID) {
-      let relayHint = eventTag.values.dropFirst().first?
-        .trimmingCharacters(in: .whitespacesAndNewlines)
-      let relayHints = (relayHint?.isEmpty == false) ? [relayHint!] : []
       let tagAuthor = eventTag.values.dropFirst(2).prefix(2).compactMap(Self.normalizedPublicKey).first
       source = .event(
         NostrEventReference(
           id: targetID,
-          relayHints: relayHints,
+          relayHints: Self.relayHint(of: eventTag).map { [$0] } ?? [],
           kind: nil,
           publicKey: tagAuthor ?? sourceAuthor
         )
       )
-    } else if let webURL = tags.lazy.filter({ $0.id == "r" })
+    } else if let webURL = Self.sourceFirst(attributionTags, id: "r").lazy
       .compactMap({ $0.values.first.flatMap(NostrVideoPost.webURL) }).first
     {
       source = .web(webURL)
@@ -847,6 +844,30 @@ struct NostrHighlight: Hashable, Sendable {
       source: source,
       sourceAuthorPublicKey: sourceAuthor
     )
+  }
+
+  private static let markers: Set<String> = ["source", "mention", "author", "editor"]
+
+  /// The NIP-84 role written after a tag's target. Clients write it as the last
+  /// value, with or without a relay before it (`["e", id, "source"]`).
+  private static func marker(of tag: NostrTag) -> String? {
+    tag.values.dropFirst().reversed().lazy
+      .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+      .first { markers.contains($0) }
+  }
+
+  /// The relay after a tag's target, unless that place holds the marker.
+  private static func relayHint(of tag: NostrTag) -> String? {
+    guard let hint = tag.values.dropFirst().first?.trimmingCharacters(in: .whitespacesAndNewlines),
+      !hint.isEmpty, !markers.contains(hint.lowercased())
+    else { return nil }
+    return hint
+  }
+
+  /// The tags with this name, those marked `source` ahead of unmarked ones.
+  private static func sourceFirst(_ tags: [NostrTag], id: String) -> [NostrTag] {
+    let named = tags.filter { $0.id == id }
+    return named.filter { marker(of: $0) == "source" } + named.filter { marker(of: $0) != "source" }
   }
 
   private static func normalizedPublicKey(_ raw: String) -> String? {

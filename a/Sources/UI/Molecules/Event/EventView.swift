@@ -8105,6 +8105,26 @@ final class EventRenderCache: @unchecked Sendable {
     return rendered
   }
 
+  /// Text with its names, hashtags and addresses made tappable. Nothing is
+  /// taken out for a card, so it suits text that shows no embeds of its own.
+  func inlineText(id: String, content: String) -> AttributedString {
+    let cacheKey = "inline|\(id)" as NSString
+    if let cached = cache.object(forKey: cacheKey)?.value.contentFormatted {
+      return cached
+    }
+
+    let text = NostrInlineText.shorteningAddresses(
+      in: applyingInlineActionsAndEmphasis(
+        to: NostrInlineText.linkingWebAddresses(in: NostrInlineText.displayContent(content))))
+    let presentation = EventPresentationModel(
+      contentFormatted: text, contentWithoutImageLinks: nil, embeds: [],
+      mediaDimensions: [:], inlineImage: nil, soundCloud: nil
+    )
+    cache.setObject(
+      EventPresentationBox(presentation), forKey: cacheKey, cost: max(content.utf8.count * 4, 1))
+    return text
+  }
+
   fileprivate func render(content: String, tags: [NostrTag]) -> EventPresentationModel {
     let mediaDimensions = NIP92MediaMetadata.dimensionsByURL(from: tags)
     let mediaMIMETypes = NIP92MediaMetadata.mimeTypesByURL(from: tags)

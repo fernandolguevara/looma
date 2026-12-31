@@ -1170,6 +1170,96 @@ final class EmbeddedEventTests: XCTestCase {
     XCTAssertEqual(sourceAddress.relayHints, ["wss://bignot.es"])
   }
 
+  /// Tags of a published quote highlight (a0985a44…5202): the marker follows the
+  /// id with no relay between, and both people are mentions from the comment.
+  func testHighlightMarkerWithoutRelayIsNotReadAsRelayOrAuthor() throws {
+    let noteID = "cb32e942b35ac0ed0ee41a6f61c8774f82ebde831c05a00d6ece31f8f84002b8"
+    let highlight = try XCTUnwrap(NostrHighlight(event: try event(
+      kind: 9802,
+      publicKey: alice,
+      tags: [
+        ["e", noteID, "source"],
+        ["p", "3efdaebb1d8923ebd99c9e7ace3b4194ab45512e2be79c1b7d68d9243e0d2681", "mention"],
+        ["p", "1bc70a0148b3f316da33fe3c89f23e3e71ac4ff998027ec712b905cd24f6a411", "mention"],
+        ["comment", "Highlighted on nostr:npub18m76awca3y37hkvuneavuw6pjj4525fw90necxmadrvjg0sdy6qsngq955"],
+      ],
+      content: "What’s everyone using to highlight stuff"
+    )))
+    guard case .event(let reference)? = highlight.source else {
+      return XCTFail("Expected the highlighted note as the source")
+    }
+    XCTAssertEqual(reference.id, noteID)
+    XCTAssertEqual(reference.relayHints, [])
+    XCTAssertNil(reference.publicKey)
+    XCTAssertNil(highlight.sourceAuthorPublicKey)
+  }
+
+  /// Tags of a published quote highlight (febbedf3…0b4d) of a kind 30817 event.
+  func testHighlightOfUnsupportedAddressKeepsItsSourceAndAuthor() throws {
+    let author = "fd208ee8c8f283780a9552896e4823cc9dc6bfd442063889577106940fd927c1"
+    let highlight = try XCTUnwrap(NostrHighlight(event: try event(
+      kind: 9802,
+      publicKey: author,
+      tags: [
+        ["a", "30817:\(author):nip-84"],
+        ["e", "d04fd73bdb8c85fb9fbd1a49fb7f3f79a4fd9e6054d61733ecadbaf7861707ba"],
+        ["k", "30817"],
+        ["p", author],
+      ],
+      content: "Quote Highlights"
+    )))
+    guard case .address(let address)? = highlight.source else {
+      return XCTFail("Expected the address as the source")
+    }
+    XCTAssertEqual(address.coordinate, "30817:\(author):nip-84")
+    XCTAssertTrue(address.isUnsupported)
+    XCTAssertEqual(highlight.sourceAuthorPublicKey, author)
+  }
+
+  func testHighlightCommentMentionsNeverBecomeTheSource() throws {
+    let single = try XCTUnwrap(NostrHighlight(event: try event(
+      kind: 9802,
+      publicKey: alice,
+      tags: [
+        ["r", "https://example.com/mentioned", "mention"],
+        ["r", "https://example.com/unmarked"],
+        ["r", "https://example.com/source", "source"],
+        ["p", carol, "", "mention"],
+      ],
+      content: "Quoted"
+    )))
+    XCTAssertEqual(single.source, .web(try XCTUnwrap(URL(string: "https://example.com/source"))))
+    XCTAssertNil(single.sourceAuthorPublicKey)
+
+    let onlyMention = try XCTUnwrap(NostrHighlight(event: try event(
+      kind: 9802,
+      publicKey: alice,
+      tags: [
+        ["r", "https://example.com/mentioned", "mention"],
+        ["p", alice, "wss://relay.example.com"],
+        ["p", carol, "mention"],
+      ],
+      content: "Quoted"
+    )))
+    XCTAssertNil(onlyMention.source)
+    XCTAssertEqual(onlyMention.sourceAuthorPublicKey, alice)
+  }
+
+  func testHighlightCommentTextShowsNamesAndKeepsMediaAddresses() throws {
+    let npub = try XCTUnwrap(bech32_pubkey(alice))
+    let text = NostrInlineText.resolvingProfileMentions(
+      in: EventRenderCache.shared.inlineText(
+        id: UUID().uuidString,
+        content: "nostr:\(npub) here is https://example.com/a.jpg"
+      ),
+      displayNamesByPublicKey: [alice: "Alice"]
+    )
+    XCTAssertEqual(String(text.characters), "@Alice here is example.com/a.jpg")
+    let links = text.runs.compactMap(\.link)
+    XCTAssertEqual(links.first.flatMap(NostrInlineText.profilePublicKey), alice)
+    XCTAssertEqual(links.last, URL(string: "https://example.com/a.jpg"))
+  }
+
   @MainActor
   func testUnsupportedEventKindsResolveExplicitlyInsteadOfNotFound() async throws {
     let store = try NostrEventStore(writer: DatabaseQueue())
