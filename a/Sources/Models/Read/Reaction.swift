@@ -249,6 +249,10 @@ struct ActivityPage<Item: Sendable>: Sendable {
   /// Relays were asked and none finished its answer, so an empty page does
   /// not say that nothing exists.
   var couldNotRead = false
+  /// Zaps were found, but the Lightning provider that vouches for them is
+  /// unknown: the recipient names none, or it did not answer. Older ones would
+  /// fail the same way.
+  var couldNotVerify = false
 }
 
 struct ActivityItem: Identifiable, Hashable, Sendable {
@@ -768,12 +772,14 @@ struct GivenActivityReader {
     let selected = sorted.filter { $0.timestamp >= oldest.timestamp }
 
     await hydrateProfiles(Array(Set(selected.map(\.targetPublicKey)).subtracting([""])))
-    let validated = await validatedReceipts(in: selected)
+    let (validated, couldNotVerify) = await validatedReceipts(in: selected)
     save(Array(validated.values))
     return ActivityPage(
       items: items(for: selected, validated: validated),
       cursor: ActivityCursor(until: max(0, oldest.timestamp - 1)),
-      exhausted: false
+      exhausted: false,
+      // Received zaps share one provider; each sent one has its own.
+      couldNotVerify: zapDirection == .received && couldNotVerify
     )
   }
 
@@ -881,7 +887,10 @@ struct GivenActivityReader {
     }
   }
 
-  private func validatedReceipts(in candidates: [Candidate]) async -> [String: ValidatedZapReceipt] {
+  /// The receipts that passed, and whether none could be judged at all.
+  private func validatedReceipts(
+    in candidates: [Candidate]
+  ) async -> (receipts: [String: ValidatedZapReceipt], couldNotVerify: Bool) {
     let unverified = candidates.compactMap { candidate -> Data? in
       if case .unverified(_, let encoded) = candidate { return encoded }
       return nil
@@ -892,10 +901,15 @@ struct GivenActivityReader {
         group.addTask { await validate(encoded) }
       }
       var receipts: [String: ValidatedZapReceipt] = [:]
+      var deferred = 0
       for await outcome in group {
-        if case .accepted(let receipt) = outcome { receipts[receipt.eventID] = receipt }
+        switch outcome {
+        case .accepted(let receipt): receipts[receipt.eventID] = receipt
+        case .deferred: deferred += 1
+        case .rejected: break
+        }
       }
-      return receipts
+      return (receipts, !unverified.isEmpty && deferred == unverified.count)
     }
   }
 

@@ -107,7 +107,10 @@ control their own copies.
   end the amounts are marked as a lower bound. It runs only on the tab. Opening
   the profile again while the app runs reads what is new and then goes on from
   where the last read stopped; a refresh starts over. Receipts are checked away
-  from the main thread, and those already stored are not checked again.
+  from the main thread, and those already stored are not checked again. When
+  the recipient's Lightning provider is unknown, no received zap can be
+  verified: the list and the count stop at that page and say so. Unverified
+  zaps are never listed or added up.
 
 ## Relay connections
 

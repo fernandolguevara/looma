@@ -941,6 +941,11 @@ struct ProfileDetailView: View {
     if let selectedGiven {
       if selectedGiven.isLoading { return .loading(filter.initialLoadingAccessibilityLabel) }
       if selectedGiven.shouldRetry { return .action(.retryGiven, heading: heading) }
+      if selectedGiven.couldNotVerify {
+        return .message(
+          "Received zaps can’t be verified",
+          detail: "This profile’s Lightning address is missing or didn’t answer.")
+      }
       if selectedGiven.canLoadOlder { return .action(.searchGiven, heading: heading) }
       return historyEnd(for: filter, isEmpty: isEmpty)
     }

@@ -92,6 +92,8 @@ final class ProfileGivenController: ObservableObject {
   @Published private(set) var isLoading = false
   @Published private(set) var canLoadOlder = false
   @Published private(set) var shouldRetry = false
+  /// The zaps found cannot be checked, so there is nothing to page through.
+  @Published private(set) var couldNotVerify = false
 
   private var scope: ProfileSectionScope?
   private var relays: [URL] = []
@@ -125,6 +127,7 @@ final class ProfileGivenController: ObservableObject {
     let ticket = request
     settledInitialPage = false
     shouldRetry = false
+    couldNotVerify = false
     isLoading = true
     defer { finish(ticket) }
     let relays = scope.canUseNetwork ? await relayPlan(scope) : []
@@ -160,11 +163,12 @@ final class ProfileGivenController: ObservableObject {
       let page = await reader.page(through: cursor?.until, limit: Self.pageSize, relays: relays)
       guard isCurrent(ticket) else { return }
       shouldRetry = page.exhausted && page.couldNotRead
-      canLoadOlder = !page.exhausted
+      couldNotVerify = page.couldNotVerify
+      canLoadOlder = !page.exhausted && !page.couldNotVerify
       // A page no relay answered keeps its position for the retry.
       guard !page.exhausted else { return }
       cursor = page.cursor
-      if merge(page.items) > 0 { return }
+      if merge(page.items) > 0 || page.couldNotVerify { return }
     }
   }
 
@@ -306,6 +310,7 @@ struct ProfileZapTotal: Equatable, Sendable {
   /// Older zaps may be missing, so the amount is a lower bound.
   var isPartial = true
   var isCounting = false
+  var couldNotVerify = false
 
   /// Adds up the receipts on the device, away from the main thread.
   /// Nil when there are still only `knownCount` of them.
@@ -356,6 +361,8 @@ final class ProfileZapTotalsController: ObservableObject {
     var cursor: ActivityCursor?
     var pages = 0
     var reachedEnd = false
+    var couldNotVerify = false
+    var isFinished: Bool { reachedEnd || couldNotVerify }
 
     /// Everything older than an earlier read's start was read by it, so once
     /// this one gets there it goes on from where that one stopped.
@@ -408,6 +415,7 @@ final class ProfileZapTotalsController: ObservableObject {
     }
     if self.scope != scope || self.refreshes != refreshes { progress = [:] }
     if self.refreshes != refreshes {
+      received.couldNotVerify = false
       for direction in [ActivityDirection.received, .given] {
         Self.histories[History(scope: scope, direction: direction)] = nil
       }
@@ -417,7 +425,7 @@ final class ProfileZapTotalsController: ObservableObject {
     request += 1
     let ticket = request
     if scope.canUseNetwork {
-      if received.zapCount == 0, received.isPartial { received.isCounting = true }
+      if received.zapCount == 0, received.isPartial, !received.couldNotVerify { received.isCounting = true }
       if sent.zapCount == 0, sent.isPartial { sent.isCounting = true }
     }
 
@@ -439,14 +447,21 @@ final class ProfileZapTotalsController: ObservableObject {
     let maximum = Self.maximumPages(direction)
     await publish(
       direction, reader: reader, progress: progress,
-      isCounting: !relays.isEmpty && !progress.reachedEnd && progress.pages < maximum, ticket: ticket)
+      isCounting: !relays.isEmpty && !progress.isFinished && progress.pages < maximum, ticket: ticket)
 
-    while !relays.isEmpty, !progress.reachedEnd, progress.pages < maximum, isCurrent(ticket) {
+    while !relays.isEmpty, !progress.isFinished, progress.pages < maximum, isCurrent(ticket) {
       let page = await reader.page(
         through: progress.cursor?.until, limit: Self.pageSize, relays: relays)
       guard isCurrent(ticket) else { break }
       // No relay answered: the position stays for the next visit.
       if page.exhausted && page.couldNotRead { break }
+      if page.couldNotVerify {
+        progress.couldNotVerify = true
+        self.progress[direction] = progress
+        await publish(
+          direction, reader: reader, progress: progress, isCounting: false, ticket: ticket)
+        break
+      }
       progress.reachedEnd = page.exhausted
       progress.cursor = page.cursor ?? progress.cursor
       progress.pages += 1
@@ -474,7 +489,8 @@ final class ProfileZapTotalsController: ObservableObject {
     guard isCurrent(ticket) else { return }
     var total = updated ?? known
     total.isPartial = !progress.reachedEnd
-    total.isCounting = isCounting && !progress.reachedEnd
+    total.isCounting = isCounting && !progress.isFinished
+    total.couldNotVerify = progress.couldNotVerify
     // Publishing redraws the profile, so only a change does.
     guard total != known else { return }
     if direction == .received { received = total } else { sent = total }
@@ -507,9 +523,10 @@ struct ProfileZapTotalsView: View {
     let isSelected = selection == direction
     // Nothing found yet says nothing about the amount.
     let isLoading = total.zapCount == 0 && total.isCounting
+    let isUnknown = total.zapCount == 0 && total.couldNotVerify
     let marker = total.isPartial && total.zapCount > 0 ? "+" : ""
-    let amount = "\(total.amountSatoshis.formatted(.number.locale(Locale(identifier: "en_US"))))\(marker)"
-    let count = "\(total.zapCount.compactFormatted)\(marker) \(total.zapCount == 1 && marker.isEmpty ? "zap" : "zaps")"
+    let amount = isUnknown ? "–" : "\(total.amountSatoshis.formatted(.number.locale(Locale(identifier: "en_US"))))\(marker)"
+    let count = isUnknown ? "Can’t be verified" : "\(total.zapCount.compactFormatted)\(marker) \(total.zapCount == 1 && marker.isEmpty ? "zap" : "zaps")"
 
     return Button {
       onSelect(direction)
@@ -527,9 +544,11 @@ struct ProfileZapTotalsView: View {
             .monospacedDigit()
             .contentTransition(.numericText())
             .skeletonShimmer(isActive: total.isCounting && !isLoading)
-          Text("sats")
-            .font(.footnote)
-            .foregroundStyle(.secondary)
+          if !isUnknown {
+            Text("sats")
+              .font(.footnote)
+              .foregroundStyle(.secondary)
+          }
         }
         .lineLimit(1)
         .minimumScaleFactor(0.5)
@@ -557,7 +576,9 @@ struct ProfileZapTotalsView: View {
     }
     .buttonStyle(.plain)
     .accessibilityElement(children: .ignore)
-    .accessibilityLabel(isLoading ? "\(title) zaps" : "\(title), \(amount) sats, \(count)")
+    .accessibilityLabel(
+      isLoading ? "\(title) zaps"
+        : isUnknown ? "\(title) zaps can’t be verified" : "\(title), \(amount) sats, \(count)")
     .accessibilityValue(total.isCounting ? "Still counting" : "")
     .accessibilityHint("Lists these zaps")
     .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)

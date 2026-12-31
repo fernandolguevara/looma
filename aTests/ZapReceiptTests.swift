@@ -434,6 +434,7 @@ final class ZapReceiptTests: XCTestCase {
     let relay = try XCTUnwrap(URL(string: "wss://relay.example"))
     nonisolated(unsafe) var outcome = SourceOutcome.timedOut
     nonisolated(unsafe) var filters: [String] = []
+    nonisolated(unsafe) var knowsProvider = true
 
     func totals(for author: String) async throws -> (ProfileZapTotalsController, () async -> Void) {
       let container = try ModelContainer(
@@ -453,6 +454,7 @@ final class ZapReceiptTests: XCTestCase {
             return NostrOneShotResult(outcome: outcome, events: outcome == .answered ? [zap] : [])
           }
           reader.validate = { encoded in
+            guard knowsProvider else { return .deferred }
             guard let event = try? JSONDecoder().decode(Event.self, from: encoded),
               let receipt = ZapReceiptParser.validatedReceipt(
                 from: event, authorizedProviderPublicKey: provider)
@@ -490,6 +492,18 @@ final class ZapReceiptTests: XCTestCase {
     XCTAssertEqual(sent.sent.people, [recipient])
     XCTAssertEqual(sent.sent.amountSatoshis, 1)
     XCTAssertEqual(sent.received.zapCount, 0)
+
+    // No Lightning address: the zap is there, but nothing vouches for it.
+    knowsProvider = false
+    let (unverifiable, loadUnverifiable) = try await totals(for: recipient)
+    await loadUnverifiable()
+    XCTAssertTrue(unverifiable.received.couldNotVerify)
+    XCTAssertFalse(unverifiable.received.isCounting, "It does not load forever")
+    XCTAssertEqual(unverifiable.received.zapCount, 0)
+    XCTAssertFalse(unverifiable.sent.couldNotVerify)
+    let stopped = filters.count
+    await loadUnverifiable()
+    XCTAssertEqual(filters.count, stopped, "It stays stopped until a refresh")
   }
 
   func testReceivedZapRowsNameTheSenderAndHideAnonymousOnes() throws {
