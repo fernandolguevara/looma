@@ -577,6 +577,11 @@ struct ProfileDetailView: View {
     FeedRefreshContainer(pullRefresh: pullRefresh) {
       profileFeedList
     }
+    .overlay(alignment: .top) {
+      ProfileFloatingActivityPicker(selection: activitySelection)
+        .frame(maxWidth: ReadingColumn.width)
+    }
+    .sensoryFeedback(.selection, trigger: selectedFeedFilter)
     .accessibilityAction(named: "Refresh Profile", refreshProfile)
   }
 
@@ -605,6 +610,7 @@ struct ProfileDetailView: View {
       header: profileHeaderState,
       rows: rows,
       footer: activityFooterState(isEmpty: !rows.contains(where: \.isActivity)),
+      headerScrollRequest: activitySelection.scrollRequest,
       rowSpacing: 16,
       contentInsets: NSDirectionalEdgeInsets(top: 0, leading: 0, bottom: 16, trailing: 0),
       headerContent: { state in
@@ -622,6 +628,11 @@ struct ProfileDetailView: View {
               publicKey: publicKey
             )
             ProfileActivityPicker(selection: activitySelection)
+              .onGeometryChange(for: CGFloat.self) {
+                $0.frame(in: .named(ProfileHeaderSpace.header)).minY
+              } action: {
+                activitySelection.updateTabsOffset($0)
+              }
             if let approval = state.externalRelayApproval {
               externalRelayApprovalCard(approval)
             }
@@ -630,6 +641,7 @@ struct ProfileDetailView: View {
           .frame(maxWidth: .infinity)
           Divider()
         }
+        .coordinateSpace(.named(ProfileHeaderSpace.header))
         .feedCellEnvironment(cellEnvironment)
       },
       rowContent: { row in
@@ -672,7 +684,9 @@ struct ProfileDetailView: View {
       },
       onScrollOffsetChange: { offset in
         updatePrincipalOpacity(offset: -offset)
+        activitySelection.updateScrollOffset(offset)
       },
+      onScrollDirectionChange: activitySelection.updateScrollDirection,
       onPull: pullRefresh.updatePull,
       onDragEnded: {
         if pullRefresh.dragEnded() == .refresh {
@@ -1518,6 +1532,10 @@ struct ProfileDetailView: View {
     }
   }
 
+}
+
+private enum ProfileHeaderSpace: Hashable {
+  case header
 }
 
 /// Everything the profile header shows. The header lives in a collection view

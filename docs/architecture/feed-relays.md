@@ -82,6 +82,14 @@ control their own copies.
   asked for kinds 6 and 16 only, with their own rows and cursor. Mentions,
   Polls, Media and Voice select from the profile's shared activity history.
   Their Search Earlier action uses its existing cursor.
+- The profile's section tabs live in its header. Past them, floating pills
+  appear when the reader drags back up; they go away when the reader drags down
+  again or the header's tabs come back. The direction follows the finger, not
+  the scroll offset, which also moves as rows above are measured. With VoiceOver
+  the pills stay for as long as the tabs are out of view. Both read and set one
+  selection. A section picked from the pills opens at its first row and keeps
+  that place while it is short, still loading, or gaining newer rows. One picked
+  in the header leaves the profile where it is.
 - Articles starts only on the Articles tab. It reads stored kind 30023 events
   by author first, then queries the configured relays and any author relays
   allowed by External Relay Reads. It keeps a separate cursor for each relay

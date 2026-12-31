@@ -17,6 +17,49 @@ struct FeedReadingPosition: Equatable {
   let offsetFromViewportTop: CGFloat
 }
 
+/// Puts a point of the header at the top of the reading area, so the rows below
+/// it start in view. A short list keeps that place instead of falling back to
+/// the start of the header. A new offset under the same `id` means the header
+/// changed height: it moves a list still at the old place and no other.
+struct FeedHeaderScrollRequest: Equatable {
+  let id: Int
+  let headerOffset: CGFloat
+}
+
+enum FeedScrollDirection {
+  case towardStart
+  case towardEnd
+}
+
+/// Which way a finger is moving the list. It follows the drag and not the
+/// scroll offset, which also moves when rows above the viewport are measured.
+struct FeedDragDirection {
+  static let threshold: CGFloat = 12
+  private var turningPoint: CGFloat = 0
+  private(set) var direction: FeedScrollDirection?
+
+  mutating func begin() {
+    turningPoint = 0
+    direction = nil
+  }
+
+  /// Returns the direction when it changes. Small movements do not count.
+  mutating func update(translation: CGFloat) -> FeedScrollDirection? {
+    switch direction {
+    case .towardStart: turningPoint = max(turningPoint, translation)
+    case .towardEnd: turningPoint = min(turningPoint, translation)
+    case nil: break
+    }
+    let distance = translation - turningPoint
+    guard abs(distance) >= Self.threshold else { return nil }
+    let newDirection: FeedScrollDirection = distance > 0 ? .towardStart : .towardEnd
+    guard newDirection != direction else { return nil }
+    direction = newDirection
+    turningPoint = translation
+    return newDirection
+  }
+}
+
 /// The feed is a collection view because its rows are tall, self-sizing and
 /// keep arriving at both ends. `LazyVStack` places rows from estimated heights
 /// and corrects them after drawing, so appending a page while the list is
@@ -41,6 +84,8 @@ struct FeedCollectionView<
   let footer: Footer
   /// Each new value scrolls the feed back to its first row.
   let scrollToTopRequest: Int
+  /// Each new value scrolls to a point of the header.
+  let headerScrollRequest: FeedHeaderScrollRequest?
   /// Which list the rows belong to. Rows under a new identity are another
   /// list, not an update of this one.
   let contentIdentity: AnyHashable?
@@ -56,6 +101,7 @@ struct FeedCollectionView<
   let footerContent: (Footer) -> FooterContent
   let onNearEnd: () -> Void
   let onScrollOffsetChange: (CGFloat) -> Void
+  let onScrollDirectionChange: (FeedScrollDirection) -> Void
   let onReadingPositionChange: ((FeedReadingPosition?) -> Void)?
   /// How far the list is pulled past its top, and whether a finger is on it.
   let onPull: (_ distance: CGFloat, _ isTracking: Bool) -> Void
@@ -69,6 +115,7 @@ struct FeedCollectionView<
     rows: [Row],
     footer: Footer,
     scrollToTopRequest: Int = 0,
+    headerScrollRequest: FeedHeaderScrollRequest? = nil,
     contentIdentity: AnyHashable? = nil,
     initialReadingPosition: FeedReadingPosition? = nil,
     animatedInsertionID: String? = nil,
@@ -81,6 +128,7 @@ struct FeedCollectionView<
     @ViewBuilder footerContent: @escaping (Footer) -> FooterContent,
     onNearEnd: @escaping () -> Void,
     onScrollOffsetChange: @escaping (CGFloat) -> Void = { _ in },
+    onScrollDirectionChange: @escaping (FeedScrollDirection) -> Void = { _ in },
     onReadingPositionChange: ((FeedReadingPosition?) -> Void)? = nil,
     onPull: @escaping (_ distance: CGFloat, _ isTracking: Bool) -> Void = { _, _ in },
     onDragEnded: @escaping () -> Void = {},
@@ -90,6 +138,7 @@ struct FeedCollectionView<
     self.rows = rows
     self.footer = footer
     self.scrollToTopRequest = scrollToTopRequest
+    self.headerScrollRequest = headerScrollRequest
     self.contentIdentity = contentIdentity
     self.initialReadingPosition = initialReadingPosition
     self.animatedInsertionID = animatedInsertionID
@@ -102,6 +151,7 @@ struct FeedCollectionView<
     self.footerContent = footerContent
     self.onNearEnd = onNearEnd
     self.onScrollOffsetChange = onScrollOffsetChange
+    self.onScrollDirectionChange = onScrollDirectionChange
     self.onReadingPositionChange = onReadingPositionChange
     self.onPull = onPull
     self.onDragEnded = onDragEnded
@@ -131,8 +181,10 @@ struct FeedCollectionView<
     collectionView.delegate = coordinator
     collectionView.prefetchDataSource = coordinator
     coordinator.attach(to: collectionView)
+    layout.isHoldingOffset = { [weak coordinator] in coordinator?.isAtHeldHeaderOffset ?? false }
     collectionView.onLayout = { [weak coordinator] in
       coordinator?.placeOpeningReadingPosition()
+      coordinator?.updateHeldHeaderOffset()
     }
     return collectionView
   }
@@ -191,6 +243,11 @@ struct FeedCollectionView<
     private var hasApplied = false
     private var scrollToTopRequest: Int?
     private var contentIdentity: AnyHashable?
+    private var headerScrollRequest: FeedHeaderScrollRequest?
+    /// The point of the header a short list is kept at, with bottom inset
+    /// standing in for the rows it does not have.
+    private var heldHeaderOffset: CGFloat?
+    private var dragDirection = FeedDragDirection()
     private var isScrollingToTop = false
     private var reportedScrollOffset: CGFloat?
     private var nearEndReportedRowCount: Int?
@@ -355,7 +412,9 @@ struct FeedCollectionView<
         // Rows inserted above the reading position (a refresh while scrolled
         // down) leave the rows being read where they are.
         // Another list's rows have no place in this one's reading position.
-        let anchor = structureChanged && !isNewList && !isAtTop
+        // A section still at its start shows the newer rows instead.
+        let heldOffset = !isNewList && isAtHeldHeaderOffset ? heldHeaderOffset : nil
+        let anchor = structureChanged && !isNewList && !isAtTop && heldOffset == nil
           ? visibleAnchor(surviving: newRowsByID) : nil
         let animateInsertion = !isNewList && isAtTop && !UIAccessibility.isReduceMotionEnabled
           && parent.animatedInsertionID.map { id in
@@ -393,6 +452,9 @@ struct FeedCollectionView<
 
         if let anchor {
           restore(anchor)
+        } else if let heldOffset, !isAt(headerOffset: heldOffset) {
+          // The list got shorter than its place, before the inset made up for it.
+          scroll(toHeaderOffset: heldOffset)
         }
       }
 
@@ -417,6 +479,15 @@ struct FeedCollectionView<
       }
       self.scrollToTopRequest = scrollToTopRequest
 
+      if let request = parent.headerScrollRequest, request != headerScrollRequest {
+        let isNewRequest = request.id != headerScrollRequest?.id
+        headerScrollRequest = request
+        // The layout may already have moved the offset by the header's growth.
+        if isNewRequest || isAtHeldHeaderOffset || isAt(headerOffset: request.headerOffset) {
+          scroll(toHeaderOffset: request.headerOffset)
+        }
+      }
+
       reportScrollState()
     }
 
@@ -437,6 +508,60 @@ struct FeedCollectionView<
         restore(position)
       }
       scheduleScrollStateReport()
+    }
+
+    private func scroll(toHeaderOffset headerOffset: CGFloat) {
+      guard let collectionView else { return }
+      isScrollingToTop = false
+      nearEndReportedRowCount = nil
+      heldHeaderOffset = headerOffset
+      UIView.performWithoutAnimation {
+        collectionView.layoutIfNeeded()
+        updateHeldHeaderOffset()
+        collectionView.setContentOffset(
+          CGPoint(
+            x: collectionView.contentOffset.x,
+            y: headerOffset - collectionView.adjustedContentInset.top
+          ),
+          animated: false
+        )
+      }
+    }
+
+    /// Sizes the inset as rows arrive or leave, and drops it once the reader
+    /// scrolls back to where the list reaches without it.
+    func updateHeldHeaderOffset() {
+      guard let headerOffset = heldHeaderOffset, let collectionView,
+        collectionView.bounds.height > 0
+      else { return }
+      let top = -collectionView.adjustedContentInset.top
+      let ownBottomInset = collectionView.adjustedContentInset.bottom - collectionView.contentInset.bottom
+      let naturalMaximumY = max(
+        top, collectionView.contentSize.height + ownBottomInset - collectionView.bounds.height
+      )
+      let heldY = headerOffset + top
+      let isMoving = collectionView.isDragging || collectionView.isDecelerating
+      if isMoving, collectionView.contentOffset.y <= min(naturalMaximumY, heldY - 1) {
+        heldHeaderOffset = nil
+        collectionView.contentInset.bottom = 0
+        return
+      }
+      let inset = max(
+        0, heldY + collectionView.bounds.height - collectionView.contentSize.height - ownBottomInset
+      )
+      if abs(collectionView.contentInset.bottom - inset) > 0.5 {
+        collectionView.contentInset.bottom = inset
+      }
+    }
+
+    var isAtHeldHeaderOffset: Bool {
+      heldHeaderOffset.map(isAt(headerOffset:)) ?? false
+    }
+
+    private func isAt(headerOffset: CGFloat) -> Bool {
+      guard let collectionView else { return false }
+      let offset = collectionView.contentOffset.y + collectionView.adjustedContentInset.top
+      return abs(offset - headerOffset) <= 1
     }
 
     private var isAtTop: Bool {
@@ -518,6 +643,7 @@ struct FeedCollectionView<
     }
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+      dragDirection.begin()
       isScrollingToTop = false
       // Let the first pull settle naturally. A new drag while its status is
       // visible can scroll through posts without stretching the top again.
@@ -534,6 +660,13 @@ struct FeedCollectionView<
         if scrollView.contentOffset.y < limit {
           scrollView.contentOffset.y = limit
         }
+      }
+      if parent.isInteractive, scrollView.isTracking,
+        let direction = dragDirection.update(
+          translation: scrollView.panGestureRecognizer.translation(in: scrollView.superview).y
+        )
+      {
+        parent.onScrollDirectionChange(direction)
       }
       let canRunSynchronously = !isApplyingUpdate && !isUpdatingUIView
         && scrollView.window != nil
@@ -668,6 +801,7 @@ extension FeedCollectionView where Header == Never, HeaderContent == EmptyView {
     self.rows = rows
     self.footer = footer
     self.scrollToTopRequest = scrollToTopRequest
+    self.headerScrollRequest = nil
     self.contentIdentity = contentIdentity
     self.initialReadingPosition = initialReadingPosition
     self.animatedInsertionID = animatedInsertionID
@@ -680,6 +814,7 @@ extension FeedCollectionView where Header == Never, HeaderContent == EmptyView {
     self.footerContent = footerContent
     self.onNearEnd = onNearEnd
     self.onScrollOffsetChange = onScrollOffsetChange
+    self.onScrollDirectionChange = { _ in }
     self.onReadingPositionChange = onReadingPositionChange
     self.onPull = onPull
     self.onDragEnded = onDragEnded
