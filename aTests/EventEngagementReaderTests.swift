@@ -117,6 +117,45 @@ final class EventEngagementReaderTests: XCTestCase {
     XCTAssertTrue(EventEngagementReader.touches([heart], eventIDs: [note.id]))
   }
 
+  func testReactionsToAProfileAreNamedAndOpenTheReactor() async throws {
+    let store = try NostrEventStore(writer: DatabaseQueue())
+    let profile = try event(alice, kind: 0, content: "{}", at: 100)
+    let note = try event(alice, kind: 1, content: "note", at: 101)
+    try await store.insert([profile, note])
+    let owner = profile.publicKey
+    let profileEventIDs = store.profileEventIDsNow(publicKeys: [owner])
+    XCTAssertEqual(profileEventIDs, [profile.id])
+
+    let pTag = EventTag(id: "p", otherInformation: owner)
+    let oldProfileID = String(repeating: "f", count: 64)
+    func item(_ tags: [EventTag], _ content: String = "+") throws -> ActivityItem {
+      try XCTUnwrap(ActivityItem(
+        event: try event(bob, kind: 7, tags: tags + [pTag], content: content, at: 110),
+        targetPublicKey: owner,
+        profileEventIDs: profileEventIDs
+      ))
+    }
+
+    let marked = try item([eTag(oldProfileID), EventTag(id: "k", otherInformation: "0")])
+    let addressed = try item([eTag(oldProfileID), EventTag(id: "a", otherInformation: "0:\(owner):")])
+    let unmarked = try item([eTag(profile.id)])
+    for like in [marked, addressed, unmarked] {
+      XCTAssertEqual(like.kind, .reaction)
+      XCTAssertEqual(like.context, "liked your profile")
+      XCTAssertEqual(like.relatedEventKind, 0)
+      XCTAssertEqual(like.route, .profile(publicKey: like.actorPublicKey))
+      XCTAssertTrue(ActivityScope(publicKey: owner, kinds: [.reaction]).matches(like))
+    }
+
+    let emoji = try item([eTag(profile.id), EventTag(id: "k", otherInformation: "0")], "🤙")
+    XCTAssertEqual(emoji.context, "reacted to your profile")
+    XCTAssertEqual(emoji.detail, "🤙")
+
+    let onNote = try item([eTag(note.id), EventTag(id: "k", otherInformation: "1")])
+    XCTAssertEqual(onNote.context, "liked your post")
+    XCTAssertEqual(onNote.route, .event(reference: NostrEventReference(id: note.id)))
+  }
+
   @MainActor
   func testOwnReactionPagesUseAnInclusiveBoundForOneAuthor() throws {
     let json = try XCTUnwrap(OwnReactionBackfill.filterJSON(publicKey: alice, until: 90, limit: 20))

@@ -382,6 +382,9 @@ private final class ActivityController: ObservableObject {
     let cutoff = date ?? Date()
     let fetchLimit = max(limit * 8, 120)
     let ownEventIDs = Self.ownEventIDs(scope: scope)
+    let profileEventIDs = scope.includesReactions || scope.includesZaps
+      ? NostrEventStore.shared.profileEventIDsNow(publicKeys: [scope.publicKey])
+      : []
     var items: [ActivityItem] = []
 
     if scope.includesReactions {
@@ -401,18 +404,17 @@ private final class ActivityController: ObservableObject {
         contentsOf: reactionEvents
           .filter { seenIDs.insert($0.id).inserted }
           .compactMap(NostrReaction.init(event:))
-          .map { ActivityItem(reaction: $0) }
+          .map { ActivityItem(reaction: $0, profileEventIDs: profileEventIDs) }
       )
     }
 
     if scope.includesZaps {
-      var descriptor = FetchDescriptor<RZapReceipt>(
-        predicate: #Predicate { $0.createdAt <= cutoff },
-        sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
+      let receipts = RZapReceipt.activityCandidates(
+        for: scope.publicKey, through: cutoff, limit: fetchLimit, in: context
       )
-      descriptor.fetchLimit = fetchLimit
-      let receipts = (try? context.fetch(descriptor)) ?? []
-      items.append(contentsOf: receipts.map { ActivityItem(zapReceipt: $0) })
+      items.append(
+        contentsOf: receipts.map { ActivityItem(zapReceipt: $0, profileEventIDs: profileEventIDs) }
+      )
     }
 
     if scope.includesThreadActivity {
@@ -583,9 +585,9 @@ private struct ActivityEmptyState: View {
     case .all:
       return "Likes, zaps, replies, and mentions for the active key will appear here."
     case .reactions:
-      return "Likes on your posts will appear here."
+      return "Likes on your posts and profile will appear here."
     case .zaps:
-      return "Zaps received by the active key will appear here."
+      return "Zaps on your posts and profile will appear here."
     case .conversations:
       return "Replies to you and mentions of the active key will appear here. Your own replies live on your profile."
     }

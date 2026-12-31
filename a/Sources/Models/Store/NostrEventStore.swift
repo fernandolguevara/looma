@@ -738,6 +738,15 @@ final class NostrEventStore: @unchecked Sendable {
     }) ?? []
   }
 
+  /// The ids of the stored profile events (kind 0) of these keys.
+  func profileEventIDsNow(publicKeys: Set<String>) -> Set<String> {
+    Set(
+      recentEventSummariesNow(
+        kinds: [0], authors: Array(publicKeys), limit: publicKeys.count
+      ).map(\.id)
+    )
+  }
+
   /// The values of one single-letter tag on the newest `limit` events of
   /// these kinds, with the id of the event carrying each (`t` values are
   /// lowercased, as stored).

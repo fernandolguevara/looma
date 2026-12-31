@@ -14,6 +14,9 @@ struct ValidatedZapReceipt: Hashable, Sendable {
   let comment: String
   let isAnonymous: Bool
   let createdAt: Date
+  /// The `a` tag of a zap on an addressable event, such as an article or a
+  /// live stream, which may name no event id.
+  var targetAddress: String? = nil
 }
 
 extension ValidatedZapReceipt {
@@ -27,6 +30,7 @@ extension ValidatedZapReceipt {
     comment = storedReceipt.comment
     isAnonymous = storedReceipt.isAnonymous
     createdAt = storedReceipt.createdAt
+    targetAddress = storedReceipt.targetAddress.isEmpty ? nil : storedReceipt.targetAddress
   }
 }
 
@@ -47,6 +51,7 @@ final class RZapReceipt {
   var comment: String
   var isAnonymous: Bool
   var createdAt: Date
+  var targetAddress: String = ""
 
   init(_ receipt: ValidatedZapReceipt) {
     eventId = receipt.eventID
@@ -58,6 +63,37 @@ final class RZapReceipt {
     comment = receipt.comment
     isAnonymous = receipt.isAnonymous
     createdAt = receipt.createdAt
+    targetAddress = receipt.targetAddress ?? ""
+  }
+}
+
+extension RZapReceipt {
+  /// The stored receipts Activity picks from, newest first: the ones paid to
+  /// `publicKey`, plus the newest of any recipient, which can include a zap on
+  /// one of the key's notes that was split with someone else. The key's own
+  /// receipts are read apart so zaps on other people's posts cannot fill the
+  /// limit and hide them.
+  static func activityCandidates(
+    for publicKey: String,
+    through cutoff: Date,
+    limit: Int,
+    in context: ModelContext
+  ) -> [RZapReceipt] {
+    var received = FetchDescriptor<RZapReceipt>(
+      predicate: #Predicate { $0.targetPublicKey == publicKey && $0.createdAt <= cutoff },
+      sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
+    )
+    received.fetchLimit = limit
+    var recent = FetchDescriptor<RZapReceipt>(
+      predicate: #Predicate { $0.createdAt <= cutoff },
+      sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
+    )
+    recent.fetchLimit = limit
+
+    var seenIDs = Set<String>()
+    return (((try? context.fetch(received)) ?? []) + ((try? context.fetch(recent)) ?? []))
+      .filter { seenIDs.insert($0.eventId).inserted }
+      .sorted { $0.createdAt > $1.createdAt }
   }
 }
 
@@ -281,6 +317,7 @@ struct ZapReceiptContents: Hashable, Sendable {
   let comment: String
   let isAnonymous: Bool
   let createdAt: Date
+  let targetAddress: String?
 }
 
 /// NIP-57 validation of a receipt, kept apart from reading it.
@@ -377,7 +414,8 @@ enum ZapReceiptParser {
       amountMillisatoshis: invoiceAmount,
       comment: comment,
       isAnonymous: isAnonymous,
-      createdAt: Date(timeIntervalSince1970: Double(receipt.createdAt.timestamp))
+      createdAt: Date(timeIntervalSince1970: Double(receipt.createdAt.timestamp)),
+      targetAddress: tagValue("a", in: request)
     )
   }
 
@@ -402,7 +440,8 @@ enum ZapReceiptParser {
       amountMillisatoshis: contents.amountMillisatoshis,
       comment: contents.comment,
       isAnonymous: contents.isAnonymous,
-      createdAt: contents.createdAt
+      createdAt: contents.createdAt,
+      targetAddress: contents.targetAddress
     )
   }
 

@@ -324,7 +324,16 @@ struct ActivityItem: Identifiable, Hashable, Sendable {
     self.route = route
   }
 
-  init(reaction: NostrReaction, actorProfile: RUserProfile? = nil, targetPublicKey: String? = nil) {
+  /// `profileEventIDs` are the known profile events (kind 0) of the target. A
+  /// reaction that does not say what kind it targets is matched against them.
+  init(
+    reaction: NostrReaction,
+    actorProfile: RUserProfile? = nil,
+    targetPublicKey: String? = nil,
+    profileEventIDs: Set<String> = []
+  ) {
+    let isOnProfile = reaction.targetsProfile || profileEventIDs.contains(reaction.reactedEventId)
+    let subject = isOnProfile ? "profile" : "post"
     self.init(
       id: "reaction:\(reaction.eventId)",
       kind: .reaction,
@@ -332,11 +341,14 @@ struct ActivityItem: Identifiable, Hashable, Sendable {
       targetPublicKey: targetPublicKey ?? reaction.targetPublicKey,
       actorProfile: actorProfile,
       createdAt: reaction.createdAt,
-      context: reaction.isLike ? "liked your post" : "reacted to your post",
+      context: reaction.isLike ? "liked your \(subject)" : "reacted to your \(subject)",
       detail: reaction.isLike ? nil : reaction.content,
       relatedEventID: reaction.reactedEventId,
-      relatedEventKind: nil,
-      route: .event(reference: NostrEventReference(id: reaction.reactedEventId))
+      relatedEventKind: isOnProfile ? 0 : nil,
+      // A profile is not a post to open, so its reaction leads to the person.
+      route: isOnProfile
+        ? .profile(publicKey: reaction.reactorPublicKey)
+        : .event(reference: NostrEventReference(id: reaction.reactedEventId))
     )
   }
 
@@ -387,17 +399,37 @@ struct ActivityItem: Identifiable, Hashable, Sendable {
     )
   }
 
-  init(zapReceipt: RZapReceipt, actorProfile: RUserProfile? = nil) {
+  init(
+    zapReceipt: RZapReceipt,
+    actorProfile: RUserProfile? = nil,
+    profileEventIDs: Set<String> = []
+  ) {
     self.init(
       zapReceipt: ValidatedZapReceipt(storedReceipt: zapReceipt),
-      actorProfile: actorProfile
+      actorProfile: actorProfile,
+      profileEventIDs: profileEventIDs
     )
   }
 
-  init(zapReceipt: ValidatedZapReceipt, actorProfile: RUserProfile? = nil) {
+  /// A zap that names no event and no address, or names the target's profile
+  /// (kind 0), is a zap on the profile.
+  init(
+    zapReceipt: ValidatedZapReceipt,
+    actorProfile: RUserProfile? = nil,
+    profileEventIDs: Set<String> = []
+  ) {
     let amount = "\(zapReceipt.amountMillisatoshis / 1_000) sats"
     let detail = zapReceipt.comment.isEmpty ? amount : "\(amount) · \(zapReceipt.comment)"
-    let relatedEventID = zapReceipt.targetEventID
+    let relatedEventID = zapReceipt.targetEventID.flatMap {
+      profileEventIDs.contains($0) ? nil : $0
+    }
+    let isOnOtherAddress = zapReceipt.targetAddress.map { !$0.hasPrefix("0:") } ?? false
+    let context: String
+    if relatedEventID != nil {
+      context = "zapped your post"
+    } else {
+      context = isOnOtherAddress ? "zapped you" : "zapped your profile"
+    }
     let route: ActivityRoute = relatedEventID.map {
       .event(reference: NostrEventReference(id: $0))
     } ?? .profile(
@@ -413,7 +445,7 @@ struct ActivityItem: Identifiable, Hashable, Sendable {
       targetPublicKey: zapReceipt.targetPublicKey,
       actorProfile: actorProfile,
       createdAt: zapReceipt.createdAt,
-      context: relatedEventID == nil ? "zapped you" : "zapped your post",
+      context: context,
       detail: detail,
       relatedEventID: relatedEventID,
       relatedEventKind: relatedEventID == nil ? nil : 1,
@@ -458,14 +490,20 @@ struct ActivityItem: Identifiable, Hashable, Sendable {
     )
   }
 
-  init?(event: Event, targetPublicKey: String, actorProfile: RUserProfile? = nil) {
+  init?(
+    event: Event,
+    targetPublicKey: String,
+    actorProfile: RUserProfile? = nil,
+    profileEventIDs: Set<String> = []
+  ) {
     switch event.kind {
     case .custom(let kind) where kind == 7:
       guard let reaction = NostrReaction(event: event) else { return nil }
       self.init(
         reaction: reaction,
         actorProfile: actorProfile,
-        targetPublicKey: targetPublicKey
+        targetPublicKey: targetPublicKey,
+        profileEventIDs: profileEventIDs
       )
     case .custom(let kind) where kind == 3:
       guard event.tags.contains(where: {
@@ -543,6 +581,9 @@ struct NostrReaction: Hashable, Sendable {
   let targetPublicKey: String
   let content: String
   let createdAt: Date
+  /// Whether the event says it reacts to a profile (kind 0): by its `k` tag,
+  /// or by an `a` tag with a profile's address.
+  let targetsProfile: Bool
 
   init?(event: Event) {
     guard event.kind.integerValue == 7,
@@ -555,6 +596,13 @@ struct NostrReaction: Hashable, Sendable {
     self.reactorPublicKey = event.publicKey
     self.targetPublicKey = event.tags.last(where: { $0.id == "p" })?.otherInformation.first ?? ""
     self.content = event.content
+    if let kind = event.tags.last(where: { $0.id == "k" })?.otherInformation.first {
+      self.targetsProfile = kind == "0"
+    } else {
+      self.targetsProfile = event.tags.contains {
+        $0.id == "a" && $0.otherInformation.first?.hasPrefix("0:") == true
+      }
+    }
     self.createdAt = Date(timeIntervalSince1970: Double(event.createdAt.timestamp))
   }
 

@@ -149,16 +149,28 @@ actor RelayPersistenceActor {
 
     // Reactions are kept by the event store like every relay event; here
     // they only become activity for the open screens.
-    for data in batch.reactionEvents {
+    let reactions = batch.reactionEvents.compactMap { data -> (Event, NostrReaction)? in
       guard let event = try? decoder.decode(Event.self, from: data),
-        let reaction = NostrReaction(event: event),
+        let reaction = NostrReaction(event: event)
+      else {
+        return nil
+      }
+      return (event, reaction)
+    }
+    let profileEventIDs = NostrEventStore.shared.profileEventIDsNow(
+      publicKeys: Set(reactions.map(\.1.targetPublicKey))
+        .union(batch.zapReceipts.map(\.targetPublicKey))
+    )
+    for (event, reaction) in reactions {
+      guard
         let activityItem = ActivityItem(
           event: event,
           targetPublicKey: reaction.targetPublicKey,
           actorProfile: existingProfileForPublicKey(
             event.publicKey,
             profileCache: &profileCache
-          )
+          ),
+          profileEventIDs: profileEventIDs
         )
       else {
         continue
@@ -176,7 +188,8 @@ actor RelayPersistenceActor {
             : existingProfileForPublicKey(
               receipt.senderPublicKey,
               profileCache: &profileCache
-            )
+            ),
+          profileEventIDs: profileEventIDs
         )
       )
       insertedZapReceiptCount += 1
@@ -1285,14 +1298,23 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     unsubscribe(subscriptionID: sub.subscription.id)
     flushPendingEvents()
 
+    let profileEventIDs = NostrEventStore.shared.profileEventIDsNow(
+      publicKeys: [sub.scope.publicKey]
+    )
     let standardItems = sub.receivedEvents
-      .compactMap { ActivityItem(event: $0, targetPublicKey: sub.scope.publicKey) }
+      .compactMap {
+        ActivityItem(
+          event: $0,
+          targetPublicKey: sub.scope.publicKey,
+          profileEventIDs: profileEventIDs
+        )
+      }
       .filter { sub.scope.matches($0) }
 
     let followItems = sub.receivedFollowItems.filter { sub.scope.matches($0) }
 
     let zapItems = sub.validatedZapReceipts
-      .map { ActivityItem(zapReceipt: $0) }
+      .map { ActivityItem(zapReceipt: $0, profileEventIDs: profileEventIDs) }
       .filter { sub.scope.matches($0) }
 
     let items = ActivityItem.coalescingFollowRelationships(

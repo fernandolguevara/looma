@@ -206,6 +206,68 @@ final class ZapReceiptTests: XCTestCase {
     XCTAssertEqual(result.comment, "")
   }
 
+  private func validated(
+    id: String,
+    target: String,
+    event: String? = nil,
+    address: String? = nil,
+    isAnonymous: Bool = false,
+    at time: TimeInterval = 100
+  ) -> ValidatedZapReceipt {
+    ValidatedZapReceipt(
+      eventID: id, targetEventID: event, targetPublicKey: target,
+      senderPublicKey: String(repeating: "b", count: 64),
+      providerPublicKey: String(repeating: "c", count: 64),
+      amountMillisatoshis: 21_000, comment: "", isAnonymous: isAnonymous,
+      createdAt: Date(timeIntervalSince1970: time), targetAddress: address
+    )
+  }
+
+  func testZapsOnAProfileAreNamedAndOpenTheSender() {
+    let owner = String(repeating: "d", count: 64)
+    let profileID = String(repeating: "e", count: 64)
+    let sender = String(repeating: "b", count: 64)
+
+    let direct = ActivityItem(zapReceipt: validated(id: "1", target: owner))
+    let onProfileEvent = ActivityItem(
+      zapReceipt: validated(id: "2", target: owner, event: profileID), profileEventIDs: [profileID])
+    for zap in [direct, onProfileEvent] {
+      XCTAssertEqual(zap.context, "zapped your profile")
+      XCTAssertEqual(zap.detail, "21 sats")
+      XCTAssertEqual(zap.route, .profile(publicKey: sender))
+    }
+
+    let onLiveStream = ActivityItem(
+      zapReceipt: RZapReceipt(validated(id: "5", target: owner, address: "30311:\(owner):stream")))
+    XCTAssertEqual(onLiveStream.context, "zapped you", "An address that is not a profile")
+
+    let anonymous = ActivityItem(zapReceipt: validated(id: "3", target: owner, isAnonymous: true))
+    XCTAssertEqual(anonymous.route, .profile(publicKey: owner))
+
+    let onPost = ActivityItem(
+      zapReceipt: validated(id: "4", target: owner, event: targetEventID), profileEventIDs: [profileID])
+    XCTAssertEqual(onPost.context, "zapped your post")
+    XCTAssertEqual(onPost.route, .event(reference: NostrEventReference(id: targetEventID)))
+  }
+
+  func testNewerZapsOnOtherPeopleDoNotHideReceivedOnes() throws {
+    let owner = String(repeating: "d", count: 64)
+    let other = String(repeating: "e", count: 64)
+    let container = try ModelContainer(
+      for: RZapReceipt.self, configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+    let context = ModelContext(container)
+    context.insert(RZapReceipt(validated(id: "mine", target: owner, at: 10)))
+    for index in 0..<5 {
+      context.insert(
+        RZapReceipt(validated(id: "other-\(index)", target: other, at: 20 + Double(index))))
+    }
+    try context.save()
+
+    let candidates = RZapReceipt.activityCandidates(
+      for: owner, through: Date(timeIntervalSince1970: 100), limit: 3, in: context)
+    XCTAssertEqual(candidates.map(\.eventId), ["other-4", "other-3", "other-2", "mine"])
+  }
+
   private func makeReceipt(
     requestedAmount: String,
     invoicePrefix: String,

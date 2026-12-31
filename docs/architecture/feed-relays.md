@@ -276,9 +276,13 @@ control their own copies.
   or shown.
 - A kind `3` timestamps a complete contact-list version. Follow relationships
   appear under Followers in the profile. Activity requests likes, zaps, replies
-  and mentions, and foreground banners accept those same kinds. Existing
-  follow observations remain in the local schema for profile ranking and
-  retention.
+  and mentions, and foreground banners accept those same kinds. A like or zap on
+  the key's profile is named as such and opens the person who sent it, not a
+  post. A reaction is on the profile when its `k` tag is `0` or, without a `k`,
+  its `a` tag is a kind `0` address; a zap is when it names no event and no
+  other address. Either is too when its `e` tag names the stored kind `0`.
+  Existing follow observations remain in the local schema for profile ranking
+  and retention.
 - A latest refresh shows eligible new rows already on the device first. Storage
   batches add verified rows to the active scope while requests are still running.
   The pull indicator ends when the first new rows are shown or the configured
