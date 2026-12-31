@@ -54,7 +54,9 @@ Search's existing relay pages already include kind 22. These pages also
 carry ordinary posts, which Search checks for video attachments.
 
 1. The cache answers first: cached notes of the source that have a video show
-   immediately.
+   before any relay page. They are read, decoded and scanned off the main
+   thread, so opening Search never waits for them; skeletons fill the grid
+   until then.
 2. Then Search reads ordinary pages on the enabled read relays in bounded
    groups and picks videos from every relay's page. Each relay advances only
    after a completed page. One load reads up to its round budget and stops

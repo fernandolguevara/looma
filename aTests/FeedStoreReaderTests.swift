@@ -69,6 +69,22 @@ final class FeedStoreReaderTests: XCTestCase {
     XCTAssertEqual(EventViewModel(feedItem: row).repostedArticle, .address(article))
   }
 
+  func testSearchReadsItsStoredVideosNewestFirst() async throws {
+    let store = try NostrEventStore(writer: DatabaseQueue())
+    let older = try event(alice, kind: 1, content: "https://cdn.example.com/older.mp4", at: 100)
+    let words = try event(bob, kind: 1, content: "just words", at: 110)
+    let newer = try event(bob, kind: 1, content: "https://cdn.example.com/newer.mp4", at: 120)
+    try await store.insert([older, words, newer])
+
+    let unchecked = await VideoFeedController.storedVideos(scope: .global, checksPosters: false, store: store)
+    XCTAssertEqual(unchecked.map(\.video.id), [newer.id, older.id])
+    XCTAssertTrue(unchecked.allSatisfy(\.isReady))
+
+    let checked = await VideoFeedController.storedVideos(scope: .global, checksPosters: true, store: store)
+    XCTAssertEqual(checked.map(\.video.id), [newer.id, older.id], "Videos without a poster still wait to be checked")
+    XCTAssertFalse(checked.contains(where: \.isReady), "Neither has a poster on disk")
+  }
+
   func testAnArticleRepostWithOnlyAnAddressIsReadFromTheStore() async throws {
     let store = try NostrEventStore(writer: DatabaseQueue())
     let repost = try event(bob, kind: 16, tags: [
