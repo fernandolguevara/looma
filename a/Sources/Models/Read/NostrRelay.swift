@@ -517,16 +517,19 @@ private final class FollowedByScanCoordinator: @unchecked Sendable {
   func recordFollower(_ publicKey: String, refreshID: UUID) {
     lock.lock()
     defer { lock.unlock() }
-    var state = ensureStateLocked(for: refreshID)
-    guard !state.reachedGlobalCap else { return }
+    guard !ensureStateLocked(for: refreshID).reachedGlobalCap else { return }
+    // Changed in place: a copy of the state would copy the whole set for
+    // every follower added.
+    Self.collect(publicKey, in: &states[refreshID, default: RefreshState()])
+  }
+
+  private static func collect(_ publicKey: String, in state: inout RefreshState) {
     state.collectedFollowers.insert(publicKey)
-    if state.collectedFollowers.count >= Self.maxCollectedFollowersPerRefresh {
-      state.reachedGlobalCap = true
-      // Keep only the cap flag once reached so thousands of keys don't stay
-      // pinned across relays.
-      state.collectedFollowers.removeAll(keepingCapacity: false)
-    }
-    states[refreshID] = state
+    guard state.collectedFollowers.count >= maxCollectedFollowersPerRefresh else { return }
+    state.reachedGlobalCap = true
+    // Keep only the cap flag once reached so thousands of keys don't stay
+    // pinned across relays.
+    state.collectedFollowers.removeAll(keepingCapacity: false)
   }
 
   func acquireOrQueue(
