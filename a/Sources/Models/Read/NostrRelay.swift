@@ -149,16 +149,28 @@ actor RelayPersistenceActor {
 
     // Reactions are kept by the event store like every relay event; here
     // they only become activity for the open screens.
-    for data in batch.reactionEvents {
+    let reactions = batch.reactionEvents.compactMap { data -> (Event, NostrReaction)? in
       guard let event = try? decoder.decode(Event.self, from: data),
-        let reaction = NostrReaction(event: event),
+        let reaction = NostrReaction(event: event)
+      else {
+        return nil
+      }
+      return (event, reaction)
+    }
+    let profileEventIDs = NostrEventStore.shared.profileEventIDsNow(
+      publicKeys: Set(reactions.map(\.1.targetPublicKey))
+        .union(batch.zapReceipts.map(\.targetPublicKey))
+    )
+    for (event, reaction) in reactions {
+      guard
         let activityItem = ActivityItem(
           event: event,
           targetPublicKey: reaction.targetPublicKey,
           actorProfile: existingProfileForPublicKey(
             event.publicKey,
             profileCache: &profileCache
-          )
+          ),
+          profileEventIDs: profileEventIDs
         )
       else {
         continue
@@ -176,7 +188,8 @@ actor RelayPersistenceActor {
             : existingProfileForPublicKey(
               receipt.senderPublicKey,
               profileCache: &profileCache
-            )
+            ),
+          profileEventIDs: profileEventIDs
         )
       )
       insertedZapReceiptCount += 1
@@ -504,16 +517,19 @@ private final class FollowedByScanCoordinator: @unchecked Sendable {
   func recordFollower(_ publicKey: String, refreshID: UUID) {
     lock.lock()
     defer { lock.unlock() }
-    var state = ensureStateLocked(for: refreshID)
-    guard !state.reachedGlobalCap else { return }
+    guard !ensureStateLocked(for: refreshID).reachedGlobalCap else { return }
+    // Changed in place: a copy of the state would copy the whole set for
+    // every follower added.
+    Self.collect(publicKey, in: &states[refreshID, default: RefreshState()])
+  }
+
+  private static func collect(_ publicKey: String, in state: inout RefreshState) {
     state.collectedFollowers.insert(publicKey)
-    if state.collectedFollowers.count >= Self.maxCollectedFollowersPerRefresh {
-      state.reachedGlobalCap = true
-      // Keep only the cap flag once reached so thousands of keys don't stay
-      // pinned across relays.
-      state.collectedFollowers.removeAll(keepingCapacity: false)
-    }
-    states[refreshID] = state
+    guard state.collectedFollowers.count >= maxCollectedFollowersPerRefresh else { return }
+    state.reachedGlobalCap = true
+    // Keep only the cap flag once reached so thousands of keys don't stay
+    // pinned across relays.
+    state.collectedFollowers.removeAll(keepingCapacity: false)
   }
 
   func acquireOrQueue(
@@ -1285,14 +1301,23 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     unsubscribe(subscriptionID: sub.subscription.id)
     flushPendingEvents()
 
+    let profileEventIDs = NostrEventStore.shared.profileEventIDsNow(
+      publicKeys: [sub.scope.publicKey]
+    )
     let standardItems = sub.receivedEvents
-      .compactMap { ActivityItem(event: $0, targetPublicKey: sub.scope.publicKey) }
+      .compactMap {
+        ActivityItem(
+          event: $0,
+          targetPublicKey: sub.scope.publicKey,
+          profileEventIDs: profileEventIDs
+        )
+      }
       .filter { sub.scope.matches($0) }
 
     let followItems = sub.receivedFollowItems.filter { sub.scope.matches($0) }
 
     let zapItems = sub.validatedZapReceipts
-      .map { ActivityItem(zapReceipt: $0) }
+      .map { ActivityItem(zapReceipt: $0, profileEventIDs: profileEventIDs) }
       .filter { sub.scope.matches($0) }
 
     let items = ActivityItem.coalescingFollowRelationships(
@@ -2644,13 +2669,26 @@ final class NostrRelay: NSObject, @unchecked Sendable {
   }
 
   private func validateZapReceiptEvent(_ event: Event) {
-    guard event.kind == .custom(9735),
-      !hasStoredZapReceipt(eventID: event.id),
-      let encodedReceipt = try? JSONEncoder().encode(event)
-    else {
-      return
+    guard event.kind == .custom(9735) else { return }
+    let container = modelContainer
+    // Relays send the same receipts again and again, so what is already
+    // stored is looked up away from the main thread.
+    Task { @MainActor [weak self] in
+      let (stored, encodedReceipt) = await Task.detached(priority: .utility) {
+        let stored = Self.storedZapReceipt(eventID: event.id, in: container)
+        return (stored, stored == nil ? try? JSONEncoder().encode(event) : nil)
+      }.value
+      guard let self else { return }
+      if let stored {
+        self.resolveActivityPageZapValidation(id: event.id, outcome: .accepted(stored))
+      } else if let encodedReceipt {
+        self.validateNewZapReceipt(event, encodedReceipt: encodedReceipt)
+      }
     }
+  }
 
+  @MainActor
+  private func validateNewZapReceipt(_ event: Event, encodedReceipt: Data) {
     if let pendingReceipt = pendingZapReceiptValidation[event.id] {
       validatePendingZapReceipt(id: event.id, encodedReceipt: pendingReceipt)
       return
@@ -2731,11 +2769,9 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     }
   }
 
-  private func hasStoredZapReceipt(eventID: String) -> Bool {
-    storedZapReceipt(eventID: eventID) != nil
-  }
-
-  private func storedZapReceipt(eventID: String) -> ValidatedZapReceipt? {
+  private static func storedZapReceipt(
+    eventID: String, in modelContainer: ModelContainer
+  ) -> ValidatedZapReceipt? {
     let context = ModelContext(modelContainer)
     let targetEventID = eventID
     var descriptor = FetchDescriptor<RZapReceipt>(
@@ -3229,7 +3265,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
             let pageIndex = activityPageSubs.firstIndex(where: { $0.subscription.id == id }),
             activityPageSubs[pageIndex].scope.includesZaps
           {
-            if let storedReceipt = storedZapReceipt(eventID: event.id) {
+            if let storedReceipt = Self.storedZapReceipt(eventID: event.id, in: modelContainer) {
               if !activityPageSubs[pageIndex].validatedZapReceipts.contains(where: {
                 $0.eventID == storedReceipt.eventID
               }) {

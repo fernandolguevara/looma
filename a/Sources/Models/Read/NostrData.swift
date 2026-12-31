@@ -2117,6 +2117,38 @@ class NostrData: ObservableObject {
     }
   }
 
+  /// Reads the likes and zaps `publicKey` gave, from this device and the
+  /// key's own relays.
+  @MainActor
+  func givenActivityReader(
+    publicKey: String, kinds: Set<ActivityKind> = GivenActivityReader.kinds,
+    zapDirection: ActivityDirection = .given
+  ) -> GivenActivityReader {
+    let validator = zapReceiptValidator
+    return GivenActivityReader(
+      publicKey: publicKey,
+      modelContainer: modelContainer,
+      kinds: kinds,
+      zapDirection: zapDirection,
+      hydrateProfiles: { [weak self] publicKeys in
+        guard let self else { return }
+        let missing = ProfileMetadataHydrator.publicKeysMissingDisplayMetadata(
+          publicKeys, modelContainer: self.modelContainer
+        )
+        guard !missing.isEmpty else { return }
+        await ProfileMetadataHydrator.shared.hydrate(publicKeys: missing, nostrData: self)
+      },
+      validate: { await validator.validate(encodedReceipt: $0) }
+    )
+  }
+
+  /// The relays that hold what `publicKey` gave, or none while offline.
+  @MainActor
+  func givenActivityRelays(publicKey: String) -> [URL] {
+    guard isNetworkEnabled else { return [] }
+    return storedRelays.activeRelayAddresses(for: publicKey).compactMap(URL.init(string:))
+  }
+
   /// The relays select Home's live events by the scope's authors or terms;
   /// the admission keeps only what the scope shows, so the new-posts counter
   /// counts the same posts the latest page will bring.

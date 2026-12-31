@@ -14,6 +14,9 @@ struct ValidatedZapReceipt: Hashable, Sendable {
   let comment: String
   let isAnonymous: Bool
   let createdAt: Date
+  /// The `a` tag of a zap on an addressable event, such as an article or a
+  /// live stream, which may name no event id.
+  var targetAddress: String? = nil
 }
 
 extension ValidatedZapReceipt {
@@ -27,6 +30,7 @@ extension ValidatedZapReceipt {
     comment = storedReceipt.comment
     isAnonymous = storedReceipt.isAnonymous
     createdAt = storedReceipt.createdAt
+    targetAddress = storedReceipt.targetAddress.isEmpty ? nil : storedReceipt.targetAddress
   }
 }
 
@@ -47,6 +51,7 @@ final class RZapReceipt {
   var comment: String
   var isAnonymous: Bool
   var createdAt: Date
+  var targetAddress: String = ""
 
   init(_ receipt: ValidatedZapReceipt) {
     eventId = receipt.eventID
@@ -58,6 +63,37 @@ final class RZapReceipt {
     comment = receipt.comment
     isAnonymous = receipt.isAnonymous
     createdAt = receipt.createdAt
+    targetAddress = receipt.targetAddress ?? ""
+  }
+}
+
+extension RZapReceipt {
+  /// The stored receipts Activity picks from, newest first: the ones paid to
+  /// `publicKey`, plus the newest of any recipient, which can include a zap on
+  /// one of the key's notes that was split with someone else. The key's own
+  /// receipts are read apart so zaps on other people's posts cannot fill the
+  /// limit and hide them.
+  static func activityCandidates(
+    for publicKey: String,
+    through cutoff: Date,
+    limit: Int,
+    in context: ModelContext
+  ) -> [RZapReceipt] {
+    var received = FetchDescriptor<RZapReceipt>(
+      predicate: #Predicate { $0.targetPublicKey == publicKey && $0.createdAt <= cutoff },
+      sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
+    )
+    received.fetchLimit = limit
+    var recent = FetchDescriptor<RZapReceipt>(
+      predicate: #Predicate { $0.createdAt <= cutoff },
+      sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
+    )
+    recent.fetchLimit = limit
+
+    var seenIDs = Set<String>()
+    return (((try? context.fetch(received)) ?? []) + ((try? context.fetch(recent)) ?? []))
+      .filter { seenIDs.insert($0.eventId).inserted }
+      .sorted { $0.createdAt > $1.createdAt }
   }
 }
 
@@ -149,8 +185,7 @@ enum Bolt11Amount {
   private static let networkPrefixes = ["lnbcrt", "lnbc", "lntb"]
 
   static func millisatoshis(from invoice: String) -> Int64? {
-    guard let payload = try? Bech32Codec.decode(invoice) else { return nil }
-    let prefix = payload.humanReadablePart.lowercased()
+    guard let prefix = try? Bech32Codec.humanReadablePart(of: invoice) else { return nil }
     guard let networkPrefix = networkPrefixes.first(where: prefix.hasPrefix) else {
       return nil
     }
@@ -282,6 +317,7 @@ struct ZapReceiptContents: Hashable, Sendable {
   let comment: String
   let isAnonymous: Bool
   let createdAt: Date
+  let targetAddress: String?
 }
 
 /// NIP-57 validation of a receipt, kept apart from reading it.
@@ -378,7 +414,8 @@ enum ZapReceiptParser {
       amountMillisatoshis: invoiceAmount,
       comment: comment,
       isAnonymous: isAnonymous,
-      createdAt: Date(timeIntervalSince1970: Double(receipt.createdAt.timestamp))
+      createdAt: Date(timeIntervalSince1970: Double(receipt.createdAt.timestamp)),
+      targetAddress: tagValue("a", in: request)
     )
   }
 
@@ -403,7 +440,8 @@ enum ZapReceiptParser {
       amountMillisatoshis: contents.amountMillisatoshis,
       comment: contents.comment,
       isAnonymous: contents.isAnonymous,
-      createdAt: contents.createdAt
+      createdAt: contents.createdAt,
+      targetAddress: contents.targetAddress
     )
   }
 
@@ -447,6 +485,9 @@ actor ZapReceiptValidator {
   private let session: URLSession
   private let sessionDelegate: LNURLSessionDelegate
   private var providerCache: [URL: CachedProvider] = [:]
+  /// A page of receipts paid to one person asks for one provider: they share
+  /// a single request.
+  private var providerLookups: [URL: Task<String?, Never>] = [:]
   private static let maxCachedProviders = 256
 
   init(modelContainer: ModelContainer) {
@@ -505,7 +546,15 @@ actor ZapReceiptValidator {
     if let cached = providerCache[endpointURL], cached.expiresAt > Date() {
       return cached.publicKey
     }
+    if let lookup = providerLookups[endpointURL] { return await lookup.value }
 
+    let lookup = Task { await fetchProviderPublicKey(from: endpointURL) }
+    providerLookups[endpointURL] = lookup
+    defer { providerLookups[endpointURL] = nil }
+    return await lookup.value
+  }
+
+  private func fetchProviderPublicKey(from endpointURL: URL) async -> String? {
     do {
       let (data, response) = try await session.data(from: endpointURL)
       guard let httpResponse = response as? HTTPURLResponse,

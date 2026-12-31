@@ -18,7 +18,8 @@ struct ProfileArticleRow: Identifiable, Equatable {
   }
 }
 
-struct ProfileArticlesScope: Hashable {
+/// What a section with its own history (Articles, Likes, Zaps) reads for.
+struct ProfileSectionScope: Hashable {
   let author: String
   let activeRelays: [URL]
   let allowsExternalRelayReads: Bool
@@ -74,7 +75,7 @@ final class ProfileArticlesController: ObservableObject {
   private let query: Query
   private var author: String?
   private var dataEpoch: Int?
-  private var scope: ProfileArticlesScope?
+  private var scope: ProfileSectionScope?
   private var sources: [URL: ProfileArticleRelayCursor] = [:]
   private var retryRelays: Set<URL> = []
   private var visibleLimit = 24
@@ -95,7 +96,7 @@ final class ProfileArticlesController: ObservableObject {
     self.query = query
   }
 
-  func load(_ scope: ProfileArticlesScope, modelContainer: ModelContainer, refresh: Bool = false) async {
+  func load(_ scope: ProfileSectionScope, modelContainer: ModelContainer, refresh: Bool = false) async {
     let author = scope.author.lowercased()
     if self.author != author || dataEpoch != scope.dataEpoch {
       rows = []

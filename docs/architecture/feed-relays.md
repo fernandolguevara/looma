@@ -92,6 +92,25 @@ control their own copies.
   sources keep their cursor until a new request. Editions are selected by address
   in the store after the relay round. The screen keeps its article rows when
   the activity tab changes.
+- Likes and Zaps show what the profile's owner gave, each with its own list and
+  position, so likes never push zaps out of reach. They start only on their
+  tab and use the relays Articles would. Their reader is the one behind
+  Activity's Given list. A page asks every relay again below the oldest event
+  read, and includes that whole second. When no relay answered and nothing was
+  found, the section offers a retry instead of saying it is empty. The post
+  itself loads in its row, laid out as a repost with the legend of who acted
+  above it, under the event reference rules below.
+- Zaps lists what the owner received or sent, as its two total cards select.
+  Each way has its own list and position. The totals add up the verified
+  receipts on the device while a separate read walks back through the history,
+  up to 25 pages of 80 received and 5 of 80 sent. Until that read reaches the
+  end the amounts are marked as a lower bound. It runs only on the tab. Opening
+  the profile again while the app runs reads what is new and then goes on from
+  where the last read stopped; a refresh starts over. Receipts are checked away
+  from the main thread, and those already stored are not checked again. When
+  the recipient's Lightning provider is unknown, no received zap can be
+  verified: the list and the count stop at that page and say so. Unverified
+  zaps are never listed or added up.
 
 ## Relay connections
 
@@ -126,6 +145,9 @@ control their own copies.
   original replaces the row in place and never creates a second feed item
   (`NostrData.announceResolvedRepost`). The transition refreshes the row's
   supplementary profiles and engagement even when its row ID stays the same.
+- Rows read those supplements at once when they appear. Changes stored later are
+  read away from the main thread, one read at a time for all rows, and changes
+  that arrive during a read share the next one.
 - Every relay socket is opened by `RelayTransport`: the long-lived feed
   connection, one-shot queries, publishing and messages. It is the only code
   that creates WebSocket tasks, all on one `URLSession`. Each caller still
@@ -277,9 +299,18 @@ control their own copies.
   or shown.
 - A kind `3` timestamps a complete contact-list version. Follow relationships
   appear under Followers in the profile. Activity requests likes, zaps, replies
-  and mentions, and foreground banners accept those same kinds. Existing
-  follow observations remain in the local schema for profile ranking and
-  retention.
+  and mentions, and foreground banners accept those same kinds. A like or zap on
+  the key's profile is named as such and opens the person who sent it, not a
+  post. A reaction is on the profile when its `k` tag is `0` or, without a `k`,
+  its `a` tag is a kind `0` address; a zap is when it names no event and no
+  other address. Either is too when its `e` tag names the stored kind `0`.
+  Activity's Given list is what the key itself liked and zapped. It never
+  reaches the other filters, banners or the live subscription. Each page merges
+  the device with every active relay of the key (`authors` for kind `7`, `#P`
+  for kind `9735`), and a sent zap is listed only after its receipt passes the
+  same validation as a received one.
+  Existing follow observations remain in the local schema for profile ranking
+  and retention.
 - A latest refresh shows eligible new rows already on the device first. Storage
   batches add verified rows to the active scope while requests are still running.
   The pull indicator ends when the first new rows are shown or the configured
