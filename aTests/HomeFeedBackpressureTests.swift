@@ -2231,7 +2231,7 @@ final class HomeFeedBackpressureTests: XCTestCase {
     XCTAssertFalse(notifications.matches(item))
     XCTAssertTrue(relationships.matches(item))
 
-    XCTAssertEqual(ActivityNotificationFilter.allCases, [.all, .reactions, .zaps, .conversations])
+    XCTAssertEqual(ActivityNotificationFilter.allCases, [.all, .reactions, .zaps, .conversations, .given])
     for filter in ActivityNotificationFilter.allCases {
       let scope = ActivityScope(publicKey: key, kinds: filter.activityKinds)
       XCTAssertFalse(scope.matches(item))

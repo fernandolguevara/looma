@@ -31,7 +31,9 @@ struct NotificationsView: View {
       guard let activePublicKey else { return }
       activityController.configure(modelContainer: nostrData.modelContainer, nostrData: nostrData)
       activityController.setScope(
-        ActivityScope(publicKey: activePublicKey, kinds: filter.activityKinds)
+        ActivityScope(
+          publicKey: activePublicKey, kinds: filter.activityKinds, direction: filter.direction
+        )
       )
       activityController.bootstrap()
       activityController.fetchLatest(force: false)
@@ -50,7 +52,7 @@ struct NotificationsView: View {
 
   private var visibleActivityItems: [ActivityItem] {
     activityController.visibleItems.filter {
-      !contentSafety.isBlocked($0.actorPublicKey)
+      !contentSafety.isBlocked($0.personPublicKey)
     }
   }
 
@@ -82,7 +84,7 @@ struct NotificationsView: View {
               NavigationLink(value: navigationRoute(for: item)) {
                 ActivityNotificationRow(
                   item: item,
-                  actorProfile: activityController.profile(for: item.actorPublicKey)
+                  personProfile: activityController.profile(for: item.personPublicKey)
                 )
               }
             }
@@ -155,10 +157,13 @@ private final class ActivityController: ObservableObject {
   private var olderCursor: ActivityCursor?
   private var generation = 0
   private var emptyRelayPageAttempts = 0
+  private var lastGivenFetch: Date?
+  private var latestGivenTask: Task<Void, Never>?
 
   private let pageSize = 25
   private let relayFetchPageSize = 80
   private let maxEmptyRelayPageAttempts = 2
+  private let givenFetchCooldown: TimeInterval = 15
 
   var canLoadOlder: Bool {
     scope != nil && !hasReachedOlderEnd
@@ -202,6 +207,10 @@ private final class ActivityController: ObservableObject {
 
   func fetchLatest(force: Bool) {
     guard let scope else { return }
+    if scope.direction == .given {
+      refreshGiven(force: force)
+      return
+    }
 
     nostrData?.fetchActivity(forPublicKey: scope.publicKey, force: force)
   }
@@ -213,10 +222,75 @@ private final class ActivityController: ObservableObject {
   func refresh() async {
     reset()
     fetchLatest(force: true)
+    await latestGivenTask?.value
+  }
+
+  /// Brings the loaded part of the given list up to date: new likes and zaps
+  /// appear and withdrawn likes go. Older ones come through `loadOlder`.
+  private func refreshGiven(force: Bool) {
+    guard let nostrData, let scope, let oldest = visibleItems.last?.createdAtTimestamp else { return }
+    let reader = nostrData.givenActivityReader(publicKey: scope.publicKey)
+
+    let withdrawn = reader.withdrawnItemIDs(among: visibleItems)
+    if !withdrawn.isEmpty {
+      visibleItems.removeAll { withdrawn.contains($0.id) }
+      visibleIDs.subtract(withdrawn)
+    }
+    prepend(
+      reader.cachedItems(through: nil, limit: pageSize).filter { $0.createdAtTimestamp >= oldest }
+    )
+
+    if !force, let lastGivenFetch, Date().timeIntervalSince(lastGivenFetch) < givenFetchCooldown {
+      return
+    }
+    lastGivenFetch = Date()
+    let requestedGeneration = generation
+    latestGivenTask?.cancel()
+    latestGivenTask = Task {
+      let page = await reader.page(
+        through: nil, limit: pageSize,
+        relays: nostrData.givenActivityRelays(publicKey: scope.publicKey)
+      )
+      guard !Task.isCancelled, requestedGeneration == generation else { return }
+      prepend(page.items.filter { $0.createdAtTimestamp >= oldest })
+    }
+  }
+
+  /// Given items are not all on the device, so every page asks the relays too.
+  private func loadOlderGiven(scope: ActivityScope) {
+    guard let nostrData else {
+      hasReachedOlderEnd = true
+      return
+    }
+    isLoadingOlder = true
+    let reader = nostrData.givenActivityReader(publicKey: scope.publicKey)
+    let requestedGeneration = generation
+    var cursor = olderCursor
+    Task {
+      while true {
+        let page = await reader.page(
+          through: cursor?.until, limit: pageSize,
+          relays: nostrData.givenActivityRelays(publicKey: scope.publicKey)
+        )
+        guard requestedGeneration == generation else { return }
+        let appendedCount = append(page.items)
+        cursor = page.cursor
+        // Not the last row's time: later events may have failed validation.
+        olderCursor = page.cursor
+        guard appendedCount > 0 || page.exhausted else { continue }
+        hasReachedOlderEnd = page.exhausted
+        isLoadingOlder = false
+        return
+      }
+    }
   }
 
   func loadOlder() {
     guard !isLoadingOlder, canLoadOlder, let scope else { return }
+    if scope.direction == .given {
+      loadOlderGiven(scope: scope)
+      return
+    }
 
     isLoadingOlder = true
 
@@ -260,6 +334,9 @@ private final class ActivityController: ObservableObject {
 
   private func reset() {
     generation += 1
+    latestGivenTask?.cancel()
+    latestGivenTask = nil
+    lastGivenFetch = nil
     visibleItems.removeAll()
     profilesByPublicKey.removeAll()
     visibleIDs.removeAll()
@@ -361,7 +438,7 @@ private final class ActivityController: ObservableObject {
     }
 
     profilesByPublicKey = UserProfileSnapshotRepository.fetch(
-      publicKeys: Set(visibleItems.map(\.actorPublicKey)),
+      publicKeys: Set(visibleItems.map(\.personPublicKey)),
       modelContainer: modelContainer
     )
   }
@@ -377,6 +454,10 @@ private final class ActivityController: ObservableObject {
     limit: Int
   ) -> [ActivityItem] {
     guard let modelContainer, let scope else { return [] }
+    if scope.direction == .given {
+      return nostrData?.givenActivityReader(publicKey: scope.publicKey)
+        .cachedItems(through: date.map { Int64($0.timeIntervalSince1970) }, limit: limit) ?? []
+    }
 
     let context = ModelContext(modelContainer)
     let cutoff = date ?? Date()
@@ -494,6 +575,7 @@ enum ActivityNotificationFilter: String, CaseIterable, Identifiable {
   case reactions
   case zaps
   case conversations
+  case given
 
   var id: String { rawValue }
 
@@ -503,7 +585,12 @@ enum ActivityNotificationFilter: String, CaseIterable, Identifiable {
     case .reactions: return "Likes"
     case .zaps: return "Zaps"
     case .conversations: return "Replies"
+    case .given: return "Given"
     }
+  }
+
+  var direction: ActivityDirection {
+    self == .given ? .given : .received
   }
 
   var activityKinds: Set<ActivityKind> {
@@ -512,6 +599,7 @@ enum ActivityNotificationFilter: String, CaseIterable, Identifiable {
     case .reactions: return [.reaction]
     case .zaps: return [.zap]
     case .conversations: return [.reply, .mention]
+    case .given: return GivenActivityReader.kinds
     }
   }
 }
@@ -568,6 +656,7 @@ private struct ActivityEmptyState: View {
     case .reactions: return "heart"
     case .zaps: return "bolt"
     case .conversations: return "bubble.left.and.bubble.right"
+    case .given: return "heart"
     }
   }
 
@@ -577,6 +666,7 @@ private struct ActivityEmptyState: View {
     case .reactions: return "No Likes"
     case .zaps: return "No Zaps"
     case .conversations: return "No Replies to You"
+    case .given: return "Nothing Given Yet"
     }
   }
 
@@ -590,6 +680,8 @@ private struct ActivityEmptyState: View {
       return "Zaps on your posts and profile will appear here."
     case .conversations:
       return "Replies to you and mentions of the active key will appear here. Your own replies live on your profile."
+    case .given:
+      return "Posts and profiles you like or zap will appear here."
     }
   }
 }
@@ -642,14 +734,14 @@ private struct ActivityNotificationSkeletonRow: View {
 
 private struct ActivityNotificationRow: View {
   let item: ActivityItem
-  let actorProfile: UserProfileSnapshot?
+  let personProfile: UserProfileSnapshot?
 
   @Environment(\.modelContext) private var modelContext
 
   var body: some View {
     HStack(alignment: .top, spacing: 12) {
       ZStack(alignment: .bottomTrailing) {
-        AvatarView(publicKey: item.actorPublicKey, url: avatarURL, size: 48)
+        AvatarView(publicKey: item.personPublicKey, url: avatarURL, size: 48)
 
         Image(systemName: badgeImage)
           .font(.system(size: 10, weight: .bold))
@@ -711,7 +803,7 @@ private struct ActivityNotificationRow: View {
   }
 
   private var displayName: String {
-    if let name = actorProfile?.name, name.isValidName() {
+    if let name = personProfile?.name, name.isValidName() {
       return name
     }
 
@@ -719,11 +811,11 @@ private struct ActivityNotificationRow: View {
       return item.actorName
     }
 
-    return (bech32_pubkey(item.actorPublicKey) ?? item.actorPublicKey).accordionString(index: 10)
+    return (bech32_pubkey(item.personPublicKey) ?? item.personPublicKey).accordionString(index: 10)
   }
 
   private var avatarURL: URL? {
-    if let avatarURL = actorProfile?.avatarURL {
+    if let avatarURL = personProfile?.avatarURL {
       return avatarURL
     }
 

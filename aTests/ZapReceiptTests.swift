@@ -1,4 +1,5 @@
 import Foundation
+import GRDB
 import NostrKit
 import SwiftData
 import XCTest
@@ -266,6 +267,98 @@ final class ZapReceiptTests: XCTestCase {
     let candidates = RZapReceipt.activityCandidates(
       for: owner, through: Date(timeIntervalSince1970: 100), limit: 3, in: context)
     XCTAssertEqual(candidates.map(\.eventId), ["other-4", "other-3", "other-2", "mine"])
+  }
+
+  @MainActor
+  func testGivenActivityMergesRelaysAndTheDeviceAndSkipsUnpaidZaps() async throws {
+    let me = try publicKey(for: senderPrivateKey)
+    let target = try publicKey(for: targetPrivateKey)
+    let provider = try publicKey(for: providerPrivateKey)
+    let store = try NostrEventStore(writer: DatabaseQueue())
+    let container = try ModelContainer(
+      for: RZapReceipt.self, configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+    func like(_ key: String, _ content: String = "+", kind: String = "1", at time: Int) throws -> Event {
+      try NostrEventFactory.signedEvent(
+        privateKeyHex: key, kind: .custom(7),
+        tags: [
+          EventTag(id: "e", otherInformation: targetEventID),
+          EventTag(id: "p", otherInformation: target), EventTag(id: "k", otherInformation: kind),
+        ],
+        content: content, createdAt: Timestamp(timestamp: time))
+    }
+    let base = 1_700_000_000
+    let stored = try like(senderPrivateKey, at: base + 30)
+    let onProfile = try like(senderPrivateKey, "🤙", kind: "0", at: base + 20)
+    let withdrawn = try like(senderPrivateKey, at: base + 10)
+    let foreign = try like(otherProviderPrivateKey, at: base + 5)
+    let zap = try makeReceipt(requestedAmount: "1000", invoicePrefix: "lnbc10n")
+    let deletion = try NostrEventFactory.signedEvent(
+      privateKeyHex: senderPrivateKey, kind: .custom(5),
+      tags: [EventTag(id: "e", otherInformation: withdrawn.id)], content: "",
+      createdAt: Timestamp(timestamp: base + 40))
+    try await store.insert([stored, deletion])
+
+    let relays = try (0..<12).map { try XCTUnwrap(URL(string: "wss://relay\($0).example")) }
+    var isPaid = false
+    var reader = GivenActivityReader(publicKey: me, modelContainer: container, store: store)
+    reader.fetchPage = { _, relay in
+      // Each part is on one relay only, the last beyond the concurrency limit.
+      let events = relay == relays[0] ? [onProfile, withdrawn, foreign] : relay == relays[11] ? [zap] : []
+      return NostrOneShotResult(outcome: .answered, events: events)
+    }
+    reader.validate = { encoded in
+      guard isPaid, let event = try? JSONDecoder().decode(Event.self, from: encoded),
+        let receipt = ZapReceiptParser.validatedReceipt(from: event, authorizedProviderPublicKey: provider)
+      else { return .deferred }
+      return .accepted(receipt)
+    }
+
+    XCTAssertEqual(
+      reader.cachedItems(through: nil, limit: 25).map(\.id), ["given-reaction:\(stored.id)"])
+
+    let unpaid = await reader.page(through: nil, limit: 25, relays: relays)
+    XCTAssertEqual(unpaid.items.map(\.context), ["You liked their post", "You reacted to their profile"])
+    XCTAssertEqual(unpaid.cursor, ActivityCursor(until: Int64(base)), "It passes the receipt not shown")
+    XCTAssertFalse(unpaid.exhausted)
+
+    isPaid = true
+    let paid = await reader.page(through: nil, limit: 25, relays: relays)
+    XCTAssertEqual(paid.items.last?.context, "You zapped their post")
+    XCTAssertEqual(paid.items.count, 3)
+    XCTAssertTrue(paid.items.allSatisfy { $0.personPublicKey == target })
+    XCTAssertEqual(paid.items[1].route, .profile(publicKey: target))
+    XCTAssertEqual(try ModelContext(container).fetchCount(FetchDescriptor<RZapReceipt>()), 1)
+
+    let first = await reader.page(through: nil, limit: 1, relays: relays)
+    let second = await reader.page(through: first.cursor?.until, limit: 1, relays: relays)
+    XCTAssertEqual((first.items + second.items).map(\.id), Array(paid.items.prefix(2)).map(\.id))
+    let end = await reader.page(through: 1, limit: 25, relays: relays)
+    XCTAssertTrue(end.exhausted)
+
+    XCTAssertEqual(
+      reader.withdrawnItemIDs(among: [
+        ActivityItem(givenReaction: try XCTUnwrap(NostrReaction(event: withdrawn)))
+      ]), ["given-reaction:\(withdrawn.id)"])
+  }
+
+  func testGivenItemsStayOutOfReceivedActivity() throws {
+    let me = String(repeating: "b", count: 64)
+    let given = ActivityItem(givenZap: validated(id: "1", target: me))
+    XCTAssertEqual(given.context, "You zapped your profile")
+    for filter in ActivityNotificationFilter.allCases {
+      let scope = ActivityScope(publicKey: me, kinds: filter.activityKinds, direction: filter.direction)
+      XCTAssertEqual(scope.matches(given), filter == .given)
+      XCTAssertFalse(
+        filter == .given && scope.matches(ActivityItem(zapReceipt: validated(id: "2", target: me))))
+    }
+
+    let filters = try XCTUnwrap(GivenActivityReader.filtersJSON(publicKey: me, until: 9, limit: 5))
+    let parsed = try XCTUnwrap(
+      JSONSerialization.jsonObject(with: Data("[\(filters)]".utf8)) as? [[String: Any]])
+    XCTAssertEqual(parsed.map { $0["kinds"] as? [Int] }, [[7], [9735]])
+    XCTAssertEqual(parsed[0]["authors"] as? [String], [me])
+    XCTAssertEqual(parsed[1]["#P"] as? [String], [me])
+    XCTAssertEqual(parsed.map { $0["until"] as? Int }, [9, 9])
   }
 
   private func makeReceipt(

@@ -281,6 +281,11 @@ control their own copies.
   post. A reaction is on the profile when its `k` tag is `0` or, without a `k`,
   its `a` tag is a kind `0` address; a zap is when it names no event and no
   other address. Either is too when its `e` tag names the stored kind `0`.
+  Activity's Given list is what the key itself liked and zapped. It never
+  reaches the other filters, banners or the live subscription. Each page merges
+  the device with every active relay of the key (`authors` for kind `7`, `#P`
+  for kind `9735`), and a sent zap is listed only after its receipt passes the
+  same validation as a received one.
   Existing follow observations remain in the local schema for profile ranking
   and retention.
 - A latest refresh shows eligible new rows already on the device first. Storage

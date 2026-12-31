@@ -168,9 +168,16 @@ enum ActivityRoute: Hashable, Sendable {
   case event(reference: NostrEventReference)
 }
 
+/// Whether activity is what others did to the key or what the key did.
+enum ActivityDirection: Hashable, Sendable {
+  case received
+  case given
+}
+
 struct ActivityScope: Hashable, Sendable {
   let publicKey: String
   let kinds: Set<ActivityKind>
+  var direction: ActivityDirection = .received
 
   var includesReactions: Bool {
     kinds.contains(.reaction)
@@ -201,7 +208,8 @@ struct ActivityScope: Hashable, Sendable {
   }
 
   func matches(_ item: ActivityItem, ownEventIDs: Set<String> = []) -> Bool {
-    guard includes(item.kind) else { return false }
+    guard includes(item.kind), item.direction == direction else { return false }
+    if direction == .given { return item.actorPublicKey == publicKey }
 
     switch item.kind {
     case .reaction:
@@ -253,6 +261,12 @@ struct ActivityItem: Identifiable, Hashable, Sendable {
   let relatedEventID: String?
   let relatedEventKind: Int?
   let route: ActivityRoute
+  var direction: ActivityDirection = .received
+
+  /// Whom the row is about: who acted, or whom the key acted on.
+  var personPublicKey: String {
+    direction == .given && !targetPublicKey.isEmpty ? targetPublicKey : actorPublicKey
+  }
 
   /// Whether `createdAt` says when this happened. A follow is read from the
   /// follower's contact list (kind 3), whose time is when they last published
@@ -308,7 +322,8 @@ struct ActivityItem: Identifiable, Hashable, Sendable {
     relatedEventID: String?,
     relatedEventKind: Int?,
     route: ActivityRoute,
-    actorNameOverride: String? = nil
+    actorNameOverride: String? = nil,
+    direction: ActivityDirection = .received
   ) {
     self.id = id
     self.kind = kind
@@ -322,6 +337,7 @@ struct ActivityItem: Identifiable, Hashable, Sendable {
     self.relatedEventID = relatedEventID
     self.relatedEventKind = relatedEventKind
     self.route = route
+    self.direction = direction
   }
 
   /// `profileEventIDs` are the known profile events (kind 0) of the target. A
@@ -350,6 +366,63 @@ struct ActivityItem: Identifiable, Hashable, Sendable {
         ? .profile(publicKey: reaction.reactorPublicKey)
         : .event(reference: NostrEventReference(id: reaction.reactedEventId))
     )
+  }
+
+  /// A like or reaction the key itself gave.
+  init(givenReaction reaction: NostrReaction, profileEventIDs: Set<String> = []) {
+    let isOnProfile = reaction.targetsProfile || profileEventIDs.contains(reaction.reactedEventId)
+    let verb = reaction.isLike ? "liked" : "reacted to"
+    let owner = Self.possessive(for: reaction.targetPublicKey, actor: reaction.reactorPublicKey)
+    self.init(
+      id: "given-reaction:\(reaction.eventId)",
+      kind: .reaction,
+      actorPublicKey: reaction.reactorPublicKey,
+      targetPublicKey: reaction.targetPublicKey,
+      actorProfile: nil,
+      createdAt: reaction.createdAt,
+      context: "You \(verb) \(owner) \(isOnProfile ? "profile" : "post")",
+      detail: reaction.isLike ? nil : reaction.content,
+      relatedEventID: reaction.reactedEventId,
+      relatedEventKind: isOnProfile ? 0 : nil,
+      route: isOnProfile && !reaction.targetPublicKey.isEmpty
+        ? .profile(publicKey: reaction.targetPublicKey)
+        : .event(reference: NostrEventReference(id: reaction.reactedEventId)),
+      direction: .given
+    )
+  }
+
+  /// A zap the key itself sent.
+  init(givenZap receipt: ValidatedZapReceipt, profileEventIDs: Set<String> = []) {
+    let received = ActivityItem(zapReceipt: receipt, profileEventIDs: profileEventIDs)
+    let owner = Self.possessive(for: receipt.targetPublicKey, actor: receipt.senderPublicKey)
+    let context: String
+    if received.relatedEventID != nil {
+      context = "You zapped \(owner) post"
+    } else if receipt.targetAddress.map({ !$0.hasPrefix("0:") }) ?? false {
+      context = "You zapped them"
+    } else {
+      context = "You zapped \(owner) profile"
+    }
+    self.init(
+      id: "given-zap:\(receipt.eventID)",
+      kind: .zap,
+      actorPublicKey: receipt.senderPublicKey,
+      targetPublicKey: receipt.targetPublicKey,
+      actorProfile: nil,
+      createdAt: receipt.createdAt,
+      context: context,
+      detail: received.detail,
+      relatedEventID: received.relatedEventID,
+      relatedEventKind: received.relatedEventKind,
+      route: received.relatedEventID == nil
+        ? .profile(publicKey: receipt.targetPublicKey) : received.route,
+      direction: .given
+    )
+  }
+
+  private static func possessive(for target: String, actor: String) -> String {
+    if target.isEmpty { return "a" }
+    return target == actor ? "your" : "their"
   }
 
   init(
@@ -568,6 +641,252 @@ struct ActivityItem: Identifiable, Hashable, Sendable {
         .filter { !$0.isEmpty }
     )
     return directlyTaggedPublicKeys == [targetPublicKey] ? .reply : nil
+  }
+}
+
+/// The likes, reactions and zaps a key gave, newest first. They are not
+/// notifications: nothing here reaches banners or the live subscription.
+///
+/// A reaction is signed by the key. A zap receipt is signed by the recipient's
+/// Lightning provider, so relays find it by its `P` tag (NIP-57) and it counts
+/// only once validated, like a received one.
+@MainActor
+struct GivenActivityReader {
+  typealias FetchPage = @Sendable (String, URL) async -> NostrOneShotResult
+
+  nonisolated static let kinds: Set<ActivityKind> = [.reaction, .zap]
+  /// How many relays are asked at once. Every relay is asked.
+  nonisolated private static let maximumConcurrentRelays = 8
+  nonisolated private static let relayPageSize = 80
+
+  private enum Candidate {
+    case reaction(NostrReaction)
+    case stored(ValidatedZapReceipt)
+    case unverified(ZapReceiptContents, Data)
+
+    var eventID: String {
+      switch self {
+      case .reaction(let reaction): return reaction.eventId
+      case .stored(let receipt): return receipt.eventID
+      case .unverified(let contents, _): return contents.eventID
+      }
+    }
+
+    var timestamp: Int64 {
+      let date: Date
+      switch self {
+      case .reaction(let reaction): date = reaction.createdAt
+      case .stored(let receipt): date = receipt.createdAt
+      case .unverified(let contents, _): date = contents.createdAt
+      }
+      return Int64(date.timeIntervalSince1970)
+    }
+
+    var targetPublicKey: String {
+      switch self {
+      case .reaction(let reaction): return reaction.targetPublicKey
+      case .stored(let receipt): return receipt.targetPublicKey
+      case .unverified(let contents, _): return contents.targetPublicKey
+      }
+    }
+  }
+
+  let publicKey: String
+  let modelContainer: ModelContainer
+  var store: NostrEventStore = .shared
+  /// Loads the profiles a receipt's provider is looked up through.
+  var hydrateProfiles: ([String]) async -> Void = { _ in }
+  var validate: (Data) async -> ZapReceiptValidationOutcome = { _ in .deferred }
+  var fetchPage: FetchPage = { filters, relay in
+    await NostrOneShotQuery.events(
+      matchingFilterJSON: filters, from: relay, timeout: EmbeddedEventLookup.requestTimeout
+    )
+  }
+
+  /// The two filters of one request, comma separated as in a `REQ`.
+  nonisolated static func filtersJSON(publicKey: String, until: Int64?, limit: Int) -> String? {
+    var reactions: [String: Any] = ["kinds": [7], "authors": [publicKey], "limit": limit]
+    var receipts: [String: Any] = [
+      "kinds": [ZapReceiptParser.kind], "#P": [publicKey], "limit": limit,
+    ]
+    if let until {
+      reactions["until"] = until
+      receipts["until"] = until
+    }
+    let filters = [reactions, receipts].compactMap { filter in
+      (try? JSONSerialization.data(withJSONObject: filter, options: [.sortedKeys]))
+        .flatMap { String(data: $0, encoding: .utf8) }
+    }
+    return filters.count == 2 ? filters.joined(separator: ",") : nil
+  }
+
+  /// What the device already holds.
+  func cachedItems(through until: Int64?, limit: Int) -> [ActivityItem] {
+    let candidates = Array(storedCandidates(through: until, limit: limit).prefix(limit))
+    return items(for: candidates, validated: [:])
+  }
+
+  /// One page merged from the device and every relay. The cursor follows the
+  /// oldest event considered, shown or not, so a receipt that fails validation
+  /// never holds the list in place.
+  func page(
+    through until: Int64?,
+    limit: Int,
+    relays: [URL]
+  ) async -> ActivityPage<ActivityItem> {
+    let events = await relayEvents(through: until, relays: relays)
+    let deletedAuthors = store.deletedAuthorsNow(for: Set(events.map(\.id)))
+    var candidatesByID: [String: Candidate] = [:]
+    for event in events where !(deletedAuthors[event.id]?.contains(event.publicKey) ?? false) {
+      guard let candidate = candidate(for: event),
+        until.map({ candidate.timestamp <= $0 }) ?? true
+      else {
+        continue
+      }
+      candidatesByID[event.id] = candidate
+    }
+    // Stored receipts are already validated, so they replace fetched ones.
+    for candidate in storedCandidates(through: until, limit: limit) {
+      candidatesByID[candidate.eventID] = candidate
+    }
+
+    let selected = Array(candidatesByID.values.sorted(by: Self.newestFirst).prefix(limit))
+    guard let oldest = selected.last else {
+      return ActivityPage(items: [], cursor: nil, exhausted: true)
+    }
+
+    await hydrateProfiles(Array(Set(selected.map(\.targetPublicKey)).subtracting([""])))
+    let validated = await validatedReceipts(in: selected)
+    save(Array(validated.values))
+    return ActivityPage(
+      items: items(for: selected, validated: validated),
+      cursor: ActivityCursor(until: max(0, oldest.timestamp - 1)),
+      exhausted: false
+    )
+  }
+
+  /// Which of these reactions the key has since deleted.
+  func withdrawnItemIDs(among items: [ActivityItem]) -> Set<String> {
+    let prefix = "given-reaction:"
+    let eventIDs = Set(items.map(\.id).filter { $0.hasPrefix(prefix) }.map {
+      String($0.dropFirst(prefix.count))
+    })
+    let deleted = store.deletedAuthorsNow(for: eventIDs).filter { $0.value.contains(publicKey) }
+    return Set(deleted.keys.map { prefix + $0 })
+  }
+
+  private func candidate(for event: Event) -> Candidate? {
+    switch event.kind.integerValue {
+    case 7:
+      guard event.publicKey == publicKey, NostrEventVerifier.shared.isValid(event) else { return nil }
+      return NostrReaction(event: event).map(Candidate.reaction)
+    case ZapReceiptParser.kind:
+      guard let contents = ZapReceiptParser.contents(of: event),
+        contents.senderPublicKey == publicKey,
+        let encoded = try? JSONEncoder().encode(event)
+      else {
+        return nil
+      }
+      return .unverified(contents, encoded)
+    default:
+      return nil
+    }
+  }
+
+  private func storedCandidates(through until: Int64?, limit: Int) -> [Candidate] {
+    let reactions = store.eventsNow(matching: StoreFilter(
+      authors: [publicKey], kinds: [7], until: until.map(Int.init), limit: limit
+    )).compactMap(NostrReaction.init(event:)).map(Candidate.reaction)
+
+    let key = publicKey
+    let cutoff = until.map { Date(timeIntervalSince1970: Double($0)) } ?? .distantFuture
+    var descriptor = FetchDescriptor<RZapReceipt>(
+      predicate: #Predicate { $0.senderPublicKey == key && $0.createdAt <= cutoff },
+      sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
+    )
+    descriptor.fetchLimit = limit
+    let receipts = ((try? ModelContext(modelContainer).fetch(descriptor)) ?? [])
+      .map { Candidate.stored(ValidatedZapReceipt(storedReceipt: $0)) }
+    return (reactions + receipts).sorted(by: Self.newestFirst)
+  }
+
+  private func relayEvents(through until: Int64?, relays: [URL]) async -> [Event] {
+    guard
+      let filters = Self.filtersJSON(
+        publicKey: publicKey, until: until, limit: Self.relayPageSize)
+    else {
+      return []
+    }
+    let fetchPage = fetchPage
+    return await withTaskGroup(of: [Event].self) { group in
+      var waiting = relays.makeIterator()
+      for _ in 0..<Self.maximumConcurrentRelays {
+        guard let relay = waiting.next() else { break }
+        group.addTask { await fetchPage(filters, relay).events }
+      }
+      var events: [Event] = []
+      while let received = await group.next() {
+        events += received
+        if let relay = waiting.next(), !Task.isCancelled {
+          group.addTask { await fetchPage(filters, relay).events }
+        }
+      }
+      return events
+    }
+  }
+
+  private func validatedReceipts(in candidates: [Candidate]) async -> [String: ValidatedZapReceipt] {
+    let unverified = candidates.compactMap { candidate -> Data? in
+      if case .unverified(_, let encoded) = candidate { return encoded }
+      return nil
+    }
+    let validate = validate
+    return await withTaskGroup(of: ZapReceiptValidationOutcome.self) { group in
+      for encoded in unverified {
+        group.addTask { await validate(encoded) }
+      }
+      var receipts: [String: ValidatedZapReceipt] = [:]
+      for await outcome in group {
+        if case .accepted(let receipt) = outcome { receipts[receipt.eventID] = receipt }
+      }
+      return receipts
+    }
+  }
+
+  private func save(_ receipts: [ValidatedZapReceipt]) {
+    guard !receipts.isEmpty else { return }
+    let context = ModelContext(modelContainer)
+    receipts.forEach { context.insert(RZapReceipt($0)) }
+    do {
+      try context.save()
+    } catch {
+      print("[GivenActivity] Receipts not saved: \(error)")
+    }
+  }
+
+  private func items(
+    for candidates: [Candidate],
+    validated: [String: ValidatedZapReceipt]
+  ) -> [ActivityItem] {
+    let profileEventIDs = store.profileEventIDsNow(
+      publicKeys: Set(candidates.map(\.targetPublicKey)).subtracting([""])
+    )
+    return candidates.compactMap { candidate in
+      switch candidate {
+      case .reaction(let reaction):
+        return ActivityItem(givenReaction: reaction, profileEventIDs: profileEventIDs)
+      case .stored(let receipt):
+        return ActivityItem(givenZap: receipt, profileEventIDs: profileEventIDs)
+      case .unverified(let contents, _):
+        return validated[contents.eventID].map {
+          ActivityItem(givenZap: $0, profileEventIDs: profileEventIDs)
+        }
+      }
+    }
+  }
+
+  private static func newestFirst(_ lhs: Candidate, _ rhs: Candidate) -> Bool {
+    lhs.timestamp == rhs.timestamp ? lhs.eventID < rhs.eventID : lhs.timestamp > rhs.timestamp
   }
 }
 
