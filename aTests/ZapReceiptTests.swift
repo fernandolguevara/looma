@@ -91,6 +91,13 @@ final class ZapReceiptTests: XCTestCase {
     XCTAssertNil(Bolt11Amount.millisatoshis(from: try invoice(prefix: "lnbc")))
   }
 
+  func testBolt11AmountReadsInvoicesWhoseDataDoesNotFillWholeBytes() {
+    // 23 and 25 five-bit groups leave 3 and 5 bits over, as real invoices do.
+    XCTAssertEqual(Bolt11Amount.millisatoshis(from: "lnbc210n1r23clxd5mzfsh79vn6pg0kamp9klu"), 21_000)
+    XCTAssertEqual(Bolt11Amount.millisatoshis(from: "lnbc210n1r23clxd5mzfsh79vn6pg0kaytfdmhtp"), 21_000)
+    XCTAssertNil(Bolt11Amount.millisatoshis(from: "lnbc210n1r23clxd5mzfsh79vn6pg0kaytfdmhtq"), "A wrong checksum is still refused")
+  }
+
   func testLightningAddressPrefersLud16AndDecodesLud06() throws {
     let lud06URL = "https://pay.example/lnurl"
     let lud06 = try Bech32Codec.encode(

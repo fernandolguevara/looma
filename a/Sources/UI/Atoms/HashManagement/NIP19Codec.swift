@@ -70,6 +70,24 @@ enum Bech32Codec {
   }
 
   static func decode(_ value: String) throws -> Bech32Payload {
+    let (humanReadablePart, dataValues) = try verifiedParts(of: value)
+    return Bech32Payload(
+      humanReadablePart: humanReadablePart,
+      data: Data(try convertBits(dataValues, from: 5, to: 8, pad: false))
+    )
+  }
+
+  /// The prefix of a value whose checksum is right. A Lightning invoice
+  /// (BOLT 11) keeps its data in 5-bit groups that need not fill whole bytes,
+  /// so `decode` refuses most of them.
+  static func humanReadablePart(of value: String) throws -> String {
+    try verifiedParts(of: value).humanReadablePart
+  }
+
+  /// The prefix and the 5-bit data groups, without the checksum they passed.
+  private static func verifiedParts(
+    of value: String
+  ) throws -> (humanReadablePart: String, dataValues: [UInt8]) {
     let bytes = Array(value.utf8)
     guard bytes.count >= 8, bytes.count <= maximumEncodedLength else {
       throw Bech32Error.invalidLength
@@ -115,11 +133,9 @@ enum Bech32Codec {
       throw Bech32Error.invalidChecksum
     }
 
-    let dataValues = Array(encodedPayload.dropLast(checksumLength))
-    let decodedData = try convertBits(dataValues, from: 5, to: 8, pad: false)
-    return Bech32Payload(
-      humanReadablePart: String(decoding: prefixBytes, as: UTF8.self),
-      data: Data(decodedData)
+    return (
+      String(decoding: prefixBytes, as: UTF8.self),
+      Array(encodedPayload.dropLast(checksumLength))
     )
   }
 

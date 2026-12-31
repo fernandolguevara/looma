@@ -149,8 +149,7 @@ enum Bolt11Amount {
   private static let networkPrefixes = ["lnbcrt", "lnbc", "lntb"]
 
   static func millisatoshis(from invoice: String) -> Int64? {
-    guard let payload = try? Bech32Codec.decode(invoice) else { return nil }
-    let prefix = payload.humanReadablePart.lowercased()
+    guard let prefix = try? Bech32Codec.humanReadablePart(of: invoice) else { return nil }
     guard let networkPrefix = networkPrefixes.first(where: prefix.hasPrefix) else {
       return nil
     }
