@@ -11,7 +11,7 @@ Available on the App Store for iPhone.
 
 [![Download on the App Store](web/public/images/app-store/en.svg)](https://apps.apple.com/app/a-social-media/id6818392242)
 
-<img src="web/public/images/a-profile.webp" alt="A profile in a social media" width="230"> <img src="docs/screenshots/global-feed.png" alt="The Global feed in a social media" width="230">
+<img src="docs/screenshots/iphone-profile.webp" alt="A Nostr profile in a on iPhone" width="148"> <img src="docs/screenshots/ipad-crew.webp" alt="The Crew feed in a on iPad" width="398">
 
 ## Product model
 
