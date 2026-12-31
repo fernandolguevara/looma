@@ -177,22 +177,37 @@ final class NostrEventStore: @unchecked Sendable {
         """)
     }
     migrator.registerMigration("feed-text-hashtags") { db in
-      let kinds = TextNoteFeedPolicy.rawEventKinds.filter { !NIP18.repostKinds.contains($0) }
-      let placeholders = Array(repeating: "?", count: kinds.count).joined(separator: ",")
-      let rows = try Row.fetchCursor(db, sql: """
-        SELECT rowid, kind, pubkey, created_at, json_extract(json, '$.content') AS content
-        FROM events WHERE kind IN (\(placeholders)) AND (instr(json, '#') > 0 OR instr(json, '$') > 0)
-          AND json_valid(json)
-        """, arguments: StatementArguments(kinds))
-      while let row = try rows.next() {
-        guard let content: String = row["content"] else { continue }
-        try indexFeedHashtags(
-          in: content, rowID: row["rowid"], kind: row["kind"],
-          pubkey: row["pubkey"], timestamp: row["created_at"], db: db
-        )
-      }
+      try indexStoredFeedHashtags(
+        where: "(instr(json, '#') > 0 OR instr(json, '$') > 0)", db: db
+      )
+    }
+    // `#B&W` used to be indexed as `b`.
+    migrator.registerMigration("feed-text-hashtags-ampersand") { db in
+      try indexStoredFeedHashtags(where: "instr(json, '#') > 0 AND instr(json, '&') > 0", db: db)
     }
     return migrator
+  }
+
+  /// Indexes again the hashtags written in the stored feed events that match
+  /// `condition`.
+  private static func indexStoredFeedHashtags(where condition: String, db: Database) throws {
+    let kinds = TextNoteFeedPolicy.rawEventKinds.filter { !NIP18.repostKinds.contains($0) }
+    let placeholders = Array(repeating: "?", count: kinds.count).joined(separator: ",")
+    let rows = try Row.fetchCursor(db, sql: """
+      SELECT rowid, kind, pubkey, created_at, json_extract(json, '$.content') AS content
+      FROM events WHERE kind IN (\(placeholders)) AND \(condition) AND json_valid(json)
+      """, arguments: StatementArguments(kinds))
+    while let row = try rows.next() {
+      guard let content: String = row["content"] else { continue }
+      let rowID: Int64 = row["rowid"]
+      try db.execute(
+        sql: "DELETE FROM tags WHERE event = ? AND name = 'feed-hashtag'", arguments: [rowID]
+      )
+      try indexFeedHashtags(
+        in: content, rowID: rowID, kind: row["kind"],
+        pubkey: row["pubkey"], timestamp: row["created_at"], db: db
+      )
+    }
   }
 
   private static func indexFeedHashtags(
