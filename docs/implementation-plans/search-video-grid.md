@@ -16,6 +16,14 @@ people keeps working as before.
   cancels an empty search as soon as the list scrolls, before the list reports
   the scroll. Suggested Accounts stay, with a Close button in the toolbar that
   brings the grid back. In a compact width the system Cancel does that.
+- Typing text searches **People** (local + active relays), **Posts** (the
+  device's offline FTS5 index, `"Saved on this device"`), and real matching
+  **Hashtags** (plus a direct `#tag` shortcut when the query starts with `#`) in
+  parallel. Filter pills (**All**, **People**, **Posts**, **Hashtags**) appear
+  only when two or more categories have results, and switch over already
+  fetched results without re-querying. **All** shows up to three profiles (with
+  **See all** to switch to **People**) above the matching saved posts. A pasted
+  `npub`, `note`, `nevent`, or `naddr` opens directly without pills.
 - The search field is the system `.searchable` field, so focus, cancel, keyboard
   and VoiceOver behave like every Apple app.
 - The field is always shown under the navigation bar. It does not hide while

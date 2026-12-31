@@ -10,6 +10,24 @@ reply or a NIP-22 comment. Cached and live rows apply the same scope and reply r
 A plain note with no visible text, quote or attached media (`FeedItem.isBlankNote`)
 is not listed in any feed. It stays stored.
 
+## Full-text search of stored posts
+
+- The event store indexes the text of notes, replies, NIP-22 comments and typed
+  posts, with their titles, highlight comments and poll options. Voice posts,
+  reactions, direct messages and gift wraps are never indexed. Nostr identifiers, media
+  addresses and embedded data are left out of the text.
+- An event is indexed in the transaction that stores it. A trigger removes it
+  however it leaves the store: NIP-09 deletion, a newer version, pruning or
+  Wipe Local Data. Expired events are never returned.
+- Results have every typed word, in any order, ignoring case and accents; the
+  last word may be unfinished. They are ordered newest first and paged by time
+  and id. Typed text is never read as query syntax.
+- Posts stored before the index existed are added in the background, newest
+  first, in small batches that resume after an interruption. Until that ends,
+  Search says older posts are still being prepared.
+- Search covers only what this device kept. It never implies that relays have
+  no other matches.
+
 ## Post deletion delivery
 
 A full keypair can request deletion of its own supported regular posts,

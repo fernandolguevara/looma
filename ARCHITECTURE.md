@@ -40,6 +40,7 @@ identity, kind, tags and ordering guarantees established by lower layers.
 | Parsed event embeds | `EventContentParser` | Event renderers |
 | Article drafts and private relay sync | `ArticleComposerModel` owns the account workspace. `ArticleDraftDisk` persists local drafts and `ArticleDraftSync` handles NIP-37 and private relay discovery. | New Post → Article, Relay Manager → Private Storage |
 | Search video notes, cursors and session like counts | `VideoFeedController` per source, kept by `VideoFeedStore` | Search grid and reel |
+| Full-text search over the posts stored on the device | `PostSearchIndex` (an FTS5 index in `NostrEventStore`, written with each event and cleared by a delete trigger) and `PostSearchText`, which prepares both stored and typed text. `PostSearchController` owns one screen's query and pages | Search → Posts |
 | Typed people search: ranking, relay (NIP-50) and NIP-05 lookups | `ProfileSearchController` (`.search` and `.completion` options) | Search, the share sheet, composer @mentions, watcher people |
 | Hashtag completion while typing `#` | `HashtagCompletion` (hashtags of the newest stored notes, from the event store's tag index; then Welcome's starter topics) | Composer, watcher filters |
 

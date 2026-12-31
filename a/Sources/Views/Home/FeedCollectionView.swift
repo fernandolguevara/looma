@@ -125,7 +125,9 @@ struct FeedCollectionView<
     collectionView.isScrollEnabled = isInteractive
     collectionView.backgroundColor = .clear
     collectionView.alwaysBounceVertical = true
-    collectionView.keyboardDismissMode = .interactive
+    // `.scrollDismissesKeyboard(.immediately)`: the first drag puts it away.
+    collectionView.keyboardDismissMode = context.environment.scrollDismissesKeyboardMode == .immediately
+      ? .onDrag : .interactive
     collectionView.contentInsetAdjustmentBehavior = .always
     collectionView.selfSizingInvalidation = .enabledIncludingConstraints
     collectionView.delegate = coordinator

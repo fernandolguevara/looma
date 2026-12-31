@@ -323,6 +323,11 @@ struct RootView: View {
         await nostrData.backfillOwnReactionsIfNeeded(publicKeys: keyManager.storedPublicKeyHexes)
       }
     }
+    .task(id: scenePhase == .active, priority: .utility) {
+      // Once per device: posts stored before search existed join its index.
+      guard scenePhase == .active else { return }
+      await NostrEventStore.shared.indexOlderPosts()
+    }
     .task(id: postDeletionRetryAuthor) {
       guard let author = postDeletionRetryAuthor else { return }
       await PostDeletionPublisher.sendPending(author: author)

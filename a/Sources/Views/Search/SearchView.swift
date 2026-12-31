@@ -28,6 +28,16 @@ struct PeopleSearchPresentation: Equatable {
   }
 }
 
+/// Filter pills shown only when a typed search matches two or more categories.
+enum SearchResultFilter: String, CaseIterable, Identifiable {
+  case all = "All"
+  case people = "People"
+  case posts = "Posts"
+  case hashtags = "Hashtags"
+
+  var id: Self { self }
+}
+
 struct SearchView: View {
   var onMenuTap: (() -> Void)? = nil
   var onNewPostTap: (() -> Void)? = nil
@@ -39,6 +49,7 @@ struct SearchView: View {
   @EnvironmentObject var keyManager: KeyManager
   @EnvironmentObject private var contentSafety: ContentSafetyStore
   @EnvironmentObject private var coordinator: Coordinator
+  @EnvironmentObject private var mediaPresenter: EventMediaPresenter
   /// The selected account's follow list (`observingFollowing`).
   @State private var viewerFollowing: AccountFollowing?
   @Query private var verseWatchers: [VerseWatcher]
@@ -46,16 +57,33 @@ struct SearchView: View {
   @State private var searchText = ""
   /// People search replaces the grid while the system search field is active.
   @State private var presentation = PeopleSearchPresentation()
+  @State private var selectedFilter = SearchResultFilter.all
   @State private var selectedSourceID = VideoFeedStore.shared.selectedSourceID
   @State private var isVerseEditorPresented = false
   @State private var peopleSearch = ProfileSearchController()
+  @State private var postSearch = PostSearchController()
+  @State private var loadedPostRequest: PostSearchRequest?
+  @State private var cachedHashtagCounts: [String: Int] = [:]
   @State private var suggestions: [ProfileSearchResult] = []
   @State private var recommendedProfiles: [String: ProfileSearchProfile] = [:]
+  @StateObject private var postSupplementStore = FeedEventSupplementStore()
+  @StateObject private var postEventPresenter = FeedEventPresenter()
+
+  private struct PostSearchRequest: Equatable {
+    let query: String
+    let epoch: Int
+  }
+
+  private struct PostSupplementRequest: Equatable {
+    let itemIDs: [String]
+    let account: String?
+    let allowsExternalRelayReads: Bool
+  }
 
   var body: some View {
     Group {
       if showsPeopleSearch {
-        peopleSearchList
+        searchResultsContent
       } else {
         VideoGridView(
           sources: videoSources,
@@ -75,7 +103,7 @@ struct SearchView: View {
       text: $searchText,
       isPresented: isSearchPresented,
       placement: .navigationBarDrawer(displayMode: .always),
-      prompt: "Name, npub, note, nevent"
+      prompt: "Name, npub, note, nevent, or words"
     )
     .textInputAutocapitalization(.never)
     .autocorrectionDisabled()
@@ -90,6 +118,7 @@ struct SearchView: View {
     }
     .onAppear {
       peopleSearch.invalidateCaches()
+      cachedHashtagCounts = HashtagCompletion.cachedCounts()
     }
     .task(id: suggestionRequest) {
       guard let suggestionRequest else { return }
@@ -99,13 +128,41 @@ struct SearchView: View {
       refreshRecommendedAccounts()
       await refreshSuggestions(for: suggestionRequest)
     }
-    .onChange(of: searchText) { _, _ in
+    .task(id: postSearchRequest) {
+      guard let request = postSearchRequest else {
+        loadedPostRequest = nil
+        await postSearch.search("")
+        return
+      }
+      guard loadedPostRequest != request else { return }
+      await postSearch.search(request.query)
+      loadedPostRequest = postSearch.phase == .loaded && !Task.isCancelled ? request : nil
+    }
+    .task(id: PostSupplementRequest(
+      itemIDs: visiblePostItems.map(\.id),
+      account: activePublicKey,
+      allowsExternalRelayReads: !keyManager.requiresAuthenticationForExternalRelayReads
+    )) {
+      let items = visiblePostItems
+      guard !items.isEmpty else { return }
+      postSupplementStore.configure(modelContainer: nostrData.modelContainer, nostrData: nostrData)
+      postSupplementStore.update(
+        items: items,
+        selectedPublicKeyHex: activePublicKey,
+        allowsExternalRelayReads: !keyManager.requiresAuthenticationForExternalRelayReads
+      )
+    }
+    .onChange(of: trimmedSearchText) { _, _ in
+      selectedFilter = .all
       scheduleProfileSearch()
     }
     .onChange(of: activePublicKey) { _, _ in
       suggestions = []
       peopleSearch.invalidateCaches()
       scheduleProfileSearch()
+    }
+    .onChange(of: nostrData.localDataEpoch) { _, _ in
+      cachedHashtagCounts = HashtagCompletion.cachedCounts()
     }
     .onDisappear {
       peopleSearch.cancel()
@@ -126,27 +183,82 @@ struct SearchView: View {
     }
   }
 
+  private var postSearchRequest: PostSearchRequest? {
+    guard showsPeopleSearch, pastedIdentifier == nil, !trimmedSearchText.isEmpty else {
+      return nil
+    }
+    return PostSearchRequest(query: trimmedSearchText, epoch: nostrData.localDataEpoch)
+  }
+
   private struct SuggestionRequest: Equatable {
     let publicKey: String?
   }
 
   private var suggestionRequest: SuggestionRequest? {
-    guard scenePhase == .active, presentation.showsPeople, trimmedSearchText.isEmpty else { return nil }
+    guard scenePhase == .active, presentation.showsPeople, trimmedSearchText.isEmpty else {
+      return nil
+    }
     return SuggestionRequest(publicKey: activePublicKey)
   }
 
-  private var peopleSearchList: some View {
-    List {
-      directProfileSection
-      directEventSection
+  private var filteredProfiles: [ProfileSearchResult] {
+    peopleSearch.results.filter {
+      $0.publicKey != pastedPublicKey && !contentSafety.isBlocked($0.publicKey)
+    }
+  }
 
-      if trimmedSearchText.isEmpty {
-        suggestionsSection
+  private var visiblePostItems: [FeedItem] {
+    postSearch.items.filter { !contentSafety.shouldHide(feedItem: $0) }
+  }
+
+  private var hashtagMatches: [HashtagSuggestion] {
+    guard pastedIdentifier == nil, !trimmedSearchText.isEmpty else { return [] }
+    return SearchHashtagMatcher.matches(for: trimmedSearchText, counts: cachedHashtagCounts)
+  }
+
+  private var availableCategories: [SearchResultFilter] {
+    var categories: [SearchResultFilter] = []
+    if !filteredProfiles.isEmpty { categories.append(.people) }
+    if !visiblePostItems.isEmpty { categories.append(.posts) }
+    if !hashtagMatches.isEmpty { categories.append(.hashtags) }
+    return categories
+  }
+
+  private var showsFilterPills: Bool {
+    pastedIdentifier == nil && !trimmedSearchText.isEmpty && availableCategories.count >= 2
+  }
+
+  private var effectiveFilter: SearchResultFilter {
+    let categories = availableCategories
+    guard categories.count >= 2 else { return categories.first ?? .all }
+    if selectedFilter != .all && !categories.contains(selectedFilter) {
+      return .all
+    }
+    return selectedFilter
+  }
+
+  @ViewBuilder
+  private var searchResultsContent: some View {
+    VStack(spacing: 0) {
+      if showsFilterPills {
+        searchFilterPillsBar
+      }
+
+      if trimmedSearchText.isEmpty || pastedIdentifier != nil {
+        directOrSuggestionsList
       } else {
-        profileResultsSection
+        switch effectiveFilter {
+        case .all:
+          unifiedResultsView
+        case .people:
+          peopleOnlyList
+        case .posts:
+          PostSearchResultsView(search: postSearch)
+        case .hashtags:
+          hashtagsOnlyList
+        }
       }
     }
-    .listStyle(.insetGrouped)
     .toolbar {
       // With the field inactive there is no system Cancel to leave with.
       if presentation.isBrowsingSuggestions, trimmedSearchText.isEmpty {
@@ -156,6 +268,264 @@ struct SearchView: View {
           }
         }
       }
+    }
+  }
+
+  private var searchFilterPillsBar: some View {
+    let filters = [.all] + availableCategories
+    return ScrollView(.horizontal) {
+      HStack(spacing: 8) {
+        ForEach(filters) { filter in
+          let isSelected = effectiveFilter == filter
+          Button {
+            selectedFilter = filter
+          } label: {
+            Text(filter.rawValue)
+              .font(.subheadline.weight(.semibold))
+              .foregroundStyle(isSelected ? Color(.systemBackground) : .primary)
+              .padding(.horizontal, 14)
+              .padding(.vertical, 7)
+              .background(
+                isSelected ? Color.primary : Color(.tertiarySystemFill),
+                in: Capsule()
+              )
+          }
+          .buttonStyle(.plain)
+          .accessibilityAddTraits(isSelected ? .isSelected : [])
+        }
+      }
+      .padding(.horizontal, 16)
+      .padding(.vertical, 8)
+    }
+    .scrollIndicators(.hidden)
+  }
+
+  private var directOrSuggestionsList: some View {
+    List {
+      directProfileSection
+      directEventSection
+
+      if trimmedSearchText.isEmpty {
+        suggestionsSection
+      }
+    }
+    .listStyle(.insetGrouped)
+  }
+
+  private var peopleOnlyList: some View {
+    List {
+      profileResultsSection
+    }
+    .listStyle(.insetGrouped)
+  }
+
+  private var hashtagsOnlyList: some View {
+    List {
+      Section("Hashtags") {
+        ForEach(hashtagMatches) { suggestion in
+          hashtagRow(suggestion)
+        }
+      }
+    }
+    .listStyle(.insetGrouped)
+  }
+
+  private func hashtagRow(_ suggestion: HashtagSuggestion) -> some View {
+    NavigationLink(value: AppNavigation.Route.hashtag(hashtag: suggestion.hashtag)) {
+      HStack(spacing: 12) {
+        Image(systemName: "number")
+          .font(.subheadline.weight(.semibold))
+          .foregroundStyle(.secondary)
+          .frame(width: 28, height: 28)
+          .background(Color(.tertiarySystemFill), in: Circle())
+
+        Text("#\(suggestion.hashtag)")
+          .font(.body.weight(.semibold))
+          .foregroundStyle(.primary)
+
+        Spacer(minLength: 8)
+
+        if suggestion.count > 0 {
+          Text("^[\(suggestion.count) post](inflect: true)")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+      }
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+  }
+
+  @ViewBuilder
+  private var unifiedResultsView: some View {
+    let profiles = filteredProfiles
+    let posts = visiblePostItems
+    let hashtags = hashtagMatches
+
+    if profiles.isEmpty && posts.isEmpty && hashtags.isEmpty {
+      List {
+        if peopleSearch.isSearchingRelays || postSearch.phase == .searching {
+          Section {
+            searchProgressRow
+          }
+        } else {
+          Section {
+            unifiedEmptyState
+          }
+          .listRowBackground(Color.clear)
+        }
+      }
+      .listStyle(.insetGrouped)
+    } else {
+      ScrollView {
+        LazyVStack(alignment: .leading, spacing: 0) {
+          if !hashtags.isEmpty {
+            unifiedSectionHeader("Hashtags")
+            VStack(spacing: 0) {
+              ForEach(Array(hashtags.prefix(3))) { suggestion in
+                hashtagRow(suggestion)
+                  .padding(.horizontal)
+                  .padding(.vertical, 10)
+                Divider()
+              }
+              if hashtags.count > 3 {
+                seeAllButton(title: "See all hashtags") {
+                  selectedFilter = .hashtags
+                }
+              }
+            }
+          }
+
+          if !profiles.isEmpty {
+            unifiedSectionHeader("People")
+            VStack(spacing: 0) {
+              ForEach(Array(profiles.prefix(3))) { result in
+                NavigationLink(value: AppNavigation.Route.profile(publicKey: result.publicKey)) {
+                  SearchProfileRow(
+                    publicKey: result.publicKey,
+                    profile: result.profile,
+                    reason: result.reason
+                  )
+                  .padding(.horizontal)
+                  .padding(.vertical, 4)
+                  .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                Divider()
+              }
+              if peopleSearch.isSearchingRelays {
+                searchProgressRow
+                  .padding(.horizontal)
+                  .padding(.vertical, 10)
+                Divider()
+              }
+              if profiles.count > 3 {
+                seeAllButton(title: "See all") {
+                  selectedFilter = .people
+                }
+              }
+            }
+          }
+
+          if !posts.isEmpty {
+            unifiedSectionHeader("Posts", subtitle: "Saved on this device")
+            ForEach(Array(posts.enumerated()), id: \.element.id) { index, item in
+              VStack(spacing: EventCardLayoutMetrics.dividerSpacing) {
+                FeedEventView(
+                  feedItem: item,
+                  supplement: postSupplementStore.supplement(for: item)
+                )
+                .equatable()
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal)
+                Divider()
+              }
+              .onAppear {
+                if index >= posts.count - 4 {
+                  postSearch.loadMore()
+                }
+              }
+            }
+            if postSearch.canLoadMore {
+              ProgressView()
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 12)
+            } else {
+              Text(postSearch.coversAllPosts
+                ? "Saved on this device"
+                : "Older posts are still being prepared for search.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 12)
+            }
+          }
+        }
+        .frame(maxWidth: ReadingColumn.width)
+        .frame(maxWidth: .infinity)
+      }
+      .scrollDismissesKeyboard(.immediately)
+      .feedEventPresentations(postEventPresenter)
+    }
+  }
+
+  private func unifiedSectionHeader(_ title: String, subtitle: String? = nil) -> some View {
+    HStack(alignment: .firstTextBaseline, spacing: 8) {
+      Text(title)
+        .font(.subheadline.weight(.semibold))
+        .foregroundStyle(.secondary)
+
+      if let subtitle {
+        Text(subtitle)
+          .font(.caption)
+          .foregroundStyle(.tertiary)
+      }
+
+      Spacer()
+    }
+    .padding(.horizontal)
+    .padding(.top, 14)
+    .padding(.bottom, 6)
+  }
+
+  private func seeAllButton(title: String, action: @escaping () -> Void) -> some View {
+    Button(action: action) {
+      HStack {
+        Text(title)
+          .font(.subheadline.weight(.semibold))
+        Spacer()
+        Image(systemName: "chevron.right")
+          .font(.caption.weight(.semibold))
+          .foregroundStyle(.tertiary)
+      }
+      .foregroundStyle(.tint)
+      .padding(.horizontal)
+      .padding(.vertical, 10)
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+  }
+
+  @ViewBuilder
+  private var unifiedEmptyState: some View {
+    if normalizedSearchText.count < 2 && !trimmedSearchText.hasPrefix("#") {
+      SearchEmptyState(
+        systemImage: "text.cursor",
+        title: "Keep Typing",
+        message: "Enter at least two characters, or paste an npub, note, nevent or naddr."
+      )
+    } else if !nostrData.isNetworkEnabled {
+      SearchEmptyState(
+        systemImage: "magnifyingglass",
+        title: "No Results",
+        message: "No saved posts or profiles matched your search."
+      )
+    } else {
+      SearchEmptyState(
+        systemImage: "magnifyingglass",
+        title: "No Results",
+        message: "No profiles, saved posts or hashtags matched your search."
+      )
     }
   }
 
@@ -302,9 +672,7 @@ struct SearchView: View {
 
   @ViewBuilder
   private var profileResultsSection: some View {
-    let filteredResults = peopleSearch.results.filter {
-      $0.publicKey != pastedPublicKey && !contentSafety.isBlocked($0.publicKey)
-    }
+    let filteredResults = filteredProfiles
 
     if pastedIdentifier != nil {
       EmptyView()
@@ -369,6 +737,10 @@ struct SearchView: View {
   }
 
   private func scheduleProfileSearch() {
+    guard pastedIdentifier == nil, !trimmedSearchText.isEmpty else {
+      peopleSearch.cancel()
+      return
+    }
     peopleSearch.search(searchText, context: peopleSearchContext)
   }
 
