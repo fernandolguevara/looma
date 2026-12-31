@@ -30,12 +30,33 @@ struct ProfileGivenRow: Identifiable, Equatable {
     self.item = item
   }
 
-  /// What the legend says after the owner's name.
-  var action: String {
+  /// The legend above the row, in a repost's layout.
+  func attribution(by owner: ProfileGivenOwner) -> PostAttribution {
     let detail = item.detail ?? ""
-    if item.kind == .zap { return "zapped \(detail.components(separatedBy: Self.separator)[0])" }
-    // A reaction may hold any text, and the legend is one line.
-    return detail.isEmpty ? "liked this" : "reacted \(detail.prefix(24))"
+    let mark: PostAttribution.Mark
+    let action: String
+    if item.kind == .zap {
+      mark = .symbol("bolt.fill")
+      action = "zapped \(detail.components(separatedBy: Self.separator)[0])"
+    } else if detail == "-" || detail == "👎" {
+      mark = .symbol("hand.thumbsdown.fill")
+      action = "disliked this"
+    } else {
+      // The emoji someone chose takes the heart's place.
+      mark = Self.isEmoji(detail) ? .emoji(detail) : .symbol("heart.fill")
+      action = "liked this"
+    }
+    return PostAttribution(
+      mark: mark, publicKey: owner.publicKey, avatarURL: owner.avatarURL,
+      displayName: owner.displayName, isVerified: owner.isVerified, action: action,
+      date: item.createdAt, comment: comment
+    )
+  }
+
+  private static func isEmoji(_ text: String) -> Bool {
+    guard text.count == 1, let first = text.unicodeScalars.first else { return false }
+    return first.properties.isEmojiPresentation
+      || (first.properties.isEmoji && text.unicodeScalars.count > 1)
   }
 
   /// The words sent with a zap.
@@ -160,40 +181,23 @@ struct ProfileGivenRowView: View {
   @EnvironmentObject private var keyManager: KeyManager
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 6) {
-      EventAttributionLegend(
-        systemImage: row.item.kind == .zap ? "bolt.fill" : "heart.fill",
-        imageStyle: AnyShapeStyle(row.item.kind == .zap ? Color.orange : .red),
-        publicKey: owner.publicKey,
-        avatarURL: owner.avatarURL,
-        displayName: owner.displayName,
-        isVerified: owner.isVerified,
-        action: row.action,
-        date: row.item.createdAt,
-        updatesPeriodically: false
+    let attribution = row.attribution(by: owner)
+    switch row.target {
+    case .post(let reference):
+      EventReferencePreview(
+        reference: reference,
+        sourceEventID: "",
+        missingTitle: "Post not found.",
+        unloadableTitle: "Couldn’t load the post.",
+        unavailableTitle: "Post unavailable.",
+        loadingTitle: "Loading post",
+        accessibilityNoun: "post",
+        role: .attributedPost,
+        attribution: attribution
       )
-      .accessibilityElement(children: .combine)
-
-      if let comment = row.comment {
-        Text(comment)
-          .font(.subheadline)
-          .lineLimit(3)
-          .padding(.leading, EventCardLayoutMetrics.contentLeadingInset)
-      }
-
-      switch row.target {
-      case .post(let reference):
-        EventReferencePreview(
-          reference: reference,
-          sourceEventID: "",
-          missingTitle: "Post not found.",
-          unloadableTitle: "Couldn’t load the post.",
-          unavailableTitle: "Post unavailable.",
-          loadingTitle: "Loading post",
-          accessibilityNoun: "post",
-          role: .attributedPost
-        )
-      case .person(let publicKey):
+    case .person(let publicKey):
+      VStack(alignment: .leading, spacing: 6) {
+        PostAttributionHeader(attribution: attribution) { EmptyView() }
         Button {
           navigation.push(.profile(publicKey: publicKey))
         } label: {
@@ -209,6 +213,7 @@ struct ProfileGivenRowView: View {
         .buttonStyle(.plain)
         .padding(.leading, EventCardLayoutMetrics.contentLeadingInset)
       }
+      .padding(.vertical, EventCardLayoutMetrics.cardVerticalPadding)
     }
   }
 }

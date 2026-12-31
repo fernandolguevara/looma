@@ -395,13 +395,32 @@ final class ZapReceiptTests: XCTestCase {
     XCTAssertTrue(filters.allSatisfy { !$0.contains("9735") }, "Likes never ask for zaps")
 
     let row = try XCTUnwrap(controller.rows.first)
-    XCTAssertEqual(row.action, "liked this")
+    let owner = ProfileGivenOwner(
+      publicKey: me, displayName: "Me", avatarURL: nil, isVerified: false)
+    XCTAssertEqual(row.attribution(by: owner).action, "liked this")
+    XCTAssertEqual(row.attribution(by: owner).mark, .symbol("heart.fill"))
+    for (content, mark, action) in [
+      ("🤙", PostAttribution.Mark.emoji("🤙"), "liked this"),
+      (":custom:", .symbol("heart.fill"), "liked this"),
+      ("1", .symbol("heart.fill"), "liked this"),
+      ("-", .symbol("hand.thumbsdown.fill"), "disliked this"),
+    ] {
+      let event = try NostrEventFactory.signedEvent(
+        privateKeyHex: senderPrivateKey, kind: .custom(7),
+        tags: [EventTag(id: "e", otherInformation: targetEventID)], content: content,
+        createdAt: Timestamp(timestamp: 1))
+      let reaction = try XCTUnwrap(NostrReaction(event: event))
+      let attribution = try XCTUnwrap(ProfileGivenRow(item: ActivityItem(givenReaction: reaction)))
+        .attribution(by: owner)
+      XCTAssertEqual(attribution.mark, mark, content)
+      XCTAssertEqual(attribution.action, action, content)
+    }
     guard case .post(let reference) = row.target else { return XCTFail("Expected a post") }
     XCTAssertEqual(reference.publicKey, try publicKey(for: targetPrivateKey))
     let onProfile = try XCTUnwrap(ProfileGivenRow(item: ActivityItem(
       givenZap: validated(id: "1", target: me, comment: "nice · one"))))
     XCTAssertEqual(onProfile.target, .person(publicKey: me))
-    XCTAssertEqual(onProfile.action, "zapped 21 sats")
+    XCTAssertEqual(onProfile.attribution(by: owner).action, "zapped 21 sats")
     XCTAssertEqual(onProfile.comment, "nice · one")
   }
 

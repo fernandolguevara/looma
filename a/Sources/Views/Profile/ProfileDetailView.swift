@@ -620,7 +620,6 @@ struct ProfileDetailView: View {
               profileArticleCard(article)
             case .given(let given, let owner):
               ProfileGivenRowView(row: given, owner: owner)
-                .padding(.vertical, EventCardLayoutMetrics.cardVerticalPadding)
             }
           }
           .frame(maxWidth: .infinity, alignment: .leading)

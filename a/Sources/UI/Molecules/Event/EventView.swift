@@ -660,34 +660,58 @@ struct EventRepostAttribution: View {
   }
 }
 
-/// One line above a post, on the content column's left edge, the one the
-/// author's name and the text share: the mark of what someone did with it,
-/// their avatar, who and what, and when, in the card's own time format.
-struct EventAttributionLegend: View {
-  let systemImage: String
-  var imageStyle = AnyShapeStyle(.secondary)
+/// What someone did with a post, named above it as a repost is.
+struct PostAttribution: Equatable {
+  enum Mark: Equatable {
+    case symbol(String)
+    case emoji(String)
+  }
+
+  let mark: Mark
   let publicKey: String
   let avatarURL: URL?
   let displayName: String
   let isVerified: Bool
-  var action = "reposted this"
+  let action: String
   let date: Date
-  let updatesPeriodically: Bool
+  /// Words sent along with it, shown under the legend.
+  var comment: String? = nil
+
+  var accessibilityLabel: String {
+    let name = isVerified ? "\(displayName), verified NIP-05" : displayName
+    return "\(name) \(action), \(EventDateFormatting.fullDateFormatter.string(from: date))"
+  }
+}
+
+/// One line above a post, on the content column's left edge, the one the
+/// author's name and the text share: the mark of what someone did with it,
+/// their avatar, who and what, and when, in the card's own time format.
+struct EventAttributionLegend: View {
+  let attribution: PostAttribution
+  var updatesPeriodically = false
 
   var body: some View {
     HStack(alignment: .center, spacing: 6) {
-      Image(systemName: systemImage)
-        .font(.caption.weight(.semibold))
-        .foregroundStyle(imageStyle)
-        .accessibilityHidden(true)
+      Group {
+        switch attribution.mark {
+        case .symbol(let name): Image(systemName: name)
+        case .emoji(let emoji): Text(emoji)
+        }
+      }
+      .font(.caption.weight(.semibold))
+      .foregroundStyle(.secondary)
+      .accessibilityHidden(true)
 
-      AvatarView(publicKey: publicKey, url: avatarURL, size: 18)
+      AvatarView(publicKey: attribution.publicKey, url: attribution.avatarURL, size: 18)
 
       HStack(alignment: .center, spacing: 5) {
-        EventRepostAttribution(displayName: displayName, isVerified: isVerified, action: action)
+        EventRepostAttribution(
+          displayName: attribution.displayName, isVerified: attribution.isVerified,
+          action: attribution.action
+        )
 
         EventPublicationTimeView(
-          date: date,
+          date: attribution.date,
           updatesPeriodically: updatesPeriodically,
           font: .caption
         )
@@ -699,6 +723,31 @@ struct EventAttributionLegend: View {
     // Profile hydration replaces the placeholder key in place, even when
     // the surrounding feed is animating a new row.
     .transaction { $0.animation = nil }
+  }
+}
+
+/// The legend of a like or zap with the menu a repost's legend holds.
+struct PostAttributionHeader<ActionsMenu: View>: View {
+  let attribution: PostAttribution
+  @ViewBuilder let actionsMenu: () -> ActionsMenu
+
+  var body: some View {
+    HStack(spacing: 8) {
+      EventAttributionLegend(attribution: attribution)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(attribution.accessibilityLabel)
+      Spacer(minLength: 0)
+      actionsMenu()
+        .frame(height: 18)
+        .layoutPriority(1)
+    }
+
+    if let comment = attribution.comment {
+      Text(comment)
+        .font(.subheadline)
+        .lineLimit(3)
+        .padding(.leading, EventCardLayoutMetrics.contentLeadingInset)
+    }
   }
 }
 
@@ -718,6 +767,7 @@ private struct EventCardSurface<HeaderAccessory: View, ActionsMenu: View, Conten
   let navigateToProfile: () -> Void
   let navigateToReposterProfile: (() -> Void)?
   var appliesVerticalPadding = true
+  var attribution: PostAttribution? = nil
   var followAuthor: (() -> Void)? = nil
   var isPublishingFollow = false
   @ViewBuilder let headerAccessory: () -> HeaderAccessory
@@ -726,6 +776,12 @@ private struct EventCardSurface<HeaderAccessory: View, ActionsMenu: View, Conten
 
   var body: some View {
     VStack(alignment: .leading, spacing: 6) {
+      if let attribution {
+        PostAttributionHeader(attribution: attribution) {
+          // A repost keeps its own legend, and the menu with it.
+          if event.repost == nil { actionsMenu() }
+        }
+      }
       repostLegend
       if event.unresolvedRepostReference != nil || event.repostedArticle != nil || event.repostedAddress != nil {
         content()
@@ -879,7 +935,7 @@ private struct EventCardSurface<HeaderAccessory: View, ActionsMenu: View, Conten
       HStack(alignment: .center, spacing: 2) {
         headerAccessory()
 
-        if event.repost == nil {
+        if event.repost == nil, attribution == nil {
           actionsMenu()
         }
       }
@@ -922,12 +978,15 @@ private struct EventCardSurface<HeaderAccessory: View, ActionsMenu: View, Conten
 
   private func repostLegendContent(_ repost: FeedRepost) -> some View {
     EventAttributionLegend(
-      systemImage: "arrow.2.squarepath",
-      publicKey: repost.publicKey,
-      avatarURL: reposterAvatarURL,
-      displayName: reposterDisplayName,
-      isVerified: isReposterNIP05Verified,
-      date: repost.createdAt,
+      attribution: PostAttribution(
+        mark: .symbol("arrow.2.squarepath"),
+        publicKey: repost.publicKey,
+        avatarURL: reposterAvatarURL,
+        displayName: reposterDisplayName,
+        isVerified: isReposterNIP05Verified,
+        action: "reposted this",
+        date: repost.createdAt
+      ),
       updatesPeriodically: updatesTimestampPeriodically
     )
   }
@@ -1223,6 +1282,7 @@ struct FeedEventView: View, Equatable {
   let allowsFollow: Bool
   let isFollowedByViewer: Bool
   let style: FeedEventStyle
+  let attribution: PostAttribution?
   var onInteractionRequiresKey: (() -> Void)?
   private let onResolvedRepost: ((FeedItem) -> Void)?
   private let initialPresentation: EventPresentationModel
@@ -1260,6 +1320,7 @@ struct FeedEventView: View, Equatable {
     allowsFollow: Bool = false,
     isFollowedByViewer: Bool = false,
     style: FeedEventStyle = .card,
+    attribution: PostAttribution? = nil,
     onInteractionRequiresKey: (() -> Void)? = nil,
     onResolvedRepost: ((FeedItem) -> Void)? = nil
   ) {
@@ -1268,6 +1329,7 @@ struct FeedEventView: View, Equatable {
     self.allowsFollow = allowsFollow
     self.isFollowedByViewer = isFollowedByViewer
     self.style = style
+    self.attribution = attribution
     self.onInteractionRequiresKey = onInteractionRequiresKey
     self.onResolvedRepost = onResolvedRepost
     let preparedPages = PostTextPages(event: event)
@@ -1282,6 +1344,7 @@ struct FeedEventView: View, Equatable {
       && lhs.allowsFollow == rhs.allowsFollow
       && lhs.isFollowedByViewer == rhs.isFollowedByViewer
       && lhs.style == rhs.style
+      && lhs.attribution == rhs.attribution
       && (lhs.onResolvedRepost == nil) == (rhs.onResolvedRepost == nil)
   }
 
@@ -1361,7 +1424,8 @@ struct FeedEventView: View, Equatable {
       updatesTimestampPeriodically: false,
       navigateToProfile: navigateToProfile,
       navigateToReposterProfile: navigateToReposterProfile,
-      appliesVerticalPadding: parent == nil || event.repost != nil,
+      appliesVerticalPadding: parent == nil || event.repost != nil || attribution != nil,
+      attribution: attribution,
       followAuthor: showsAvatarFollowMenu ? followAuthor : nil,
       isPublishingFollow: isPublishingFollow,
       headerAccessory: { EmptyView() },
@@ -6050,6 +6114,8 @@ struct EventReferencePreview: View {
   /// Feed quotes show the original's counters and actions. Compact previews
   /// used by the composer, messages and search omit them.
   var showsEventActions = false
+  /// Who liked or zapped the post, for `.attributedPost`.
+  var attribution: PostAttribution? = nil
   var onResolvedOriginal: ((FeedItem) -> Void)? = nil
 
   enum Role {
@@ -6133,6 +6199,7 @@ struct RepostDetailView: View {
 
 private struct ReferencedFeedPost: View {
   let item: FeedItem
+  let attribution: PostAttribution?
   let onResolvedRepost: (FeedItem) -> Void
 
   @EnvironmentObject private var nostrData: NostrData
@@ -6152,7 +6219,7 @@ private struct ReferencedFeedPost: View {
     )
     FeedEventView(
       feedItem: item, supplement: supplementStore.supplement(for: item),
-      onResolvedRepost: onResolvedRepost
+      attribution: attribution, onResolvedRepost: onResolvedRepost
     )
     .task(id: request) {
       supplementStore.configure(modelContainer: nostrData.modelContainer, nostrData: nostrData)
@@ -6285,8 +6352,10 @@ private struct EventReferenceCard: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .embedCard()
         }
-      case .repostOriginal, .attributedPost:
+      case .repostOriginal:
         repostOriginalContent
+      case .attributedPost:
+        attributedPostContent
       case .repost, .messageRepostOriginal:
         phaseContent
       case .replyParent:
@@ -6348,9 +6417,6 @@ private struct EventReferenceCard: View {
         accessibilityLabel: configuration.loadingTitle,
         appliesVerticalPadding: false
       )
-    case .resolved(let preview)
-    where configuration.role == .attributedPost && !shouldHide(preview.item):
-      feedPost(preview)
     case .resolved(let preview) where !shouldHide(preview.item):
       EventView(
         referencedNote: preview.item,
@@ -6369,9 +6435,26 @@ private struct EventReferenceCard: View {
     }
   }
 
+  /// The legend shows from the start, and the post keeps the menu in it once
+  /// it is there.
+  @ViewBuilder
+  private var attributedPostContent: some View {
+    if case .resolved(let preview) = displayPhase, !shouldHide(preview.item) {
+      feedPost(preview)
+    } else {
+      VStack(alignment: .leading, spacing: 6) {
+        if let attribution = configuration.attribution {
+          PostAttributionHeader(attribution: attribution) { EmptyView() }
+        }
+        repostOriginalContent
+      }
+      .padding(.vertical, EventCardLayoutMetrics.cardVerticalPadding)
+    }
+  }
+
   /// The post as feeds show it, opening on tap and with its own controls.
   private func feedPost(_ preview: EventReferencePreviewModel) -> some View {
-    ReferencedFeedPost(item: preview.item) { original in
+    ReferencedFeedPost(item: preview.item, attribution: configuration.attribution) { original in
       if let repost = preview.item.resolvingRepost(with: original) {
         applyResolvedOriginal(repost)
       }
