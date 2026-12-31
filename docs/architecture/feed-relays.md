@@ -145,6 +145,9 @@ control their own copies.
   original replaces the row in place and never creates a second feed item
   (`NostrData.announceResolvedRepost`). The transition refreshes the row's
   supplementary profiles and engagement even when its row ID stays the same.
+- Rows read those supplements at once when they appear. Changes stored later are
+  read away from the main thread, one read at a time for all rows, and changes
+  that arrive during a read share the next one.
 - Every relay socket is opened by `RelayTransport`: the long-lived feed
   connection, one-shot queries, publishing and messages. It is the only code
   that creates WebSocket tasks, all on one `URLSession`. Each caller still

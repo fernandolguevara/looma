@@ -151,13 +151,19 @@ class RContactList {
   /// Whether the followers scan has completed, or legacy persisted follower
   /// rows already provide usable content.
   var hasResolvedFollowers: Bool {
-    followedByRefreshedAt != nil || !effectiveFollowedByPublicKeys.isEmpty
+    followedByRefreshedAt != nil || hasKnownFollowers
   }
 
   /// No followers scan has completed yet, so the stored keys are only a lower
   /// bound and the count must be presented as "N+" instead of a final number.
   var isFollowersCountPartial: Bool {
-    followedByRefreshedAt == nil && !effectiveFollowedByPublicKeys.isEmpty
+    followedByRefreshedAt == nil && hasKnownFollowers
+  }
+
+  /// Asked on every redraw of a profile, so the count answers first: the keys
+  /// can be thousands and are decoded each time they are read.
+  private var hasKnownFollowers: Bool {
+    followedByCount > 0 || !effectiveFollowedByPublicKeys.isEmpty
   }
 
   /// Backward-compatible until a followers scan migrates an older local row

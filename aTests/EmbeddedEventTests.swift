@@ -1794,7 +1794,7 @@ final class EmbeddedEventTests: XCTestCase {
   }
 
   @MainActor
-  func testRepostSupplementsKeepBothProfilesAndFollowInPlaceResolution() throws {
+  func testRepostSupplementsKeepBothProfilesAndFollowInPlaceResolution() async throws {
     let config = ModelConfiguration(isStoredInMemoryOnly: true)
     let container = try ModelContainer(for: RUserProfile.self, RZapReceipt.self, RelayItem.self, configurations: config)
     let suite = UUID().uuidString
@@ -1827,6 +1827,21 @@ final class EmbeddedEventTests: XCTestCase {
 
     supplements.update(items: [resolved], selectedPublicKeyHex: nil)
     XCTAssertEqual(supplements.supplement(for: resolved)?.mentionProfileNames[carol], "Mentioned person")
+
+    // What is stored later is read in the background, and still arrives.
+    for name in ["First name", "Last name"] {
+      data.applyProfileMetadata([
+        try event(
+          id: String(repeating: name == "First name" ? "1" : "2", count: 64), kind: 0, publicKey: alice,
+          createdAt: Int(Date().timeIntervalSince1970) + (name == "First name" ? 60 : 120),
+          content: "{\"name\":\"\(name)\"}")
+      ])
+    }
+    for _ in 0..<200 where supplements.supplement(for: resolved)?.authorProfile?.name != "Last name" {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    XCTAssertEqual(supplements.supplement(for: resolved)?.authorProfile?.name, "Last name")
+    XCTAssertEqual(supplements.supplement(for: resolved)?.reposterProfile?.name, "Reposter")
   }
 
   @MainActor

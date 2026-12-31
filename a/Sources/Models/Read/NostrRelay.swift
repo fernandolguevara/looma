@@ -2669,13 +2669,26 @@ final class NostrRelay: NSObject, @unchecked Sendable {
   }
 
   private func validateZapReceiptEvent(_ event: Event) {
-    guard event.kind == .custom(9735),
-      !hasStoredZapReceipt(eventID: event.id),
-      let encodedReceipt = try? JSONEncoder().encode(event)
-    else {
-      return
+    guard event.kind == .custom(9735) else { return }
+    let container = modelContainer
+    // Relays send the same receipts again and again, so what is already
+    // stored is looked up away from the main thread.
+    Task { @MainActor [weak self] in
+      let (stored, encodedReceipt) = await Task.detached(priority: .utility) {
+        let stored = Self.storedZapReceipt(eventID: event.id, in: container)
+        return (stored, stored == nil ? try? JSONEncoder().encode(event) : nil)
+      }.value
+      guard let self else { return }
+      if let stored {
+        self.resolveActivityPageZapValidation(id: event.id, outcome: .accepted(stored))
+      } else if let encodedReceipt {
+        self.validateNewZapReceipt(event, encodedReceipt: encodedReceipt)
+      }
     }
+  }
 
+  @MainActor
+  private func validateNewZapReceipt(_ event: Event, encodedReceipt: Data) {
     if let pendingReceipt = pendingZapReceiptValidation[event.id] {
       validatePendingZapReceipt(id: event.id, encodedReceipt: pendingReceipt)
       return
@@ -2756,11 +2769,9 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     }
   }
 
-  private func hasStoredZapReceipt(eventID: String) -> Bool {
-    storedZapReceipt(eventID: eventID) != nil
-  }
-
-  private func storedZapReceipt(eventID: String) -> ValidatedZapReceipt? {
+  private static func storedZapReceipt(
+    eventID: String, in modelContainer: ModelContainer
+  ) -> ValidatedZapReceipt? {
     let context = ModelContext(modelContainer)
     let targetEventID = eventID
     var descriptor = FetchDescriptor<RZapReceipt>(
@@ -3254,7 +3265,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
             let pageIndex = activityPageSubs.firstIndex(where: { $0.subscription.id == id }),
             activityPageSubs[pageIndex].scope.includesZaps
           {
-            if let storedReceipt = storedZapReceipt(eventID: event.id) {
+            if let storedReceipt = Self.storedZapReceipt(eventID: event.id, in: modelContainer) {
               if !activityPageSubs[pageIndex].validatedZapReceipts.contains(where: {
                 $0.eventID == storedReceipt.eventID
               }) {

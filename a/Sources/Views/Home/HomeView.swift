@@ -2624,6 +2624,10 @@ final class FeedEventSupplementStore: ObservableObject {
   private var cachedItems: [FeedItem] = []
   private var selectedPublicKeyHex: String?
   private var allowsExternalRelayReads = false
+  /// Counts the reads made on demand, which outdate one in the background.
+  private var refreshes = 0
+  private var backgroundRefresh: Task<Void, Never>?
+  private var needsBackgroundRefresh = false
 
   init(managesVisibleZapReceiptTargets: Bool = true) {
     self.managesVisibleZapReceiptTargets = managesVisibleZapReceiptTargets
@@ -2644,7 +2648,7 @@ final class FeedEventSupplementStore: ObservableObject {
     }
     profileObserverID = nostrData.observePersistedProfiles { [weak self] in
       Task { @MainActor in
-        self?.refresh()
+        self?.refreshInBackground()
       }
     }
   }
@@ -2680,6 +2684,7 @@ final class FeedEventSupplementStore: ObservableObject {
   }
 
   func reset() {
+    refreshes += 1
     storedEngagementTask?.cancel()
     storedEngagementTask = nil
     storedEngagement = EventEngagementReader.Engagement()
@@ -2719,7 +2724,7 @@ final class FeedEventSupplementStore: ObservableObject {
       self.storedEngagementIDs = eventIDs
       guard engagement != self.storedEngagement else { return }
       self.storedEngagement = engagement
-      self.refresh()
+      self.refreshInBackground()
     }
   }
 
@@ -2730,26 +2735,136 @@ final class FeedEventSupplementStore: ObservableObject {
     }) else {
       return
     }
-    refresh()
+    refreshInBackground()
   }
 
-  private func refresh() {
-    guard let modelContainer else {
-      supplements = [:]
-      return
-    }
+  /// Everything a read needs, so that it can also run away from the main thread.
+  fileprivate struct Request: @unchecked Sendable {
+    let presentedItems: [FeedItem]
+    let visibleItems: [FeedItem]
+    let selectedPublicKeyHex: String?
+    let storedEngagement: EventEngagementReader.Engagement
+  }
 
+  fileprivate struct Reading: @unchecked Sendable {
+    let supplements: [String: FeedEventSupplement]
+    let missingPublicKeys: [String]
+    let unverifiedIdentifiers: [(publicKey: String, identifier: String)]
+  }
+
+  private func makeRequest() -> Request? {
     let presentedItems = presentedItems
-    guard !presentedItems.isEmpty else {
-      supplements = [:]
-      return
+    guard modelContainer != nil, !presentedItems.isEmpty else {
+      if !supplements.isEmpty { supplements = [:] }
+      return nil
     }
+    // Reposts, replies and likes from the event store. A newly presented
+    // note is read in the background and shown with its store counts once
+    // they arrive.
+    let targetEventIDs = Set(presentedItems.map(\.eventId))
+    if targetEventIDs != storedEngagementIDs, targetEventIDs != loadingStoredEngagementIDs {
+      loadStoredEngagement(for: targetEventIDs)
+    }
+    return Request(
+      presentedItems: presentedItems, visibleItems: visibleItems,
+      selectedPublicKeyHex: selectedPublicKeyHex, storedEngagement: storedEngagement)
+  }
 
-    let context = ModelContext(modelContainer)
-    let authorPublicKeys = Set(presentedItems.map(\.pubkey))
-    let reposterPublicKeys = Set(presentedItems.compactMap(\.repost?.publicKey))
+  /// Reads at once, for posts that are about to be shown.
+  private func refresh() {
+    refreshes += 1
+    guard let request = makeRequest(), let modelContainer else { return }
+    publish(FeedEventSupplementReader.read(request, in: ModelContext(modelContainer)))
+  }
+
+  /// Reads again after something was stored. Every row of a list may ask for
+  /// this each time a name arrives, so it stays off the main thread, and
+  /// changes that arrive during a read share the next one.
+  private func refreshInBackground() {
+    needsBackgroundRefresh = true
+    guard backgroundRefresh == nil else { return }
+    backgroundRefresh = Task { [weak self] in
+      while let (request, container, ticket) = self?.nextBackgroundRequest() {
+        let reading = await FeedEventSupplementReader.shared.read(request, from: container)
+        guard let self else { return }
+        // A newer read on demand already shows what is stored.
+        if self.refreshes == ticket {
+          self.publish(reading)
+        } else {
+          self.needsBackgroundRefresh = true
+        }
+      }
+      self?.backgroundRefresh = nil
+    }
+  }
+
+  private func nextBackgroundRequest() -> (Request, ModelContainer, Int)? {
+    guard needsBackgroundRefresh else { return nil }
+    needsBackgroundRefresh = false
+    guard let request = makeRequest(), let modelContainer else { return nil }
+    return (request, modelContainer, refreshes)
+  }
+
+  private func publish(_ reading: Reading) {
+    if supplements != reading.supplements {
+      supplements = reading.supplements
+    }
+    guard let nostrData else { return }
+    if !reading.missingPublicKeys.isEmpty {
+      ProfileMetadataHydrator.shared.requestMissingProfiles(
+        publicKeys: reading.missingPublicKeys,
+        nostrData: nostrData,
+        allowsExternalRelayReads: allowsExternalRelayReads
+      )
+    }
+    for profile in reading.unverifiedIdentifiers {
+      Task {
+        await nostrData.verifyNIP05IfNeeded(
+          forPublicKey: profile.publicKey,
+          identifier: profile.identifier
+        )
+      }
+    }
+  }
+
+  deinit {
+    let nostrData = nostrData
+    let activityObserverID = activityObserverID
+    let profileObserverID = profileObserverID
+    if let storeObserverID {
+      RelayEventIngester.shared.removeObserver(storeObserverID)
+    }
+    storedEngagementTask?.cancel()
+
+    Task { @MainActor in
+      if let activityObserverID {
+        nostrData?.removePersistedActivityObserver(activityObserverID)
+      }
+      if let profileObserverID {
+        nostrData?.removePersistedProfileObserver(profileObserverID)
+      }
+    }
+  }
+}
+
+/// Reads what the store holds about a set of posts. Background reads run one at
+/// a time, however many rows ask.
+private actor FeedEventSupplementReader {
+  static let shared = FeedEventSupplementReader()
+
+  func read(
+    _ request: FeedEventSupplementStore.Request, from container: ModelContainer
+  ) -> FeedEventSupplementStore.Reading {
+    Self.read(request, in: ModelContext(container))
+  }
+
+  static func read(
+    _ request: FeedEventSupplementStore.Request, in context: ModelContext
+  ) -> FeedEventSupplementStore.Reading {
+    let authorPublicKeys = Set(request.presentedItems.map(\.pubkey))
+    let reposterPublicKeys = Set(request.presentedItems.compactMap(\.repost?.publicKey))
     let mentionPublicKeysByItemID = Dictionary(
-      uniqueKeysWithValues: presentedItems.map { item in
+      uniqueKeysWithValues: request.presentedItems.map { item in
         (
           item.id,
           Array(NostrInlineText.profileMentionPublicKeys(in: item.content).prefix(8))
@@ -2758,7 +2873,7 @@ final class FeedEventSupplementStore: ObservableObject {
     )
     let mentionPublicKeys = Set(mentionPublicKeysByItemID.values.joined())
     let replyParentPublicKeysByItemID: [String: String] = Dictionary(
-      uniqueKeysWithValues: presentedItems.compactMap { item -> (String, String)? in
+      uniqueKeysWithValues: request.presentedItems.compactMap { item -> (String, String)? in
         guard let publicKey = ThreadReplyContext(feedItem: item)?.parentAuthorPublicKey else {
           return nil
         }
@@ -2766,7 +2881,7 @@ final class FeedEventSupplementStore: ObservableObject {
       }
     )
     let replyParentPublicKeys = Set(replyParentPublicKeysByItemID.values)
-    let targetEventIDs = Set(presentedItems.map(\.eventId))
+    let targetEventIDs = Set(request.presentedItems.map(\.eventId))
     let zapReceiptsByEventID = fetchZapReceipts(
       for: targetEventIDs,
       in: context
@@ -2783,12 +2898,12 @@ final class FeedEventSupplementStore: ObservableObject {
         .union(mentionPublicKeys)
         .union(replyParentPublicKeys)
     )
-    var orderedActiveKeys: [String] = visibleItems.map(\.pubkey)
-    orderedActiveKeys.append(contentsOf: visibleItems.compactMap(\.repost?.publicKey))
+    var orderedActiveKeys: [String] = request.visibleItems.map(\.pubkey)
+    orderedActiveKeys.append(contentsOf: request.visibleItems.compactMap(\.repost?.publicKey))
     orderedActiveKeys.append(
-      contentsOf: visibleItems.compactMap { ThreadReplyContext(feedItem: $0)?.parentAuthorPublicKey }
+      contentsOf: request.visibleItems.compactMap { ThreadReplyContext(feedItem: $0)?.parentAuthorPublicKey }
     )
-    for item in visibleItems {
+    for item in request.visibleItems {
       orderedActiveKeys.append(
         contentsOf: NostrInlineText.profileMentionPublicKeys(in: item.content).prefix(8)
       )
@@ -2807,29 +2922,21 @@ final class FeedEventSupplementStore: ObservableObject {
       for: allProfileKeys,
       in: context
     )
-    // Reposts, replies and likes from the event store. A newly presented
-    // note is read in the background and shown with its store counts once
-    // they arrive.
-    let storedEngagement = storedEngagement
-    if targetEventIDs != storedEngagementIDs, targetEventIDs != loadingStoredEngagementIDs {
-      loadStoredEngagement(for: targetEventIDs)
-    }
-
     var updatedSupplements: [String: FeedEventSupplement] = [:]
-    updatedSupplements.reserveCapacity(presentedItems.count)
+    updatedSupplements.reserveCapacity(request.presentedItems.count)
 
-    for item in presentedItems {
+    for item in request.presentedItems {
       let authorProfile = profilesByPublicKey[item.pubkey].map(FeedProfileSnapshot.init)
       let reposterProfile = item.repost.flatMap { repost in
         profilesByPublicKey[repost.publicKey].map(FeedProfileSnapshot.init)
       }
 
-      let likerPublicKeys = storedEngagement.likerPublicKeys(of: item.eventId)
-      let reposterPublicKeySet = storedEngagement.reposterPublicKeys(of: item.eventId)
-      let commentIDs = storedEngagement.replyIDs(to: item.eventId)
-      let selectedKey = selectedPublicKeyHex?.lowercased()
+      let likerPublicKeys = request.storedEngagement.likerPublicKeys(of: item.eventId)
+      let reposterPublicKeySet = request.storedEngagement.reposterPublicKeys(of: item.eventId)
+      let commentIDs = request.storedEngagement.replyIDs(to: item.eventId)
+      let selectedKey = request.selectedPublicKeyHex?.lowercased()
       let isCommentedBySelectedKey = selectedKey.map { key in
-        storedEngagement.hasReply(to: item.eventId, by: key)
+        request.storedEngagement.hasReply(to: item.eventId, by: key)
       } ?? false
       let zapReceipts = zapReceiptsByEventID[item.eventId] ?? []
       let zapAmountMillisatoshis = zapReceipts.reduce(Int64(0)) { partialResult, receipt in
@@ -2858,7 +2965,7 @@ final class FeedEventSupplementStore: ObservableObject {
         isLikedBySelectedKey: selectedKey.map(likerPublicKeys.contains) ?? false,
         isCommentedBySelectedKey: isCommentedBySelectedKey,
         isRepostedBySelectedKey: selectedKey.map(reposterPublicKeySet.contains) ?? false,
-        isZappedBySelectedKey: selectedPublicKeyHex.map { publicKey in
+        isZappedBySelectedKey: request.selectedPublicKeyHex.map { publicKey in
           let key = publicKey.lowercased()
           return zapReceipts.contains { !$0.isAnonymous && $0.senderPublicKey.lowercased() == key }
         } ?? false,
@@ -2868,53 +2975,25 @@ final class FeedEventSupplementStore: ObservableObject {
       )
     }
 
-    if supplements != updatedSupplements {
-      supplements = updatedSupplements
-    }
-    refreshVisibleProfilesIfNeeded(
-      publicKeys: activeProfileKeys,
-      cachedProfilesByPublicKey: profilesByPublicKey
+    return FeedEventSupplementStore.Reading(
+      supplements: updatedSupplements,
+      missingPublicKeys: activeProfileKeys.filter {
+        profilesByPublicKey[$0]?.hasFeedDisplayMetadata != true
+      },
+      unverifiedIdentifiers: activeProfileKeys.compactMap { publicKey in
+        guard let profile = profilesByPublicKey[publicKey] else { return nil }
+        let identifier = profile.nip05.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !identifier.isEmpty, NIP05.parse(identifier) != nil,
+          NIP05VerificationPolicy.shouldRefresh(
+            status: profile.nip05VerificationStatus,
+            lastCheckedAt: profile.nip05LastCheckedAt)
+        else { return nil }
+        return (publicKey, identifier)
+      }
     )
   }
 
-  private func refreshVisibleProfilesIfNeeded(
-    publicKeys: [String],
-    cachedProfilesByPublicKey: [String: RUserProfile]
-  ) {
-    guard let nostrData else { return }
-
-    let missingPublicKeys = publicKeys.filter { publicKey in
-      cachedProfilesByPublicKey[publicKey]?.hasFeedDisplayMetadata != true
-    }
-    if !missingPublicKeys.isEmpty {
-      ProfileMetadataHydrator.shared.requestMissingProfiles(
-        publicKeys: missingPublicKeys,
-        nostrData: nostrData,
-        allowsExternalRelayReads: allowsExternalRelayReads
-      )
-    }
-
-    for publicKey in publicKeys {
-      guard let cachedProfile = cachedProfilesByPublicKey[publicKey] else { continue }
-      let identifier = cachedProfile.nip05.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
-      guard !identifier.isEmpty, NIP05.parse(identifier) != nil else { continue }
-      guard NIP05VerificationPolicy.shouldRefresh(
-        status: cachedProfile.nip05VerificationStatus,
-        lastCheckedAt: cachedProfile.nip05LastCheckedAt
-      ) else {
-        continue
-      }
-
-      Task {
-        await nostrData.verifyNIP05IfNeeded(
-          forPublicKey: publicKey,
-          identifier: identifier
-        )
-      }
-    }
-  }
-
-  private func fetchProfiles(
+  private static func fetchProfiles(
     for publicKeys: [String],
     in context: ModelContext
   ) -> [String: RUserProfile] {
@@ -2931,7 +3010,7 @@ final class FeedEventSupplementStore: ObservableObject {
     )
   }
 
-  private func fetchZapReceipts(
+  private static func fetchZapReceipts(
     for eventIDs: Set<String>,
     in context: ModelContext
   ) -> [String: [RZapReceipt]] {
@@ -2942,24 +3021,5 @@ final class FeedEventSupplementStore: ObservableObject {
     )
     let receipts = (try? context.fetch(descriptor)) ?? []
     return Dictionary(grouping: receipts, by: \.targetEventId)
-  }
-
-  deinit {
-    let nostrData = nostrData
-    let activityObserverID = activityObserverID
-    let profileObserverID = profileObserverID
-    if let storeObserverID {
-      RelayEventIngester.shared.removeObserver(storeObserverID)
-    }
-    storedEngagementTask?.cancel()
-
-    Task { @MainActor in
-      if let activityObserverID {
-        nostrData?.removePersistedActivityObserver(activityObserverID)
-      }
-      if let profileObserverID {
-        nostrData?.removePersistedProfileObserver(profileObserverID)
-      }
-    }
   }
 }
