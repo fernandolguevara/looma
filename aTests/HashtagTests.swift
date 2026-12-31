@@ -9,6 +9,62 @@ import XCTest
 /// The tappable #hashtags in a post and the My Verse watcher toggle rules —
 /// the two pure pieces the hashtag feed's "Add to My Verse" path relies on.
 final class HashtagTests: XCTestCase {
+  func testLargePostPreviewAndExpansionPreserveTextAndTags() async throws {
+    let content = (0..<500).map { index in
+      "#topic\(index) https://example.org/\(index)#fragment #other\(index) "
+        + String(repeating: "content ", count: 94)
+    }.joined(separator: "\n") + " #日本語"
+    XCTAssertGreaterThan(content.utf8.count, 400_000)
+    let hashtags = NIP24.hashtagNames(in: content)
+    XCTAssertEqual(hashtags.count, 1_001)
+    XCTAssertFalse(hashtags.contains("fragment"))
+    let event = EventViewModel(
+      id: "large-note", pubkey: String(repeating: "1", count: 64), createdAt: Date(),
+      content: content, tags: hashtags.map { NostrTag(id: "t", values: [$0]) },
+      isSensitiveContent: false, sensitiveContentReason: ""
+    )
+    XCTAssertTrue(event.usesPagedText)
+    let renderer = PostTextRenderer()
+    let first = await renderer.preview(for: event)
+    let text = try XCTUnwrap(first.presentation.contentFormatted)
+    XCTAssertLessThanOrEqual(text.characters.count, 1_500)
+    XCTAssertTrue(text.runs.compactMap(\.link).compactMap(NostrInlineText.hashtag(from:)).contains("topic0"))
+    let next = await renderer.next(first.remainder, tags: event.tags)
+    XCTAssertLessThan(next.remainder.utf8.count, first.remainder.utf8.count)
+    XCTAssertTrue(next.remainder.hasSuffix("#日本語"))
+    var state = PostTextPages()
+    state.append(first, for: event.id)
+    state.append(next, for: event.id)
+    XCTAssertEqual(state.pages.count, 2)
+    state.collapse()
+    XCTAssertEqual(state.pages.count, 1)
+    XCTAssertEqual(state.pages.first?.remainder, first.remainder)
+    XCTAssertNil(state.presentation(for: "another-note"))
+    state.append(next, for: "another-note")
+    XCTAssertEqual(state.pages.count, 1)
+    XCTAssertNil(state.presentation(for: event.id))
+    var remaining = content[...]
+    var reconstructed = ""
+    while !remaining.isEmpty {
+      let page = PostTextPage.split(remaining, limit: reconstructed.isEmpty ? 1_500 : 6_000)
+      XCTAssertFalse(page.text.isEmpty)
+      reconstructed += page.text
+      remaining = page.remainder
+    }
+    XCTAssertEqual(reconstructed, content)
+  }
+
+  func testPageBreakKeepsLinksAndHashtagsWhole() {
+    let content = "First 👨‍👩‍👧‍👦 https://example.com/#fragment #café"
+    let first = PostTextPage.split(content[...], limit: 18)
+    XCTAssertEqual(first.text, "First 👨‍👩‍👧‍👦 ")
+    XCTAssertEqual(first.remainder, "https://example.com/#fragment #café")
+    let longWord = String(repeating: "字", count: 2_000)
+    let page = PostTextPage.split(longWord[...], limit: 1_500)
+    XCTAssertEqual(page.text.count, 1_500)
+    XCTAssertEqual(page.remainder.count, 500)
+  }
+
   func testNormalizedHashtagNameTrimsMarkerAndCase() {
     XCTAssertEqual(NostrInlineText.normalizedHashtagName("#Swift"), "swift")
     XCTAssertEqual(NostrInlineText.normalizedHashtagName("swift"), "swift")

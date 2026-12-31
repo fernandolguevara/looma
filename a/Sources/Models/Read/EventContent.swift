@@ -102,8 +102,14 @@ enum WebURLRanges {
     let urlRanges = ranges(in: content)
     guard !urlRanges.isEmpty else { return matches }
 
+    // Both regex results are in source order. Visit each URL at most once.
+    var urls = urlRanges[...]
     return matches.filter { match in
-      !urlRanges.contains { NSLocationInRange(match.range.location, $0) }
+      let location = match.range.location
+      while let url = urls.first, NSMaxRange(url) <= location {
+        urls.removeFirst()
+      }
+      return urls.first.map { location < $0.location } ?? true
     }
   }
 }

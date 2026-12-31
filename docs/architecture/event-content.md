@@ -36,6 +36,13 @@ for a user-initiated YouTube player.
 
 ## Current guarantees
 
+- Feed and thread cards prepare long ordinary notes and comments (over
+  6,000 UTF-8 bytes) off the main actor. They display up to eight lines of a
+  1,500-character preview. Read More reveals the preview and loads up to
+  6,000 additional characters per tap. Attachments appear with their page.
+  Show Less returns to the preview. Page boundaries affect display only.
+  The signed content, tags, hashtag index and thread references stay complete.
+
 - Distinct `note` and `nevent` references are preserved in source order.
 - A quoted or answered note (or referenced NIP-22 `kind: 1111` comment) is looked up by id: the device cache and this device's connected relays, then the public cache (`wss://cache2.primal.net/v1`), then the reference's relay hints and its author's write relays, as the thread screen does. A lookup by id returns the note whether or not it is a reply; hiding replies is a feed rule and never applies to a lookup, while `kind: 1111` comments remain excluded from timeline feeds and preserve their NIP-22 kind and thread target. A note found outside this device's relays is remembered for the session.
 - Distinct `naddr` references to NIP-23 articles (kind 30023) become article
