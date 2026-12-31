@@ -8329,7 +8329,7 @@ final class EventRenderCache: @unchecked Sendable {
     }
 
     let text = NostrInlineText.shorteningAddresses(
-      in: applyingInlineActionsAndEmphasis(
+      in: Self.applyingInlineActionsAndEmphasis(
         to: NostrInlineText.linkingWebAddresses(in: NostrInlineText.displayContent(content))))
     let presentation = EventPresentationModel(
       contentFormatted: text, contentWithoutImageLinks: nil, embeds: [],
