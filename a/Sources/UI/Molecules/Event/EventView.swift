@@ -914,11 +914,15 @@ enum EventTextExpansionPolicy {
   static func collapsedLineLimit(
     for text: String, width: CGFloat, font: UIFont, maximum: Int
   ) -> Int {
-    guard width > 0, text.contains("\n\n") else { return maximum }
+    guard width > 0, maximum > 0, text.contains("\n\n") else { return maximum }
     let storage = NSTextStorage(string: text, attributes: [.font: font])
     let layout = NSLayoutManager()
     let container = NSTextContainer(size: CGSize(width: width, height: .greatestFiniteMagnitude))
     container.lineFragmentPadding = 0
+    // Only the collapsed excerpt matters. Asking an unlimited container for
+    // its glyph range would lay out the entire note before enumeration stops.
+    container.maximumNumberOfLines = maximum
+    container.lineBreakMode = .byWordWrapping
     layout.addTextContainer(container)
     storage.addLayoutManager(layout)
 
@@ -942,7 +946,7 @@ enum EventTextExpansionPolicy {
   }
 }
 
-private struct EventTextFullHeightPreferenceKey: PreferenceKey {
+private struct EventTextOverflowHeightPreferenceKey: PreferenceKey {
   static var defaultValue: CGFloat = 0
 
   static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
@@ -958,12 +962,29 @@ private struct EventTextCollapsedHeightPreferenceKey: PreferenceKey {
   }
 }
 
+/// At most one line beyond the collapsed excerpt. SwiftUI measures the same
+/// attributed text and typography as the visible note, without laying out a
+/// second, unlimited copy just to decide whether Read More is needed.
+struct EventTextOverflowProbe: View {
+  let content: AttributedString
+  let collapsedLineLimit: Int
+
+  var body: some View {
+    Text(content)
+      .font(.body)
+      .lineSpacing(3)
+      .lineLimit(collapsedLineLimit + 1)
+      .fixedSize(horizontal: false, vertical: true)
+      .frame(maxWidth: .infinity, alignment: .leading)
+  }
+}
+
 private struct ExpandableEventText: View {
   private static let collapsedLineLimit = 8
 
   let content: AttributedString
   @Binding var isExpanded: Bool
-  @State private var fullHeight: CGFloat = 0
+  @State private var overflowHeight: CGFloat = 0
   @State private var collapsedHeight: CGFloat = 0
   @State private var textWidth: CGFloat = 0
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -978,8 +999,10 @@ private struct ExpandableEventText: View {
   }
 
   private var canToggleExpansion: Bool {
-    collapsedHeight > 0 && EventTextExpansionPolicy.isTruncated(
-      fullHeight: fullHeight,
+    // Keep Show Less available while an expanded note is remeasured, for
+    // example after rotation or a Dynamic Type change.
+    isExpanded || collapsedHeight > 0 && EventTextExpansionPolicy.isTruncated(
+      fullHeight: overflowHeight,
       collapsedHeight: collapsedHeight
     )
   }
@@ -993,7 +1016,7 @@ private struct ExpandableEventText: View {
         .fixedSize(horizontal: false, vertical: true)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(visibleHeightReader)
-        .background(fullTextMeasurement)
+        .background(overflowMeasurement)
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { textWidth = $0 }
 
       if canToggleExpansion {
@@ -1008,7 +1031,7 @@ private struct ExpandableEventText: View {
         .accessibilityLabel(isExpanded ? "Collapse post" : "Read full post")
       }
     }
-    .onPreferenceChange(EventTextFullHeightPreferenceKey.self) { fullHeight = $0 }
+    .onPreferenceChange(EventTextOverflowHeightPreferenceKey.self) { overflowHeight = $0 }
     .onPreferenceChange(EventTextCollapsedHeightPreferenceKey.self) { height in
       guard !isExpanded else { return }
       collapsedHeight = height
@@ -1024,12 +1047,12 @@ private struct ExpandableEventText: View {
     }
   }
 
-  private var fullTextMeasurement: some View {
-    measuredText
+  private var overflowMeasurement: some View {
+    EventTextOverflowProbe(content: content, collapsedLineLimit: Self.collapsedLineLimit)
       .background(
         GeometryReader { proxy in
           Color.clear.preference(
-            key: EventTextFullHeightPreferenceKey.self,
+            key: EventTextOverflowHeightPreferenceKey.self,
             value: proxy.size.height
           )
         }
@@ -1037,14 +1060,6 @@ private struct ExpandableEventText: View {
       .hidden()
       .allowsHitTesting(false)
       .accessibilityHidden(true)
-  }
-
-  private var measuredText: some View {
-    Text(content)
-      .font(.body)
-      .lineSpacing(3)
-      .fixedSize(horizontal: false, vertical: true)
-      .frame(maxWidth: .infinity, alignment: .leading)
   }
 }
 
@@ -1185,7 +1200,11 @@ struct FeedEventView: View, Equatable {
   let style: FeedEventStyle
   var onInteractionRequiresKey: (() -> Void)?
   private let onResolvedRepost: ((FeedItem) -> Void)?
-  private let presentation: EventPresentationModel
+  private let initialPresentation: EventPresentationModel
+  @State private var pages: PostTextPages
+  private var presentation: EventPresentationModel {
+    pages.presentation(for: event.id) ?? initialPresentation
+  }
 
   @State private var isPublishingFollow = false
   /// A finger is on the reel's progress bar; its footer steps aside.
@@ -1208,7 +1227,6 @@ struct FeedEventView: View, Equatable {
   /// A plain reference on purpose: recording into it never invalidates the view,
   /// so a picture can report its size while SwiftUI is still updating the row.
   @State private var renderedMediaShapes = EventRenderedMediaShapes()
-  @State private var isContentExpanded = false
   @State private var hasRevealedContentWarning = false
 
   init(
@@ -1227,7 +1245,10 @@ struct FeedEventView: View, Equatable {
     self.style = style
     self.onInteractionRequiresKey = onInteractionRequiresKey
     self.onResolvedRepost = onResolvedRepost
-    self.presentation = EventRenderCache.shared.rendered(for: event)
+    let preparedPages = PostTextPages(event: event)
+    self._pages = State(initialValue: preparedPages)
+    self.initialPresentation = preparedPages.presentation(for: event.id)
+      ?? EventRenderCache.shared.rendered(for: event)
   }
 
   static func == (lhs: FeedEventView, rhs: FeedEventView) -> Bool {
@@ -1589,10 +1610,12 @@ struct FeedEventView: View, Equatable {
   private var originalPostContent: some View {
     VStack(alignment: .leading, spacing: 8) {
       VStack(alignment: .leading, spacing: 8) {
-        if let content = presentation.contentWithoutImageLinks ?? presentation.contentFormatted,
-          !content.characters.isEmpty
-        {
-          contentView(for: content)
+        if event.usesPagedText || presentation.hasText {
+          PostBodyText(
+            event: event,
+            content: event.usesPagedText ? nil : presentation.contentWithoutImageLinks ?? presentation.contentFormatted,
+            names: supplement?.mentionProfileNames ?? [:], pages: $pages
+          )
         }
 
         EventEmbeddedReferences(
@@ -2040,34 +2063,6 @@ struct FeedEventView: View, Equatable {
     .usingYouTubeAlternative(for: videoUrl, available: presentation.youTube != nil)
   }
 
-  @ViewBuilder
-  private func contentView(for content: AttributedString) -> some View {
-    let resolvedContent = NostrInlineText.resolvingProfileMentions(
-      in: content,
-      displayNamesByPublicKey: supplement?.mentionProfileNames ?? [:]
-    )
-
-    ExpandableEventText(content: resolvedContent, isExpanded: $isContentExpanded)
-    .padding(.top, 2)
-    .environment(\.openURL, OpenURLAction { url in
-      if let publicKey = NostrInlineText.profilePublicKey(from: url) {
-        navigation.push(.profile(publicKey: publicKey))
-        return .handled
-      }
-
-      if let reference = NostrEventReference(url: url) {
-        navigation.push(.event(reference: reference))
-        return .handled
-      }
-
-      if let hashtag = NostrInlineText.hashtag(from: url) {
-        navigation.push(.hashtag(hashtag: hashtag))
-        return .handled
-      }
-
-      return .systemAction
-    })
-  }
 
   @ViewBuilder
   private func imageView(for imageUrl: URL, fillsFrame: Bool = false) -> some View {
@@ -2883,7 +2878,11 @@ struct EventView: View {
   private let appliesVerticalPadding: Bool
   private let showsActionsMenu: Bool
   private let showsReplyConversation: Bool
-  private let presentation: EventPresentationModel
+  private let initialPresentation: EventPresentationModel
+  @State private var pages: PostTextPages
+  private var presentation: EventPresentationModel {
+    pages.presentation(for: event.id) ?? initialPresentation
+  }
   @Query private var userProfiles: [RUserProfile]
   @Query private var reposterProfiles: [RUserProfile]
   @Query private var mentionedProfiles: [RUserProfile]
@@ -2901,7 +2900,6 @@ struct EventView: View {
   /// A plain reference on purpose: recording into it never invalidates the view,
   /// so a picture can report its size while SwiftUI is still updating the row.
   @State private var renderedMediaShapes = EventRenderedMediaShapes()
-  @State private var isContentExpanded = false
   @State private var hasRevealedContentWarning = false
   @State private var deletionTarget: NostrEventReference?
 
@@ -2950,7 +2948,10 @@ struct EventView: View {
     self.appliesVerticalPadding = appliesVerticalPadding
     self.showsActionsMenu = showsActionsMenu
     self.showsReplyConversation = showsReplyConversation
-    self.presentation = EventRenderCache.shared.rendered(for: event)
+    let preparedPages = PostTextPages(event: event)
+    self._pages = State(initialValue: preparedPages)
+    self.initialPresentation = preparedPages.presentation(for: event.id)
+      ?? EventRenderCache.shared.rendered(for: event)
 
 
     let profilePublicKey = event.pubkey
@@ -3058,10 +3059,12 @@ struct EventView: View {
             publicKey: event.pubkey
           )
         )
-      } else if let content = presentation.contentWithoutImageLinks ?? presentation.contentFormatted,
-        !content.characters.isEmpty
-      {
-        contentView(for: content)
+      } else if event.usesPagedText || presentation.hasText {
+        PostBodyText(
+          event: event,
+          content: event.usesPagedText ? nil : presentation.contentWithoutImageLinks ?? presentation.contentFormatted,
+          names: mentionProfileNames, pages: $pages
+        )
       }
 
       EventEmbeddedReferences(
@@ -3390,34 +3393,6 @@ struct EventView: View {
     .usingYouTubeAlternative(for: videoUrl, available: presentation.youTube != nil)
   }
 
-  @ViewBuilder
-  private func contentView(for content: AttributedString) -> some View {
-    let resolvedContent = NostrInlineText.resolvingProfileMentions(
-      in: content,
-      displayNamesByPublicKey: mentionProfileNames
-    )
-
-    ExpandableEventText(content: resolvedContent, isExpanded: $isContentExpanded)
-    .padding(.top, 2)
-    .environment(\.openURL, OpenURLAction { url in
-      if let publicKey = NostrInlineText.profilePublicKey(from: url) {
-        navigation.push(.profile(publicKey: publicKey))
-        return .handled
-      }
-
-      if let reference = NostrEventReference(url: url) {
-        navigation.push(.event(reference: reference))
-        return .handled
-      }
-
-      if let hashtag = NostrInlineText.hashtag(from: url) {
-        navigation.push(.hashtag(hashtag: hashtag))
-        return .handled
-      }
-
-      return .systemAction
-    })
-  }
 
   private var userPublicKeyBech32: String {
     bech32_pubkey(event.pubkey) ?? event.pubkey
@@ -7812,6 +7787,226 @@ enum NIP92MediaMetadata {
   }
 }
 
+/// Only ordinary long notes use paged text. Typed posts own their own captions and media.
+extension EventViewModel {
+  var usesPagedText: Bool {
+    typedContent == nil && unresolvedRepostReference == nil && repostedArticle == nil
+      && repostedAddress == nil && (kind == 1 || kind == 1111) && content.utf8.count > 6_000
+  }
+}
+
+struct PostTextPage {
+  let presentation: EventPresentationModel
+  let remainder: Substring
+
+  static func split(_ source: Substring, limit: Int) -> (text: Substring, remainder: Substring) {
+    let prefix = source.prefix(limit)
+    guard prefix.endIndex != source.endIndex else { return (source, source[source.endIndex...]) }
+    // Keep links, hashtags and references whole at normal page boundaries.
+    let end = prefix.lastIndex(where: \.isWhitespace).map { source.index(after: $0) } ?? prefix.endIndex
+    return (source[..<end], source[end...])
+  }
+}
+
+/// NSCache supports concurrent reads and writes. Pages are immutable once
+/// inserted, so a cell can read a prefetched page before its first layout.
+private final class PostTextPreviewCache: @unchecked Sendable {
+  private final class Entry {
+    let page: PostTextPage
+    init(_ page: PostTextPage) { self.page = page }
+  }
+  private let previews = NSCache<NSString, Entry>()
+
+  init() {
+    previews.totalCostLimit = 8 * 1_024 * 1_024
+    previews.countLimit = 64
+  }
+
+  func removeAll() { previews.removeAllObjects() }
+
+  func preview(for event: EventViewModel) -> PostTextPage {
+    let key = event.id as NSString
+    if let cached = previews.object(forKey: key) { return cached.page }
+    let image = InlineNoteImage.match(in: event.content)
+    let source = image?.displayText ?? event.content
+    let split = PostTextPage.split(source[...], limit: 1_500)
+    let model = EventRenderCache.shared.render(content: String(split.text), tags: event.tags)
+    let page = PostTextPage(presentation: EventPresentationModel(
+      contentFormatted: model.contentFormatted, contentWithoutImageLinks: model.contentWithoutImageLinks,
+      embeds: model.embeds, mediaDimensions: model.mediaDimensions,
+      inlineImage: image.flatMap { UIImage(data: $0.data) } ?? model.inlineImage, soundCloud: model.soundCloud
+    ), remainder: split.remainder)
+    previews.setObject(Entry(page), forKey: key, cost: event.content.utf8.count + model.textCost)
+    return page
+  }
+}
+
+/// Prefetch and subsequent pages run on this actor. First layout reads the
+/// shared cache synchronously; a cold miss prepares only the bounded excerpt,
+/// never an empty/spinner row that grows after a task starts.
+actor PostTextRenderer {
+  static let shared = PostTextRenderer()
+  private nonisolated let previews = PostTextPreviewCache()
+
+  func removeAll() { previews.removeAll() }
+
+  nonisolated func initialPage(for event: EventViewModel) -> PostTextPage {
+    previews.preview(for: event)
+  }
+
+  func preview(for event: EventViewModel) -> PostTextPage {
+    initialPage(for: event)
+  }
+
+  func next(_ source: Substring, tags: [NostrTag]) -> PostTextPage {
+    let split = PostTextPage.split(source, limit: 6_000)
+    return PostTextPage(
+      presentation: EventRenderCache.shared.render(content: String(split.text), tags: tags),
+      remainder: split.remainder
+    )
+  }
+}
+
+extension EventPresentationModel {
+  fileprivate var textCost: Int {
+    let runs = (contentFormatted?.runs.count ?? 0) + (contentWithoutImageLinks?.runs.count ?? 0)
+    return runs * 128
+  }
+}
+
+private struct PostBodyText: View {
+  @EnvironmentObject private var navigation: AppNavigation
+  let event: EventViewModel
+  let content: AttributedString?
+  let names: [String: String]
+  @Binding var pages: PostTextPages
+  @State private var isContentExpanded = false
+
+  var body: some View {
+    Group {
+      if let content {
+        let resolved = NostrInlineText.resolvingProfileMentions(in: content, displayNamesByPublicKey: names)
+        ExpandableEventText(content: resolved, isExpanded: $isContentExpanded)
+      } else {
+        PagedPostText(event: event, names: names, state: $pages)
+          .id(event.id)
+      }
+    }
+    .padding(.top, 2)
+    .environment(\.openURL, OpenURLAction { url in
+      if let publicKey = NostrInlineText.profilePublicKey(from: url) {
+        navigation.push(.profile(publicKey: publicKey))
+        return .handled
+      }
+
+      if let reference = NostrEventReference(url: url) {
+        navigation.push(.event(reference: reference))
+        return .handled
+      }
+
+      if let hashtag = NostrInlineText.hashtag(from: url) {
+        navigation.push(.hashtag(hashtag: hashtag))
+        return .handled
+      }
+
+      return .systemAction
+    })
+  }
+}
+
+struct PostTextPages {
+  private(set) var eventID: String?
+  private(set) var pages: [PostTextPage] = []
+  private(set) var isExpanded = false
+  private var attachments: EventPresentationModel?
+
+  init() {}
+
+  init(event: EventViewModel) {
+    guard event.usesPagedText else { return }
+    append(PostTextRenderer.shared.initialPage(for: event), for: event.id)
+  }
+
+  func presentation(for id: String) -> EventPresentationModel? {
+    eventID == id ? attachments : nil
+  }
+
+  mutating func append(_ page: PostTextPage, for id: String) {
+    if eventID != id {
+      eventID = id
+      pages = []
+      isExpanded = false
+    }
+    pages.append(page)
+    let first = pages[0].presentation
+    attachments = EventPresentationModel(
+      contentFormatted: first.contentFormatted, contentWithoutImageLinks: first.contentWithoutImageLinks,
+      embeds: pages.flatMap { $0.presentation.embeds }, mediaDimensions: first.mediaDimensions,
+      inlineImage: first.inlineImage, soundCloud: pages.lazy.compactMap { $0.presentation.soundCloud }.first
+    )
+  }
+
+  mutating func expand() {
+    guard !pages.isEmpty else { return }
+    isExpanded = true
+  }
+
+  mutating func collapse() {
+    pages = Array(pages.prefix(1))
+    attachments = pages.first?.presentation
+    isExpanded = false
+  }
+}
+
+struct PagedPostText: View {
+  let event: EventViewModel
+  let names: [String: String]
+  @Binding var state: PostTextPages
+  @State private var loadingMore = false
+
+  private var pages: [PostTextPage] {
+    state.eventID == event.id ? state.pages : []
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: EventCardLayoutMetrics.contentSpacing) {
+      ForEach(pages.indices, id: \.self) { index in
+        let page = pages[index].presentation
+        if let text = page.contentWithoutImageLinks ?? page.contentFormatted, !text.characters.isEmpty {
+          Text(NostrInlineText.resolvingProfileMentions(in: text, displayNamesByPublicKey: names))
+            .font(.body)
+            .lineSpacing(3)
+            .lineLimit(state.isExpanded ? nil : 8)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+      }
+      if loadingMore {
+        ProgressView().accessibilityLabel("Loading post")
+      } else if let last = pages.last, !state.isExpanded || !last.remainder.isEmpty {
+        Button("Read More") {
+          state.expand()
+          loadingMore = !last.remainder.isEmpty
+        }
+        .buttonStyle(.expandText)
+      }
+      if state.isExpanded {
+        Button("Show Less") {
+          loadingMore = false
+          state.collapse()
+        }
+        .buttonStyle(.expandText)
+      }
+    }
+    .task(id: loadingMore) {
+      guard loadingMore, let last = pages.last, !last.remainder.isEmpty else { return }
+      let page = await PostTextRenderer.shared.next(last.remainder, tags: event.tags)
+      guard !Task.isCancelled else { return }
+      state.append(page, for: event.id)
+      loadingMore = false
+    }
+  }
+}
+
 private final class EventPresentationBox {
   let value: EventPresentationModel
 
@@ -7837,6 +8032,7 @@ final class EventRenderCache: @unchecked Sendable {
 
   func removeAll() {
     cache.removeAllObjects()
+    Task { await PostTextRenderer.shared.removeAll() }
   }
 
   /// Parses, off the main thread, the events a list is about to show, so their
@@ -7856,7 +8052,11 @@ final class EventRenderCache: @unchecked Sendable {
     guard !inputs.isEmpty else { return }
     prerenderQueue.async {
       for input in inputs {
-        _ = self.rendered(for: input)
+        if input.usesPagedText {
+          Task(priority: .utility) { _ = await PostTextRenderer.shared.preview(for: input) }
+        } else {
+          _ = self.rendered(for: input)
+        }
       }
     }
   }
@@ -7884,7 +8084,7 @@ final class EventRenderCache: @unchecked Sendable {
     }
   }
 
-  private static let emptyPresentation = EventPresentationModel(
+  fileprivate static let emptyPresentation = EventPresentationModel(
     contentFormatted: nil, contentWithoutImageLinks: nil, embeds: [],
     mediaDimensions: [:], inlineImage: nil, soundCloud: nil
   )
@@ -7900,12 +8100,12 @@ final class EventRenderCache: @unchecked Sendable {
     }
 
     let rendered = render(content: content, tags: tags)
-    let contentCost = max(content.utf8.count * 4, 1)
+    let contentCost = max(content.utf8.count * 4, 1) + rendered.textCost
     cache.setObject(EventPresentationBox(rendered), forKey: cacheKey, cost: contentCost)
     return rendered
   }
 
-  private func render(content: String, tags: [NostrTag]) -> EventPresentationModel {
+  fileprivate func render(content: String, tags: [NostrTag]) -> EventPresentationModel {
     let mediaDimensions = NIP92MediaMetadata.dimensionsByURL(from: tags)
     let mediaMIMETypes = NIP92MediaMetadata.mimeTypesByURL(from: tags)
     let inlineImageMatch = InlineNoteImage.match(in: content)

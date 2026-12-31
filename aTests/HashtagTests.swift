@@ -2,6 +2,8 @@ import Combine
 import GRDB
 import NostrKit
 import SwiftData
+import SwiftUI
+import UIKit
 import XCTest
 
 @testable import a
@@ -9,6 +11,125 @@ import XCTest
 /// The tappable #hashtags in a post and the My Verse watcher toggle rules —
 /// the two pure pieces the hashtag feed's "Add to My Verse" path relies on.
 final class HashtagTests: XCTestCase {
+  @MainActor
+  func testLongSinglePageEmojiNoteCanExpandAndCollapse() throws {
+    let event = EventViewModel(
+      id: UUID().uuidString, pubkey: String(repeating: "1", count: 64), createdAt: Date(),
+      content: String(repeating: "👨‍👩‍👧‍👦", count: 400), tags: [],
+      isSensitiveContent: false, sensitiveContentReason: ""
+    )
+    XCTAssertTrue(event.usesPagedText)
+    var pages = PostTextPages(event: event)
+    XCTAssertEqual(pages.pages.count, 1)
+    XCTAssertTrue(try XCTUnwrap(pages.pages.first).remainder.isEmpty)
+    XCTAssertFalse(pages.isExpanded)
+
+    func height(_ state: PostTextPages) -> CGFloat {
+      UIHostingController(rootView:
+        PagedPostText(event: event, names: [:], state: .constant(state))
+      ).sizeThatFits(in: CGSize(width: 340, height: 100_000)).height
+    }
+    let collapsed = height(pages)
+    let first = try XCTUnwrap(pages.pages.first?.presentation.contentFormatted)
+    let reference = UIHostingController(rootView:
+      EventTextOverflowProbe(content: first, collapsedLineLimit: 8)
+    ).sizeThatFits(in: CGSize(width: 340, height: 100_000)).height
+    XCTAssertLessThanOrEqual(collapsed, reference + 44)
+
+    pages.expand()
+    XCTAssertTrue(pages.isExpanded)
+    XCTAssertGreaterThan(height(pages), collapsed + 100)
+    pages.collapse()
+    XCTAssertFalse(pages.isExpanded)
+    XCTAssertEqual(height(pages), collapsed, accuracy: 0.5)
+  }
+
+  @MainActor
+  func testColdAndPrefetchedLongNotesHaveTheSameFirstLayout() async throws {
+    let event = EventViewModel(
+      id: UUID().uuidString, pubkey: String(repeating: "1", count: 64), createdAt: Date(),
+      content: String(repeating: "#TOPIC https://example.com/search\n", count: 1000), tags: [],
+      isSensitiveContent: false, sensitiveContentReason: ""
+    )
+    await PostTextRenderer.shared.removeAll()
+    let cold = PostTextPages(event: event)
+    XCTAssertEqual(cold.pages.count, 1)
+    XCTAssertNotNil(cold.presentation(for: event.id))
+    XCTAssertFalse(try XCTUnwrap(cold.pages.first).remainder.isEmpty)
+
+    _ = await PostTextRenderer.shared.preview(for: event)
+    let warm = PostTextPages(event: event)
+    XCTAssertEqual(warm.pages.count, 1)
+    XCTAssertEqual(cold.pages.first?.presentation.contentFormatted, warm.pages.first?.presentation.contentFormatted)
+
+    for typeSize in [DynamicTypeSize.large, .accessibility3] {
+      func height(_ state: PostTextPages) -> CGFloat {
+        UIHostingController(rootView:
+          PagedPostText(event: event, names: [:], state: .constant(state))
+            .dynamicTypeSize(typeSize)
+        ).sizeThatFits(in: CGSize(width: 340, height: 100_000)).height
+      }
+      XCTAssertGreaterThan(height(cold), 100)
+      XCTAssertEqual(height(cold), height(warm), accuracy: 0.5)
+    }
+  }
+
+  func testLargePostPreviewAndExpansionPreserveTextAndTags() async throws {
+    let content = (0..<500).map { index in
+      "#topic\(index) https://example.org/\(index)#fragment #other\(index) "
+        + String(repeating: "content ", count: 94)
+    }.joined(separator: "\n") + " #日本語"
+    XCTAssertGreaterThan(content.utf8.count, 400_000)
+    let hashtags = NIP24.hashtagNames(in: content)
+    XCTAssertEqual(hashtags.count, 1_001)
+    XCTAssertFalse(hashtags.contains("fragment"))
+    let event = EventViewModel(
+      id: "large-note", pubkey: String(repeating: "1", count: 64), createdAt: Date(),
+      content: content, tags: hashtags.map { NostrTag(id: "t", values: [$0]) },
+      isSensitiveContent: false, sensitiveContentReason: ""
+    )
+    XCTAssertTrue(event.usesPagedText)
+    let renderer = PostTextRenderer()
+    let first = await renderer.preview(for: event)
+    let text = try XCTUnwrap(first.presentation.contentFormatted)
+    XCTAssertLessThanOrEqual(text.characters.count, 1_500)
+    XCTAssertTrue(text.runs.compactMap(\.link).compactMap(NostrInlineText.hashtag(from:)).contains("topic0"))
+    let next = await renderer.next(first.remainder, tags: event.tags)
+    XCTAssertLessThan(next.remainder.utf8.count, first.remainder.utf8.count)
+    XCTAssertTrue(next.remainder.hasSuffix("#日本語"))
+    var state = PostTextPages()
+    state.append(first, for: event.id)
+    state.append(next, for: event.id)
+    XCTAssertEqual(state.pages.count, 2)
+    state.collapse()
+    XCTAssertEqual(state.pages.count, 1)
+    XCTAssertEqual(state.pages.first?.remainder, first.remainder)
+    XCTAssertNil(state.presentation(for: "another-note"))
+    state.append(next, for: "another-note")
+    XCTAssertEqual(state.pages.count, 1)
+    XCTAssertNil(state.presentation(for: event.id))
+    var remaining = content[...]
+    var reconstructed = ""
+    while !remaining.isEmpty {
+      let page = PostTextPage.split(remaining, limit: reconstructed.isEmpty ? 1_500 : 6_000)
+      XCTAssertFalse(page.text.isEmpty)
+      reconstructed += page.text
+      remaining = page.remainder
+    }
+    XCTAssertEqual(reconstructed, content)
+  }
+
+  func testPageBreakKeepsLinksAndHashtagsWhole() {
+    let content = "First 👨‍👩‍👧‍👦 https://example.com/#fragment #café"
+    let first = PostTextPage.split(content[...], limit: 18)
+    XCTAssertEqual(first.text, "First 👨‍👩‍👧‍👦 ")
+    XCTAssertEqual(first.remainder, "https://example.com/#fragment #café")
+    let longWord = String(repeating: "字", count: 2_000)
+    let page = PostTextPage.split(longWord[...], limit: 1_500)
+    XCTAssertEqual(page.text.count, 1_500)
+    XCTAssertEqual(page.remainder.count, 500)
+  }
+
   func testNormalizedHashtagNameTrimsMarkerAndCase() {
     XCTAssertEqual(NostrInlineText.normalizedHashtagName("#Swift"), "swift")
     XCTAssertEqual(NostrInlineText.normalizedHashtagName("swift"), "swift")

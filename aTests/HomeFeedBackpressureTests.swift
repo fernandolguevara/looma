@@ -3256,9 +3256,82 @@ final class SigningActionPolicyTests: XCTestCase {
 
 @MainActor
 final class FeedCollectionScrollingTests: XCTestCase {
+  func testCollapsingPastTheReadingPointKeepsTheCurrentPostVisible() async throws {
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+    let window = UIWindow(windowScene: scene)
+    let model = Model(rows: [Row(id: "before", height: 300), Row(id: "reading", height: 1500)]
+      + Self.rows("after", count: 20))
+    let contentHeight = ContentHeight(1500)
+    let host = UIHostingController(rootView: Harness(model: model, contentHeight: contentHeight))
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer { window.isHidden = true }
+    try await settle()
+    let list = try XCTUnwrap(host.view.firstFeedSubview(ofType: UICollectionView.self))
+    let index = IndexPath(item: 1, section: 0)
+    let frame = try XCTUnwrap(list.layoutAttributesForItem(at: index)).frame
+    list.setContentOffset(
+      CGPoint(x: 0, y: frame.minY + 1200 - list.adjustedContentInset.top), animated: false
+    )
+    try await settle()
+    contentHeight.height = 200
+    try await settle()
+    XCTAssertEqual(try XCTUnwrap(list.layoutAttributesForItem(at: index)).frame.height, 200, accuracy: 1)
+    let collapsed = try XCTUnwrap(list.layoutAttributesForItem(at: index)).frame
+    let viewportTop = list.contentOffset.y + list.adjustedContentInset.top
+    let viewportBottom = list.contentOffset.y + list.bounds.height - list.adjustedContentInset.bottom
+    XCTAssertGreaterThan(collapsed.maxY, viewportTop)
+    XCTAssertLessThan(collapsed.minY, viewportBottom)
+  }
+
+  func testHydratedPostResizesWithoutOverlappingFollowingRows() async throws {
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+    let window = UIWindow(windowScene: scene)
+    let model = Model(rows: [Row(id: "before", height: 300), Row(id: "reading", height: 900)]
+      + Self.rows("after", count: 20))
+    let contentHeight = ContentHeight(900)
+    let host = UIHostingController(rootView: Harness(model: model, contentHeight: contentHeight))
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer { window.isHidden = true }
+    try await settle()
+    let list = try XCTUnwrap(host.view.firstFeedSubview(ofType: UICollectionView.self))
+    let index = IndexPath(item: 1, section: 0)
+    let frame = try XCTUnwrap(list.layoutAttributesForItem(at: index)).frame
+    list.setContentOffset(
+      CGPoint(x: 0, y: frame.minY + 100 - list.adjustedContentInset.top), animated: false
+    )
+    try await settle()
+
+    // Update the hosted content itself, without changing the feed row or
+    // reconfiguring its cell, as an asynchronous attachment does.
+    for height: CGFloat in [1500, 900, 1800, 900] {
+      contentHeight.height = height
+      try await settle()
+      let resizedFrame = try XCTUnwrap(list.layoutAttributesForItem(at: index)).frame
+      XCTAssertEqual(resizedFrame.height, height, accuracy: 1)
+      let followingFrame = try XCTUnwrap(list.layoutAttributesForItem(at: IndexPath(item: 2, section: 0))).frame
+      XCTAssertGreaterThanOrEqual(followingFrame.minY, resizedFrame.maxY, "Hydrated content must push subsequent rows down instead of overlapping them.")
+      let viewportTop = list.contentOffset.y + list.adjustedContentInset.top
+      let viewportBottom = list.contentOffset.y + list.bounds.height - list.adjustedContentInset.bottom
+      XCTAssertGreaterThan(resizedFrame.maxY, viewportTop, "Hydration must retain the post being read.")
+      XCTAssertLessThan(resizedFrame.minY, viewportBottom)
+    }
+  }
+
   private struct Row: Identifiable, Equatable {
     let id: String
     let height: CGFloat
+  }
+
+  private final class ContentHeight: ObservableObject {
+    @Published var height: CGFloat
+    init(_ height: CGFloat) { self.height = height }
+  }
+
+  private struct ResizingContent: View {
+    @ObservedObject var model: ContentHeight
+    var body: some View { Color.blue.frame(height: model.height) }
   }
 
   private final class Model: ObservableObject {
@@ -3294,6 +3367,7 @@ final class FeedCollectionScrollingTests: XCTestCase {
 
   private struct Harness: View {
     @ObservedObject var model: Model
+    var contentHeight: ContentHeight? = nil
     var onPull: (CGFloat, Bool) -> Void = { _, _ in }
     var onDragEnded: () -> Void = {}
 
@@ -3304,7 +3378,13 @@ final class FeedCollectionScrollingTests: XCTestCase {
         scrollToTopRequest: model.scrollToTopRequest,
         rowSpacing: 20,
         contentInsets: NSDirectionalEdgeInsets(top: 16, leading: 0, bottom: 16, trailing: 0),
-        rowContent: { row in Color.blue.frame(height: row.height) },
+        rowContent: { row in
+          if row.id == "reading", let contentHeight {
+            ResizingContent(model: contentHeight)
+          } else {
+            Color.blue.frame(height: row.height)
+          }
+        },
         footerContent: { _ in Color.clear.frame(height: 44) },
         onNearEnd: { model.nearEndCount += 1 },
         onPull: onPull,
