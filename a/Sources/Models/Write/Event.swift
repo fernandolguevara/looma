@@ -1608,17 +1608,14 @@ enum NIP24 {
     return hashtags
   }
 
-  /// Letters and digits of any script, so `#café` is one whole tag. A `#` tag
-  /// may also join them with `&` (`#B&W`), but not with an HTML entity such as
-  /// `&nbsp;`, and a `&` at the end is punctuation. `$` tags never hold a `&`.
+  /// Letters and digits of any script, so `#café` is one whole tag. `&` joins
+  /// parts when letters or digits sit on both sides (`#B&W`), for `#` and `$`.
   private static let hashtagRegex: NSRegularExpression? = {
     let first = #"[\p{L}\p{N}_]"#
     let rest = #"[\p{L}\p{M}\p{N}_-]"#
-    let ampersand =
-      #"(?<=[\p{L}\p{M}\p{N}])&(?=[\p{L}\p{N}])(?!(?:amp|lt|gt|quot|apos|nbsp);)"#
+    let ampersand = #"(?<=[\p{L}\p{M}\p{N}])&(?=[\p{L}\p{N}])"#
     return try? NSRegularExpression(
-      pattern: #"(?<![\p{L}\p{M}\p{N}_])[$#]"#
-        + "((?<=#)\(first)(?:\(rest)|\(ampersand)){0,63}|(?<=\\$)\(first)\(rest){0,63})"
+      pattern: #"(?<![\p{L}\p{M}\p{N}_])[$#](\#(first)(?:\#(rest)|\#(ampersand)){0,63})"#
     )
   }()
 

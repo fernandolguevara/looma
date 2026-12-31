@@ -256,8 +256,8 @@ control their own copies.
   by a whole tag written in its text (`NIP24.hashtagNames`), never by a
   substring: `#ai` does not select "again".
 - Written hashtags use letters and digits of any script (`#café`), the same for
-  links and published `t` tags. A `&` between two of them joins one tag
-  (`#B&W`); one that joins nothing, or starts an HTML entity, ends it. Text
+  links and published `t` tags. A `&` with letters or digits on both sides
+  joins one tag (`#B&W`, `$btc&eth`); a trailing or standalone `&` ends it. Text
   inside a web address is never a hashtag. A local derived index includes text hashtags in cached feed pages without
   adding tags to signed events. Relay hashtag requests still use signed `t`
   tags because those are what standard Nostr relay filters can select.

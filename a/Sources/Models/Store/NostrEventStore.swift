@@ -183,7 +183,10 @@ final class NostrEventStore: @unchecked Sendable {
     }
     // `#B&W` used to be indexed as `b`.
     migrator.registerMigration("feed-text-hashtags-ampersand") { db in
-      try indexStoredFeedHashtags(where: "instr(json, '#') > 0 AND instr(json, '&') > 0", db: db)
+      try indexStoredFeedHashtags(
+        where: "(instr(json, '#') > 0 OR instr(json, '$') > 0) AND instr(json, '&') > 0",
+        db: db
+      )
     }
     return migrator
   }

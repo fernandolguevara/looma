@@ -212,8 +212,8 @@ final class HashtagTests: XCTestCase {
 
   func testAnAmpersandThatJoinsNothingEndsTheHashtag() {
     XCTAssertEqual(
-      NIP24.hashtagNames(in: "#art& #music&#film #food&nbsp;now #R&B; $btc&eth"),
-      ["art", "music", "film", "food", "r&b", "btc"]
+      NIP24.hashtagNames(in: "#art& #music&#film #R&B; $btc&eth"),
+      ["art", "music", "film", "r&b", "btc&eth"]
     )
   }
 
