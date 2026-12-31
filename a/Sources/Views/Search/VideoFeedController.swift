@@ -22,7 +22,7 @@ final class VideoFeedController: ObservableObject {
   static let pageSize = 40
   static let initialBatchSize = 15
   static let olderBatchSize = 12
-  private static let cacheScanLimit = 400
+  private nonisolated static let cacheScanLimit = 400
   static let maximumConcurrentChecks = 4
   static let posterPixelSize: CGFloat = 1_080
 
@@ -58,7 +58,6 @@ final class VideoFeedController: ObservableObject {
     guard self.nostrData == nil else { return }
     self.nostrData = nostrData
     history = VideoFeedHistory()
-    showCachedVideos()
     load(.initial)
   }
 
@@ -93,6 +92,13 @@ final class VideoFeedController: ObservableObject {
     loadTask = Task { [weak self] in
       await previousTask?.value
       guard let self, self.generation == generation, !Task.isCancelled else { return }
+
+      if mode == .initial {
+        // Stored videos are listed even if a refresh replaced this load: the
+        // refresh waits for this task and then starts from them.
+        await self.showCachedVideos()
+        guard self.generation == generation, !Task.isCancelled else { return }
+      }
 
       let refreshing = mode == .refresh
       let refreshFloor = refreshing ? self.items.first?.item.createdAtTimestamp : nil
@@ -208,22 +214,46 @@ final class VideoFeedController: ObservableObject {
     likes.request(eventIDs: items.map(\.id), nostrData: nostrData)
   }
 
-  private func showCachedVideos() {
-    let candidates = VideoNoteDetection.videoItems(
-      in: HomeFeedController.cachedItems(
-        scope: source.scope,
-        through: Date().addingTimeInterval(TextNoteFeedPolicy.maximumFutureSkew),
-        limit: Self.cacheScanLimit,
-        fetchLimit: Self.cacheScanLimit * 2
-      )
-    ).filter(isVisibleCandidate)
-    let ready = checksPlayability
-      ? candidates.filter { ChatMediaDerivativeStore.shared.storedPoster(for: $0.videoURL) != nil }
-      : candidates
+  private func showCachedVideos() async {
+    let stored = await Self.storedVideos(scope: source.scope, checksPosters: checksPlayability)
+    let candidates = stored.filter { isVisibleCandidate($0.video) }
+    let ready = candidates.filter(\.isReady).map(\.video)
     items = Array(VideoNoteDetection.merged(items, adding: ready).prefix(Self.initialBatchSize))
     let listed = Set(items.map(\.id))
-    backlog.enqueue(candidates.filter { !listed.contains($0.id) })
+    backlog.enqueue(candidates.map(\.video).filter { !listed.contains($0.id) })
     requestLikes()
+  }
+
+  struct StoredVideo: Sendable {
+    let video: VideoFeedItem
+    /// It can be listed at once: its poster is on disk, or posters are not checked.
+    let isReady: Bool
+  }
+
+  /// The videos of the newest stored notes. Reading, decoding and scanning
+  /// hundreds of notes takes long enough to freeze the screen, so it never
+  /// runs on the main thread.
+  nonisolated static func storedVideos(
+    scope: FeedScope,
+    checksPosters: Bool,
+    store: NostrEventStore = .shared
+  ) async -> [StoredVideo] {
+    await Task.detached(priority: .userInitiated) {
+      VideoNoteDetection.videoItems(
+        in: HomeFeedController.cachedItems(
+          scope: scope,
+          through: Date().addingTimeInterval(TextNoteFeedPolicy.maximumFutureSkew),
+          limit: cacheScanLimit,
+          fetchLimit: cacheScanLimit * 2,
+          store: store
+        )
+      ).map { video in
+        StoredVideo(
+          video: video,
+          isReady: !checksPosters || ChatMediaDerivativeStore.shared.storedPoster(for: video.videoURL) != nil
+        )
+      }
+    }.value
   }
 
   func isVisibleCandidate(_ video: VideoFeedItem) -> Bool {
