@@ -593,9 +593,8 @@ class NostrData: ObservableObject {
   func scheduleProfileCacheMaintenance(protecting publicKeys: Set<String>) {
     guard profileCacheMaintenanceTask == nil else { return }
 
-    let maintenance = ProfileCacheMaintenance(modelContainer: modelContainer)
-    profileCacheMaintenanceTask = Task { @MainActor [weak self] in
-      let result = await maintenance.prune(protecting: publicKeys)
+    profileCacheMaintenanceTask = Task { @MainActor [weak self, modelContainer] in
+      let result = await ProfileCacheMaintenance.run(modelContainer: modelContainer, protecting: publicKeys)
 
       #if DEBUG
         if let errorDescription = result.errorDescription {
