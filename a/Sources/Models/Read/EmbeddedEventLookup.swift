@@ -542,7 +542,7 @@ struct EventReferenceLookupJob: Job {
     return JobKey("event-reference:\(reference.id):\(kind):\(author):\(relayAccess):\(repostEventID ?? ""):\(reference.relayHints)")
   }
 
-  static func isSupportedOriginalKind(_ kind: Int) -> Bool {
+  nonisolated static func isSupportedOriginalKind(_ kind: Int) -> Bool {
     kind == 1 || kind == 1111 || kind == NostrAddressReference.articleKind
       || LookupOnlyEventKind.contains(kind)
   }

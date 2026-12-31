@@ -1260,6 +1260,54 @@ final class EmbeddedEventTests: XCTestCase {
     XCTAssertEqual(links.last, URL(string: "https://example.com/a.jpg"))
   }
 
+  /// Tags of a published kind 22 (9933088e…e567): the video is a YouTube page and
+  /// the type describes its thumbnail.
+  func testShortVideoOnYouTubePlaysAsYouTube() throws {
+    let posted = try event(
+      kind: 22,
+      publicKey: alice,
+      tags: [
+        ["title", "Frankfurt wird sich ärgern"],
+        [
+          "imeta", "url https://www.youtube.com/watch?v=Q88iYSU4FN8",
+          "image https://i.ytimg.com/vi/Q88iYSU4FN8/hqdefault.jpg", "m image/jpeg",
+        ],
+      ],
+      content: "#zdfsportstudio https://www.youtube.com/watch?v=Q88iYSU4FN8"
+    )
+    let video = try XCTUnwrap(NostrVideoPost(event: posted))
+    XCTAssertTrue(video.isShort)
+    let presentation = EventPresentationModel(videoPost: video, tags: [])
+    XCTAssertEqual(presentation.youTube?.videoID, "Q88iYSU4FN8")
+    XCTAssertNil(presentation.videoUrl)
+    // The reel plays files only.
+    XCTAssertNil(VideoNoteDetection.videoURL(for: try XCTUnwrap(FeedItem(networkEvent: posted))))
+  }
+
+  func testShortVideoCaptionKeepsItsLinksAndNames() throws {
+    let npub = try XCTUnwrap(bech32_pubkey(alice))
+    let video = try XCTUnwrap(NostrVideoPost(event: try event(
+      kind: 22,
+      publicKey: bob,
+      tags: [
+        ["title", "Morning ride"],
+        ["imeta", "url https://example.com/ride.mp4", "m video/mp4"],
+      ],
+      content: "With nostr:\(npub) https://example.com/watch/ride #cycling"
+    )))
+    let text = NostrInlineText.resolvingProfileMentions(
+      in: EventRenderCache.shared.videoCaption(id: UUID().uuidString, video: video),
+      displayNamesByPublicKey: [alice: "Alice"]
+    )
+    XCTAssertEqual(
+      String(text.characters), "Morning ride\nWith @Alice example.com/watch… #cycling")
+    let links = text.runs.compactMap(\.link)
+    XCTAssertEqual(links.count, 3)
+    XCTAssertEqual(links.first.flatMap(NostrInlineText.profilePublicKey), alice)
+    XCTAssertTrue(links.contains(try XCTUnwrap(URL(string: "https://example.com/watch/ride"))))
+    XCTAssertEqual(links.last.flatMap(NostrInlineText.hashtag), "cycling")
+  }
+
   @MainActor
   func testUnsupportedEventKindsResolveExplicitlyInsteadOfNotFound() async throws {
     let store = try NostrEventStore(writer: DatabaseQueue())

@@ -820,6 +820,38 @@ final class ThreadProtocolTests: XCTestCase {
     )
   }
 
+  /// A `note` link carries no kind and an `nevent` link may not either, so the
+  /// kind of its target is a guess that must not reject the real event.
+  func testLinkWithoutKindOpensAShortVideo() throws {
+    let video = try NostrEventFactory.signedEvent(
+      privateKeyHex: String(repeating: "1", count: 64),
+      kind: .custom(22),
+      tags: [
+        EventTag(id: "title", otherInformation: "Short clip"),
+        EventTag(
+          id: "imeta", otherInformation: "url https://cdn.example.com/clip.mp4", "m video/mp4"),
+      ],
+      content: "Vertical demo",
+      createdAt: Timestamp(timestamp: 1_700_000_010)
+    )
+    let target = NostrEventReference(id: video.id).threadTarget
+    let item = try XCTUnwrap(NostrThreadRepository.focusedItem(from: video, for: target))
+    XCTAssertEqual(item.kind, 22)
+    XCTAssertEqual(item.commentProtocol, .nip22)
+    XCTAssertNotNil(item.typedContent)
+
+    let reaction = try NostrEventFactory.signedEvent(
+      privateKeyHex: String(repeating: "1", count: 64),
+      kind: .custom(7),
+      tags: [],
+      content: "+",
+      createdAt: Timestamp(timestamp: 1_700_000_011)
+    )
+    XCTAssertNil(
+      NostrThreadRepository.focusedItem(
+        from: reaction, for: NostrEventReference(id: reaction.id).threadTarget))
+  }
+
   private func eventTags(in draft: NostrWriteEventDraft) -> [EventTag] {
     draft.tags.filter { $0.id == "e" }
   }

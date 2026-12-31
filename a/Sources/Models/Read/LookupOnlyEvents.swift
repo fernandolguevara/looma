@@ -538,6 +538,8 @@ struct NostrPicturePost: Hashable, Sendable {
 
 /// A NIP-71 video event (`kind: 21` normal video, `kind: 22` short/vertical video).
 /// Reads `imeta` video entries first and falls back to top-level `url`/`m`/`dim` tags.
+/// The address may be a YouTube page instead of a file; clients that mirror
+/// YouTube give the type of its thumbnail, so the type is not asked of those.
 struct NostrVideoPost: Hashable, Sendable {
   let url: URL
   let title: String
@@ -548,6 +550,9 @@ struct NostrVideoPost: Hashable, Sendable {
   let height: Int?
   let duration: TimeInterval?
   let isShort: Bool
+
+  /// The YouTube video this post is, nil when `url` is a file.
+  var youTube: YouTubeEmbed? { YouTubeEmbed(url: url) }
 
   init(
     url: URL,
@@ -590,7 +595,7 @@ struct NostrVideoPost: Hashable, Sendable {
     for tag in tags where tag.id == "imeta" {
       let fields = NostrPicturePost.fields(of: tag)
       guard let candidate = fields["url"].flatMap(Self.webURL),
-        fields["m"].map(Self.isVideoMIMEType) ?? true
+        Self.isVideo(candidate, mimeType: fields["m"])
       else { continue }
       resolvedURL = candidate
       let alt = fields["alt"]?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -603,7 +608,7 @@ struct NostrVideoPost: Hashable, Sendable {
 
     if resolvedURL == nil {
       guard let candidate = tagValue("url").flatMap(Self.webURL),
-        tagValue("m").map(Self.isVideoMIMEType) ?? true
+        Self.isVideo(candidate, mimeType: tagValue("m"))
       else { return nil }
       resolvedURL = candidate
       let alt = tagValue("alt")
@@ -625,6 +630,10 @@ struct NostrVideoPost: Hashable, Sendable {
       duration: duration,
       isShort: kind == LookupOnlyEventKind.shortVideo
     )
+  }
+
+  private static func isVideo(_ url: URL, mimeType: String?) -> Bool {
+    YouTubeEmbed(url: url) != nil || (mimeType.map(isVideoMIMEType) ?? true)
   }
 
   fileprivate static func isVideoMIMEType(_ raw: String) -> Bool {

@@ -261,6 +261,14 @@ optional caption and one uploaded video's NIP-92 metadata, plus a cover (the
 chosen. The **Note** format publishes kind 1 with any attached video as
 ordinary note media.
 
+A video post whose address is a YouTube page plays in the YouTube player, whatever
+type its metadata states. The Search grid and reel list only video files.
+
+The caption of a video, picture or file post is shown as post text, like a
+highlight's comment: names, hashtags and addresses are tappable, and missing
+profiles are requested. In the Search reel the caption shows the same text, and
+tapping it opens the post.
+
 A highlight shows one block of text (`HighlightPassage`): the fragment in bold
 inside its `context`, or the fragment alone when the context is missing or does
 not contain it. Collapsed it takes six lines (fewer in compact previews) and

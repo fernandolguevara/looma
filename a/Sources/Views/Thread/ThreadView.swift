@@ -368,7 +368,7 @@ struct ThreadView: View {
     externalRelayAccess = .checking
     let focus = controller.target.focused
     let reference = NostrEventReference(
-      id: eventID, relayHints: focus.relayHints, kind: focus.nostrKind, publicKey: focus.publicKey
+      id: eventID, relayHints: focus.relayHints, kind: nil, publicKey: focus.publicKey
     )
     if await NostrEventStore.shared.isExpired(reference) {
       externalRelayAccess = .allowed

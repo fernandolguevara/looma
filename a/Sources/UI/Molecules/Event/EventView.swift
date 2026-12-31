@@ -1582,7 +1582,7 @@ struct FeedEventView: View, Equatable {
 
   private var reelCaptionContent: AttributedString? {
     if case .video(let video) = event.typedContent {
-      return AttributedString([video.title, video.description].filter { !$0.isEmpty }.joined(separator: "\n"))
+      return EventRenderCache.shared.videoCaption(id: event.id, video: video)
     }
     return presentation.contentWithoutImageLinks ?? presentation.contentFormatted
   }
@@ -7535,7 +7535,7 @@ extension EventPresentationModel {
     self.init(
       contentFormatted: nil,
       contentWithoutImageLinks: nil,
-      embeds: [.video(post.url)],
+      embeds: [post.youTube.map { .youTube($0) } ?? .video(post.url)],
       mediaDimensions: dimensions,
       inlineImage: nil,
       soundCloud: nil
@@ -8338,6 +8338,14 @@ final class EventRenderCache: @unchecked Sendable {
     cache.setObject(
       EventPresentationBox(presentation), forKey: cacheKey, cost: max(content.utf8.count * 4, 1))
     return text
+  }
+
+  /// A video post's title and caption as one text, for the Search reel.
+  func videoCaption(id: String, video: NostrVideoPost) -> AttributedString {
+    guard !video.description.isEmpty else { return AttributedString(video.title) }
+    let description = inlineText(id: id, content: video.description)
+    guard !video.title.isEmpty else { return description }
+    return AttributedString(video.title + "\n") + description
   }
 
   fileprivate func render(content: String, tags: [NostrTag]) -> EventPresentationModel {
