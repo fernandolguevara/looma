@@ -667,20 +667,31 @@ struct PostAttribution: Equatable {
     case emoji(String)
   }
 
-  let mark: Mark
+  /// Leads the line, before the avatar.
+  var mark: Mark? = nil
   let publicKey: String
   let avatarURL: URL?
   let displayName: String
   let isVerified: Bool
-  let action: String
+  var action: String
+  /// What they reacted with, right after the action.
+  var reaction: Mark? = nil
   let date: Date
+  /// Whether the legend opens the person's profile.
+  var opensProfile = false
   /// Words sent along with it, shown under the legend.
   var comment: String? = nil
 
   var accessibilityLabel: String {
     let name = isVerified ? "\(displayName), verified NIP-05" : displayName
-    return "\(name) \(action), \(EventDateFormatting.fullDateFormatter.string(from: date))"
+    var emoji = ""
+    if case .emoji(let text) = reaction { emoji = " with \(text)" }
+    if reaction == .symbol(PostAttribution.dislikeSymbol) { emoji = " with a dislike" }
+    return "\(name) \(action)\(emoji), \(EventDateFormatting.fullDateFormatter.string(from: date))"
   }
+
+  static let likeSymbol = "heart.fill"
+  static let dislikeSymbol = "hand.thumbsdown.fill"
 }
 
 /// One line above a post, on the content column's left edge, the one the
@@ -692,15 +703,7 @@ struct EventAttributionLegend: View {
 
   var body: some View {
     HStack(alignment: .center, spacing: 6) {
-      Group {
-        switch attribution.mark {
-        case .symbol(let name): Image(systemName: name)
-        case .emoji(let emoji): Text(emoji)
-        }
-      }
-      .font(.caption.weight(.semibold))
-      .foregroundStyle(.secondary)
-      .accessibilityHidden(true)
+      if let mark = attribution.mark { markView(mark) }
 
       AvatarView(publicKey: attribution.publicKey, url: attribution.avatarURL, size: 18)
 
@@ -709,6 +712,13 @@ struct EventAttributionLegend: View {
           displayName: attribution.displayName, isVerified: attribution.isVerified,
           action: attribution.action
         )
+
+        if let reaction = attribution.reaction {
+          markView(
+            reaction,
+            style: reaction == .symbol(PostAttribution.likeSymbol)
+              ? AnyShapeStyle(.red) : AnyShapeStyle(.secondary))
+        }
 
         EventPublicationTimeView(
           date: attribution.date,
@@ -724,6 +734,20 @@ struct EventAttributionLegend: View {
     // the surrounding feed is animating a new row.
     .transaction { $0.animation = nil }
   }
+
+  private func markView(
+    _ mark: PostAttribution.Mark, style: AnyShapeStyle = AnyShapeStyle(.secondary)
+  ) -> some View {
+    Group {
+      switch mark {
+      case .symbol(let name): Image(systemName: name)
+      case .emoji(let emoji): Text(emoji).lineLimit(1)
+      }
+    }
+    .font(.caption.weight(.semibold))
+    .foregroundStyle(style)
+    .accessibilityHidden(true)
+  }
 }
 
 /// The legend of a like or zap with the menu a repost's legend holds.
@@ -731,11 +755,24 @@ struct PostAttributionHeader<ActionsMenu: View>: View {
   let attribution: PostAttribution
   @ViewBuilder let actionsMenu: () -> ActionsMenu
 
+  @EnvironmentObject private var navigation: AppNavigation
+
   var body: some View {
     HStack(spacing: 8) {
-      EventAttributionLegend(attribution: attribution)
-        .accessibilityElement(children: .ignore)
+      if attribution.opensProfile {
+        Button {
+          navigation.push(.profile(publicKey: attribution.publicKey))
+        } label: {
+          EventAttributionLegend(attribution: attribution)
+        }
+        .buttonStyle(.plain)
         .accessibilityLabel(attribution.accessibilityLabel)
+        .accessibilityHint("Opens their profile")
+      } else {
+        EventAttributionLegend(attribution: attribution)
+          .accessibilityElement(children: .ignore)
+          .accessibilityLabel(attribution.accessibilityLabel)
+      }
       Spacer(minLength: 0)
       actionsMenu()
         .frame(height: 18)

@@ -57,7 +57,11 @@ struct ProfileDetailView: View {
   @StateObject private var profileFeedController = HomeFeedController(ownsHomeLiveCollection: false)
   @StateObject private var articles = ProfileArticlesController()
   @StateObject private var givenLikes = ProfileGivenController()
-  @StateObject private var givenZaps = ProfileGivenController()
+  @StateObject private var sentZaps = ProfileGivenController()
+  @StateObject private var receivedZaps = ProfileGivenController()
+  @StateObject private var zapTotals = ProfileZapTotalsController()
+  @State private var zapDirection = ActivityDirection.received
+  @State private var zapTotalsRefreshes = 0
   @ObservedObject private var network = NetworkPathMonitor.shared
   @State private var articlePageTask: Task<Void, Never>?
   @State private var givenPageTask: Task<Void, Never>?
@@ -179,18 +183,29 @@ struct ProfileDetailView: View {
 
   private struct GivenTask: Hashable {
     let filter: ProfileFeedFilter
+    let zapDirection: ActivityDirection
     let scope: ProfileSectionScope
   }
 
   private var givenTask: GivenTask? {
     selectedGiven != nil && !isProfileBlocked
-      ? GivenTask(filter: selectedFeedFilter, scope: sectionScope) : nil
+      ? GivenTask(filter: selectedFeedFilter, zapDirection: zapDirection, scope: sectionScope) : nil
+  }
+
+  private struct ZapTotalsTask: Hashable {
+    let scope: ProfileSectionScope
+    let refreshes: Int
+  }
+
+  private var zapTotalsTask: ZapTotalsTask? {
+    selectedFeedFilter == .zaps && !isProfileBlocked
+      ? ZapTotalsTask(scope: sectionScope, refreshes: zapTotalsRefreshes) : nil
   }
 
   private var selectedGiven: ProfileGivenController? {
     switch selectedFeedFilter {
     case .likes: givenLikes
-    case .zaps: givenZaps
+    case .zaps: zapDirection == .received ? receivedZaps : sentZaps
     default: nil
     }
   }
@@ -280,6 +295,10 @@ struct ProfileDetailView: View {
     .task(id: givenTask) {
       guard let givenTask else { return }
       await loadGiven(givenTask.scope)
+    }
+    .task(id: zapTotalsTask) {
+      guard let zapTotalsTask else { return }
+      await loadZapTotals(zapTotalsTask)
     }
     .onChange(of: givenTask) {
       givenPageTask?.cancel()
@@ -564,11 +583,14 @@ struct ProfileDetailView: View {
   private var activityRows: [ProfileActivityRow] {
     if selectedFeedFilter == .articles { return articleRows.map(ProfileActivityRow.article) }
     if let selectedGiven {
-      let owner = ProfileGivenOwner(
+      let owner = ProfileGivenActor(
         publicKey: publicKey, displayName: profileDisplayTitle, avatarURL: userProfile.avatarUrl,
         isVerified: userProfile.nip05VerificationStatus == .verified
       )
-      return selectedGiven.rows
+      let totals: [ProfileActivityRow] = selectedFeedFilter == .zaps
+        ? [.zapTotals(received: zapTotals.received, sent: zapTotals.sent, selection: zapDirection)]
+        : []
+      return totals + selectedGiven.rows
         .filter { !contentSafety.isBlocked($0.item.personPublicKey) }
         .map { .given($0, owner: owner) }
     }
@@ -582,7 +604,7 @@ struct ProfileDetailView: View {
     return FeedCollectionView(
       header: profileHeaderState,
       rows: rows,
-      footer: activityFooterState(isEmpty: rows.isEmpty),
+      footer: activityFooterState(isEmpty: !rows.contains(where: \.isActivity)),
       rowSpacing: 16,
       contentInsets: NSDirectionalEdgeInsets(top: 0, leading: 0, bottom: 16, trailing: 0),
       headerContent: { state in
@@ -620,6 +642,10 @@ struct ProfileDetailView: View {
               profileArticleCard(article)
             case .given(let given, let owner):
               ProfileGivenRowView(row: given, owner: owner)
+            case .zapTotals(let received, let sent, let selection):
+              ProfileZapTotalsView(received: received, sent: sent, selection: selection) {
+                selectZaps($0)
+              }
             }
           }
           .frame(maxWidth: .infinity, alignment: .leading)
@@ -699,7 +725,27 @@ struct ProfileDetailView: View {
 
   private func givenReader(publicKey: String) -> GivenActivityReader {
     nostrData.givenActivityReader(
-      publicKey: publicKey.lowercased(), kinds: selectedFeedFilter == .zaps ? [.zap] : [.reaction])
+      publicKey: publicKey.lowercased(), kinds: selectedFeedFilter == .zaps ? [.zap] : [.reaction],
+      zapDirection: zapDirection)
+  }
+
+  private func selectZaps(_ direction: ActivityDirection) {
+    guard direction != zapDirection else { return }
+    (direction == .received ? receivedZaps : sentZaps).prepare(sectionScope) { publicKey in
+      nostrData.givenActivityReader(
+        publicKey: publicKey.lowercased(), kinds: [.zap], zapDirection: direction)
+    }
+    zapDirection = direction
+  }
+
+  private func loadZapTotals(_ task: ZapTotalsTask) async {
+    await zapTotals.load(
+      task.scope, refreshes: task.refreshes,
+      makeReader: { [nostrData] publicKey, direction in
+        nostrData.givenActivityReader(
+          publicKey: publicKey.lowercased(), kinds: [.zap], zapDirection: direction)
+      },
+      relayPlan: givenRelays)
   }
 
   private func givenRelays(for scope: ProfileSectionScope) async -> [URL] {
@@ -818,6 +864,8 @@ struct ProfileDetailView: View {
     if selectedFeedFilter == .articles {
       await articles.load(sectionScope, modelContainer: nostrData.modelContainer, refresh: true)
     } else if selectedGiven != nil {
+      // The count goes on by itself, so the pull ends with the list.
+      if selectedFeedFilter == .zaps { zapTotalsRefreshes += 1 }
       await loadGiven(sectionScope, refresh: true)
     } else {
       await profileFeedController.refreshProfilePosts()
@@ -1978,13 +2026,21 @@ private struct ProfileFeedRow: Identifiable, Equatable {
 private enum ProfileActivityRow: Identifiable, Equatable {
   case note(ProfileFeedRow)
   case article(ProfileArticleRow)
-  case given(ProfileGivenRow, owner: ProfileGivenOwner)
+  case given(ProfileGivenRow, owner: ProfileGivenActor)
+  case zapTotals(received: ProfileZapTotal, sent: ProfileZapTotal, selection: ActivityDirection)
+
+  /// Whether the row is part of the history, not what stands above it.
+  var isActivity: Bool {
+    if case .zapTotals = self { return false }
+    return true
+  }
 
   var id: String {
     switch self {
     case .note(let row): row.id
     case .article(let row): row.id
     case .given(let row, _): row.id
+    case .zapTotals: "zap-totals"
     }
   }
 }

@@ -1,13 +1,16 @@
 import Combine
+import SwiftData
 import SwiftUI
 
-/// A like or zap the profile's owner gave: what they did, over what they did
-/// it to.
+/// A like or zap the profile's owner gave, or a zap they received: who did what,
+/// over what they did it to.
 struct ProfileGivenRow: Identifiable, Equatable {
-  /// Whether the target is a post, or the person themselves.
+  /// Whether the target is a post, the person themselves, or the profile the
+  /// row is on.
   enum Target: Equatable {
     case post(NostrEventReference)
     case person(publicKey: String)
+    case thisProfile
   }
 
   let item: ActivityItem
@@ -23,6 +26,8 @@ struct ProfileGivenRow: Identifiable, Equatable {
         id: reference.id, relayHints: reference.relayHints, kind: reference.kind,
         publicKey: item.targetPublicKey.isEmpty ? nil : item.targetPublicKey
       ))
+    case .profile where item.direction == .received:
+      target = .thisProfile
     case .profile(let publicKey):
       guard !publicKey.isEmpty else { return nil }
       target = .person(publicKey: publicKey)
@@ -31,32 +36,32 @@ struct ProfileGivenRow: Identifiable, Equatable {
   }
 
   /// The legend above the row, in a repost's layout.
-  func attribution(by owner: ProfileGivenOwner) -> PostAttribution {
-    let detail = item.detail ?? ""
-    let mark: PostAttribution.Mark
-    let action: String
-    if item.kind == .zap {
-      mark = .symbol("bolt.fill")
-      action = "zapped \(detail.components(separatedBy: Self.separator)[0])"
-    } else if detail == "-" || detail == "👎" {
-      mark = .symbol("hand.thumbsdown.fill")
-      action = "disliked this"
-    } else {
-      // The emoji someone chose takes the heart's place.
-      mark = Self.isEmoji(detail) ? .emoji(detail) : .symbol("heart.fill")
-      action = "liked this"
-    }
-    return PostAttribution(
-      mark: mark, publicKey: owner.publicKey, avatarURL: owner.avatarURL,
-      displayName: owner.displayName, isVerified: owner.isVerified, action: action,
-      date: item.createdAt, comment: comment
+  func attribution(by actor: ProfileGivenActor) -> PostAttribution {
+    var attribution = PostAttribution(
+      publicKey: actor.publicKey, avatarURL: actor.avatarURL, displayName: actor.displayName,
+      isVerified: actor.isVerified, action: "liked", date: item.createdAt,
+      opensProfile: item.direction == .received && !isAnonymous, comment: comment
     )
+    let detail = item.detail ?? ""
+    if item.kind == .zap {
+      attribution.mark = .symbol("bolt.fill")
+      attribution.action = "zapped \(detail.components(separatedBy: Self.separator)[0])"
+    } else if detail.isEmpty {
+      attribution.reaction = .symbol(PostAttribution.likeSymbol)
+    } else {
+      attribution.action = "reacted"
+      attribution.reaction = detail == "-"
+        ? .symbol(PostAttribution.dislikeSymbol)
+        // Custom emoji arrive as text of any length.
+        : .emoji(String(detail.prefix(24)))
+    }
+    return attribution
   }
 
-  private static func isEmoji(_ text: String) -> Bool {
-    guard text.count == 1, let first = text.unicodeScalars.first else { return false }
-    return first.properties.isEmojiPresentation
-      || (first.properties.isEmoji && text.unicodeScalars.count > 1)
+  /// The reader gives received zaps no profile, so only an anonymous one has
+  /// this name.
+  var isAnonymous: Bool {
+    item.kind == .zap && item.direction == .received && item.actorName == "Anonymous"
   }
 
   /// The words sent with a zap.
@@ -68,15 +73,15 @@ struct ProfileGivenRow: Identifiable, Equatable {
   private static let separator = " · "
 }
 
-/// The profile's owner, as the legend of each row names them.
-struct ProfileGivenOwner: Equatable {
+/// The person the legend of a row names.
+struct ProfileGivenActor: Equatable {
   let publicKey: String
   let displayName: String
   let avatarURL: URL?
   let isVerified: Bool
 }
 
-/// One of the two given lists of a profile. Likes and zaps page on their own,
+/// One of the like and zap lists of a profile. Likes and zaps page on their own,
 /// so many likes never push the zaps out of reach.
 @MainActor
 final class ProfileGivenController: ObservableObject {
@@ -131,6 +136,17 @@ final class ProfileGivenController: ObservableObject {
     if isCurrent(ticket) { settledInitialPage = true }
   }
 
+  /// Shows what the device holds before the list comes on screen, so the page
+  /// does not shrink and jump while the first read starts.
+  func prepare(_ scope: ProfileSectionScope, makeReader: MakeReader) {
+    if let current = self.scope,
+      current.author != scope.author || current.dataEpoch != scope.dataEpoch
+    {
+      return
+    }
+    merge(makeReader(scope.author).cachedItems(through: nil, limit: Self.pageSize))
+  }
+
   func loadOlder(makeReader: MakeReader) async {
     guard !isLoading, canLoadOlder || shouldRetry, let scope else { return }
     let ticket = request
@@ -175,13 +191,69 @@ final class ProfileGivenController: ObservableObject {
 /// Laid out as a repost: the legend over the regular post.
 struct ProfileGivenRowView: View {
   let row: ProfileGivenRow
-  let owner: ProfileGivenOwner
+  let owner: ProfileGivenActor
+
+  var body: some View {
+    if row.item.direction == .given {
+      ProfileGivenRowContent(row: row, actor: owner)
+    } else if row.isAnonymous {
+      ProfileGivenRowContent(
+        row: row,
+        actor: ProfileGivenActor(
+          publicKey: "", displayName: "Anonymous", avatarURL: nil, isVerified: false))
+    } else {
+      StoredProfileReader(publicKey: row.item.actorPublicKey) { profile in
+        ProfileGivenRowContent(row: row, actor: profile)
+      }
+    }
+  }
+}
+
+/// Reads a person's stored profile, and asks for it when it is missing.
+private struct StoredProfileReader<Content: View>: View {
+  private let publicKey: String
+  private let content: (ProfileGivenActor) -> Content
+
+  @EnvironmentObject private var nostrData: NostrData
+  @EnvironmentObject private var keyManager: KeyManager
+  @Query private var profiles: [RUserProfile]
+
+  init(publicKey: String, @ViewBuilder content: @escaping (ProfileGivenActor) -> Content) {
+    self.publicKey = publicKey
+    self.content = content
+    var descriptor = FetchDescriptor<RUserProfile>(
+      predicate: #Predicate { $0.publicKey == publicKey })
+    descriptor.fetchLimit = 1
+    _profiles = Query(descriptor)
+  }
+
+  var body: some View {
+    let name = profiles.first?.name ?? ""
+    content(ProfileGivenActor(
+      publicKey: publicKey,
+      displayName: name.isValidName()
+        ? name : (bech32_pubkey(publicKey) ?? publicKey).accordionString(index: 8),
+      avatarURL: profiles.first?.avatarUrl,
+      isVerified: profiles.first?.verifiedNIP05 != nil
+    ))
+    .task(id: publicKey) {
+      guard profiles.first?.hasFeedDisplayMetadata != true else { return }
+      ProfileMetadataHydrator.shared.requestMissingProfiles(
+        publicKeys: [publicKey], nostrData: nostrData,
+        allowsExternalRelayReads: !keyManager.requiresAuthenticationForExternalRelayReads)
+    }
+  }
+}
+
+private struct ProfileGivenRowContent: View {
+  let row: ProfileGivenRow
+  let actor: ProfileGivenActor
 
   @EnvironmentObject private var navigation: AppNavigation
   @EnvironmentObject private var keyManager: KeyManager
 
   var body: some View {
-    let attribution = row.attribution(by: owner)
+    let attribution = row.attribution(by: actor)
     switch row.target {
     case .post(let reference):
       EventReferencePreview(
@@ -214,6 +286,242 @@ struct ProfileGivenRowView: View {
         .padding(.leading, EventCardLayoutMetrics.contentLeadingInset)
       }
       .padding(.vertical, EventCardLayoutMetrics.cardVerticalPadding)
+    case .thisProfile:
+      VStack(alignment: .leading, spacing: 6) {
+        PostAttributionHeader(attribution: attribution) { EmptyView() }
+      }
+      .padding(.vertical, EventCardLayoutMetrics.cardVerticalPadding)
+    }
+  }
+}
+
+/// What the verified zaps of a profile add up to, one way.
+struct ProfileZapTotal: Equatable, Sendable {
+  static let peopleLimit = 3
+
+  var amountSatoshis = 0
+  var zapCount = 0
+  /// The other side of the biggest zaps. Nobody anonymous is listed.
+  var people: [String] = []
+  /// Older zaps may be missing, so the amount is a lower bound.
+  var isPartial = true
+  var isCounting = false
+
+  /// Adds up the receipts on the device, away from the main thread.
+  nonisolated static func stored(
+    publicKey: String, direction: ActivityDirection, modelContainer: ModelContainer
+  ) async -> ProfileZapTotal {
+    await Task.detached(priority: .utility) {
+      let descriptor = FetchDescriptor<RZapReceipt>(
+        predicate: direction == .given
+          ? #Predicate { $0.senderPublicKey == publicKey }
+          : #Predicate { $0.targetPublicKey == publicKey })
+      let receipts = (try? ModelContext(modelContainer).fetch(descriptor)) ?? []
+      let amount = receipts.reduce(Int64(0)) { sum, receipt in
+        let next = sum.addingReportingOverflow(max(0, receipt.amountMillisatoshis))
+        return next.overflow ? .max : next.partialValue
+      }
+      let people = ZapSenderAggregation.grouped(
+        senderPublicKeys: receipts.map {
+          direction == .given ? $0.targetPublicKey : $0.senderPublicKey
+        },
+        amountsMillisatoshis: receipts.map(\.amountMillisatoshis),
+        anonymousFlags: receipts.map { direction == .received && $0.isAnonymous },
+        limit: peopleLimit + 1
+      )
+      return ProfileZapTotal(
+        amountSatoshis: Int(amount / 1_000), zapCount: receipts.count,
+        people: Array(people.filter { !$0.isAnonymous }.map(\.publicKey).prefix(peopleLimit)))
+    }.value
+  }
+}
+
+/// Reads a profile's zap history in the background so both totals can be shown
+/// before the person scrolls through it. Leaving the section pauses it, and it
+/// resumes where it was.
+@MainActor
+final class ProfileZapTotalsController: ObservableObject {
+  typealias MakeReader = (_ publicKey: String, _ direction: ActivityDirection) -> GivenActivityReader
+
+  @Published private(set) var received = ProfileZapTotal()
+  @Published private(set) var sent = ProfileZapTotal()
+
+  private struct Progress {
+    var cursor: ActivityCursor?
+    var pages = 0
+    var reachedEnd = false
+  }
+
+  private var scope: ProfileSectionScope?
+  /// How many times the person refreshed; each one starts over.
+  private var refreshes = 0
+  private var progress: [ActivityDirection: Progress] = [:]
+  private var request = 0
+  private static let pageSize = 40
+
+  /// Received zaps share one provider to check with. Each person zapped has
+  /// their own, so sent ones stop sooner. Past this the total stays partial.
+  nonisolated static func maximumPages(_ direction: ActivityDirection) -> Int {
+    direction == .received ? 50 : 10
+  }
+
+  func total(_ direction: ActivityDirection) -> ProfileZapTotal {
+    direction == .received ? received : sent
+  }
+
+  func load(
+    _ scope: ProfileSectionScope,
+    refreshes: Int = 0,
+    makeReader: MakeReader,
+    relayPlan: ProfileGivenController.RelayPlan
+  ) async {
+    if self.scope?.author != scope.author || self.scope?.dataEpoch != scope.dataEpoch {
+      received = ProfileZapTotal()
+      sent = ProfileZapTotal()
+    }
+    if self.scope != scope || self.refreshes != refreshes { progress = [:] }
+    self.scope = scope
+    self.refreshes = refreshes
+    request += 1
+    let ticket = request
+
+    let relays = scope.canUseNetwork ? await relayPlan(scope) : []
+    async let receivedCount: Void = count(
+      .received, reader: makeReader(scope.author, .received), relays: relays, ticket: ticket)
+    async let sentCount: Void = count(
+      .given, reader: makeReader(scope.author, .given), relays: relays, ticket: ticket)
+    _ = await (receivedCount, sentCount)
+  }
+
+  private func count(
+    _ direction: ActivityDirection, reader: GivenActivityReader, relays: [URL], ticket: Int
+  ) async {
+    var progress = progress[direction] ?? Progress()
+    let maximum = Self.maximumPages(direction)
+    await publish(
+      direction, reader: reader, progress: progress,
+      isCounting: !relays.isEmpty && !progress.reachedEnd && progress.pages < maximum, ticket: ticket)
+
+    while !relays.isEmpty, !progress.reachedEnd, progress.pages < maximum, isCurrent(ticket) {
+      let page = await reader.page(
+        through: progress.cursor?.until, limit: Self.pageSize, relays: relays)
+      guard isCurrent(ticket) else { break }
+      // No relay answered: the position stays for the next visit.
+      if page.exhausted && page.couldNotRead { break }
+      progress.reachedEnd = page.exhausted
+      progress.cursor = page.cursor ?? progress.cursor
+      progress.pages += 1
+      self.progress[direction] = progress
+      await publish(direction, reader: reader, progress: progress, isCounting: true, ticket: ticket)
+    }
+
+    guard request == ticket else { return }
+    if direction == .received { received.isCounting = false } else { sent.isCounting = false }
+  }
+
+  private func publish(
+    _ direction: ActivityDirection, reader: GivenActivityReader, progress: Progress,
+    isCounting: Bool, ticket: Int
+  ) async {
+    var total = await ProfileZapTotal.stored(
+      publicKey: reader.publicKey, direction: direction, modelContainer: reader.modelContainer)
+    guard isCurrent(ticket) else { return }
+    total.isPartial = !progress.reachedEnd
+    total.isCounting = isCounting && !progress.reachedEnd
+    if direction == .received { received = total } else { sent = total }
+  }
+
+  private func isCurrent(_ ticket: Int) -> Bool { request == ticket && !Task.isCancelled }
+}
+
+/// The two totals of the Zaps section. They also choose which zaps it lists.
+struct ProfileZapTotalsView: View {
+  let received: ProfileZapTotal
+  let sent: ProfileZapTotal
+  let selection: ActivityDirection
+  let onSelect: (ActivityDirection) -> Void
+
+  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+  var body: some View {
+    let layout = dynamicTypeSize.isAccessibilitySize
+      ? AnyLayout(VStackLayout(spacing: 10)) : AnyLayout(HStackLayout(spacing: 10))
+    layout {
+      card("Received", received, .received)
+      card("Sent", sent, .given)
+    }
+  }
+
+  private func card(
+    _ title: String, _ total: ProfileZapTotal, _ direction: ActivityDirection
+  ) -> some View {
+    let isSelected = selection == direction
+    // Nothing found yet says nothing about the amount.
+    let isLoading = total.zapCount == 0 && total.isCounting
+    let marker = total.isPartial && total.zapCount > 0 ? "+" : ""
+    let amount = "\(total.amountSatoshis.formatted(.number.locale(Locale(identifier: "en_US"))))\(marker)"
+    let count = "\(total.zapCount.compactFormatted)\(marker) \(total.zapCount == 1 && marker.isEmpty ? "zap" : "zaps")"
+
+    return Button {
+      onSelect(direction)
+    } label: {
+      VStack(alignment: .leading, spacing: 6) {
+        HStack(spacing: 4) {
+          Image(systemName: "bolt.fill").foregroundStyle(.orange)
+          Text(title).foregroundStyle(.secondary)
+        }
+        .font(.footnote.weight(.semibold))
+
+        HStack(alignment: .firstTextBaseline, spacing: 4) {
+          Text(amount)
+            .font(.title2.weight(.bold))
+            .monospacedDigit()
+            .contentTransition(.numericText())
+            .skeletonShimmer(isActive: total.isCounting)
+          Text("sats")
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+        }
+        .lineLimit(1)
+        .minimumScaleFactor(0.5)
+
+        HStack(spacing: 6) {
+          Text(count)
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .skeletonShimmer(isActive: total.isCounting)
+          Spacer(minLength: 0)
+          people(total.people)
+        }
+        .frame(minHeight: 22)
+      }
+      .redacted(reason: isLoading ? .placeholder : [])
+      .embedCard()
+      .overlay {
+        if isSelected {
+          RoundedRectangle(cornerRadius: EmbedCardChrome.cornerRadius, style: .continuous)
+            .strokeBorder(.primary, lineWidth: 1.5)
+        }
+      }
+    }
+    .buttonStyle(.plain)
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel(isLoading ? "\(title) zaps" : "\(title), \(amount) sats, \(count)")
+    .accessibilityValue(total.isCounting ? "Still counting" : "")
+    .accessibilityHint("Lists these zaps")
+    .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
+  }
+
+  private func people(_ publicKeys: [String]) -> some View {
+    HStack(spacing: -6) {
+      ForEach(publicKeys, id: \.self) { publicKey in
+        StoredProfileReader(publicKey: publicKey) { person in
+          AvatarView(
+            publicKey: publicKey, url: person.avatarURL, size: 20, animatesFallbackEyes: false)
+            .overlay(Circle().stroke(Color(uiColor: .systemBackground), lineWidth: 1.5))
+        }
+      }
     }
   }
 }

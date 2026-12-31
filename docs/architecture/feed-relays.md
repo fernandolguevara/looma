@@ -98,8 +98,13 @@ control their own copies.
   Activity's Given list. A page asks every relay again below the oldest event
   read, and includes that whole second. When no relay answered and nothing was
   found, the section offers a retry instead of saying it is empty. The post
-  itself loads in its row, laid out as a repost with the owner's legend above
-  it, under the event reference rules below.
+  itself loads in its row, laid out as a repost with the legend of who acted
+  above it, under the event reference rules below.
+- Zaps lists what the owner received or sent, as its two total cards select.
+  Each way has its own list and position. The totals add up the verified
+  receipts on the device while a separate read walks back through the history,
+  up to 50 pages of 40 received and 10 of 40 sent. Until that read reaches the
+  end the amounts are marked as a lower bound. It runs only on the tab.
 
 ## Relay connections
 

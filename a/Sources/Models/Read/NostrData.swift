@@ -2122,13 +2122,15 @@ class NostrData: ObservableObject {
   /// key's own relays.
   @MainActor
   func givenActivityReader(
-    publicKey: String, kinds: Set<ActivityKind> = GivenActivityReader.kinds
+    publicKey: String, kinds: Set<ActivityKind> = GivenActivityReader.kinds,
+    zapDirection: ActivityDirection = .given
   ) -> GivenActivityReader {
     let validator = zapReceiptValidator
     return GivenActivityReader(
       publicKey: publicKey,
       modelContainer: modelContainer,
       kinds: kinds,
+      zapDirection: zapDirection,
       hydrateProfiles: { [weak self] publicKeys in
         guard let self else { return }
         let missing = ProfileMetadataHydrator.publicKeysMissingDisplayMetadata(

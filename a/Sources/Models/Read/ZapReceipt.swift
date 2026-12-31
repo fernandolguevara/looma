@@ -485,6 +485,9 @@ actor ZapReceiptValidator {
   private let session: URLSession
   private let sessionDelegate: LNURLSessionDelegate
   private var providerCache: [URL: CachedProvider] = [:]
+  /// A page of receipts paid to one person asks for one provider: they share
+  /// a single request.
+  private var providerLookups: [URL: Task<String?, Never>] = [:]
   private static let maxCachedProviders = 256
 
   init(modelContainer: ModelContainer) {
@@ -543,7 +546,15 @@ actor ZapReceiptValidator {
     if let cached = providerCache[endpointURL], cached.expiresAt > Date() {
       return cached.publicKey
     }
+    if let lookup = providerLookups[endpointURL] { return await lookup.value }
 
+    let lookup = Task { await fetchProviderPublicKey(from: endpointURL) }
+    providerLookups[endpointURL] = lookup
+    defer { providerLookups[endpointURL] = nil }
+    return await lookup.value
+  }
+
+  private func fetchProviderPublicKey(from endpointURL: URL) async -> String? {
     do {
       let (data, response) = try await session.data(from: endpointURL)
       guard let httpResponse = response as? HTTPURLResponse,

@@ -698,6 +698,8 @@ struct GivenActivityReader {
   let modelContainer: ModelContainer
   /// Which of `Self.kinds` to read.
   var kinds: Set<ActivityKind> = Self.kinds
+  /// Zaps the key sent, or the ones paid to it. Likes are always the given ones.
+  var zapDirection: ActivityDirection = .given
   var store: NostrEventStore = .shared
   /// Loads the profiles a receipt's provider is looked up through.
   var hydrateProfiles: ([String]) async -> Void = { _ in }
@@ -710,11 +712,13 @@ struct GivenActivityReader {
 
   /// One filter for each kind, comma separated as in a `REQ`.
   nonisolated static func filtersJSON(
-    publicKey: String, kinds: Set<ActivityKind> = Self.kinds, until: Int64?, limit: Int
+    publicKey: String, kinds: Set<ActivityKind> = Self.kinds,
+    zapDirection: ActivityDirection = .given, until: Int64?, limit: Int
   ) -> String? {
     var reactions: [String: Any] = ["kinds": [7], "authors": [publicKey], "limit": limit]
     var receipts: [String: Any] = [
-      "kinds": [ZapReceiptParser.kind], "#P": [publicKey], "limit": limit,
+      "kinds": [ZapReceiptParser.kind], zapDirection == .given ? "#P" : "#p": [publicKey],
+      "limit": limit,
     ]
     if let until {
       reactions["until"] = until
@@ -796,7 +800,7 @@ struct GivenActivityReader {
       return NostrReaction(event: event).map(Candidate.reaction)
     case ZapReceiptParser.kind where kinds.contains(.zap):
       guard let contents = ZapReceiptParser.contents(of: event),
-        contents.senderPublicKey == publicKey,
+        (zapDirection == .given ? contents.senderPublicKey : contents.targetPublicKey) == publicKey,
         let encoded = try? JSONEncoder().encode(event)
       else {
         return nil
@@ -818,7 +822,9 @@ struct GivenActivityReader {
     let key = publicKey
     let cutoff = until.map { Date(timeIntervalSince1970: Double($0)) } ?? .distantFuture
     var descriptor = FetchDescriptor<RZapReceipt>(
-      predicate: #Predicate { $0.senderPublicKey == key && $0.createdAt <= cutoff },
+      predicate: zapDirection == .given
+        ? #Predicate { $0.senderPublicKey == key && $0.createdAt <= cutoff }
+        : #Predicate { $0.targetPublicKey == key && $0.createdAt <= cutoff },
       sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
     )
     descriptor.fetchLimit = limit
@@ -833,7 +839,8 @@ struct GivenActivityReader {
   ) async -> (events: [Event], answered: Bool) {
     guard
       let filters = Self.filtersJSON(
-        publicKey: publicKey, kinds: kinds, until: until, limit: Self.relayPageSize)
+        publicKey: publicKey, kinds: kinds, zapDirection: zapDirection, until: until,
+        limit: Self.relayPageSize)
     else {
       return ([], false)
     }
@@ -898,13 +905,21 @@ struct GivenActivityReader {
       case .reaction(let reaction):
         return ActivityItem(givenReaction: reaction, profileEventIDs: profileEventIDs)
       case .stored(let receipt):
-        return ActivityItem(givenZap: receipt, profileEventIDs: profileEventIDs)
+        return zapItem(for: receipt, profileEventIDs: profileEventIDs)
       case .unverified(let contents, _):
         return validated[contents.eventID].map {
-          ActivityItem(givenZap: $0, profileEventIDs: profileEventIDs)
+          zapItem(for: $0, profileEventIDs: profileEventIDs)
         }
       }
     }
+  }
+
+  private func zapItem(
+    for receipt: ValidatedZapReceipt, profileEventIDs: Set<String>
+  ) -> ActivityItem {
+    zapDirection == .given
+      ? ActivityItem(givenZap: receipt, profileEventIDs: profileEventIDs)
+      : ActivityItem(zapReceipt: receipt, profileEventIDs: profileEventIDs)
   }
 
   private static func newestFirst(_ lhs: Candidate, _ rhs: Candidate) -> Bool {

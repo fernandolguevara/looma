@@ -395,16 +395,17 @@ final class ZapReceiptTests: XCTestCase {
     XCTAssertTrue(filters.allSatisfy { !$0.contains("9735") }, "Likes never ask for zaps")
 
     let row = try XCTUnwrap(controller.rows.first)
-    let owner = ProfileGivenOwner(
+    let owner = ProfileGivenActor(
       publicKey: me, displayName: "Me", avatarURL: nil, isVerified: false)
-    XCTAssertEqual(row.attribution(by: owner).action, "liked this")
-    XCTAssertEqual(row.attribution(by: owner).mark, .symbol("heart.fill"))
-    for (content, mark, action) in [
-      ("🤙", PostAttribution.Mark.emoji("🤙"), "liked this"),
-      (":custom:", .symbol("heart.fill"), "liked this"),
-      ("1", .symbol("heart.fill"), "liked this"),
-      ("-", .symbol("hand.thumbsdown.fill"), "disliked this"),
+    XCTAssertEqual(row.attribution(by: owner).action, "liked")
+    XCTAssertEqual(row.attribution(by: owner).reaction, .symbol("heart.fill"))
+    XCTAssertNil(row.attribution(by: owner).mark)
+    for (content, reaction, action) in [
+      ("🤙", PostAttribution.Mark.emoji("🤙"), "reacted"),
+      (":custom:", .emoji(":custom:"), "reacted"),
+      ("-", .symbol("hand.thumbsdown.fill"), "reacted"),
     ] {
+      let expected = reaction
       let event = try NostrEventFactory.signedEvent(
         privateKeyHex: senderPrivateKey, kind: .custom(7),
         tags: [EventTag(id: "e", otherInformation: targetEventID)], content: content,
@@ -412,7 +413,7 @@ final class ZapReceiptTests: XCTestCase {
       let reaction = try XCTUnwrap(NostrReaction(event: event))
       let attribution = try XCTUnwrap(ProfileGivenRow(item: ActivityItem(givenReaction: reaction)))
         .attribution(by: owner)
-      XCTAssertEqual(attribution.mark, mark, content)
+      XCTAssertEqual(attribution.reaction, expected, content)
       XCTAssertEqual(attribution.action, action, content)
     }
     guard case .post(let reference) = row.target else { return XCTFail("Expected a post") }
@@ -422,6 +423,80 @@ final class ZapReceiptTests: XCTestCase {
     XCTAssertEqual(onProfile.target, .person(publicKey: me))
     XCTAssertEqual(onProfile.attribution(by: owner).action, "zapped 21 sats")
     XCTAssertEqual(onProfile.comment, "nice · one")
+  }
+
+  @MainActor
+  func testProfileZapTotalsCountBothWaysAndStayPartialUntilTheHistoryEnds() async throws {
+    let recipient = try publicKey(for: targetPrivateKey)
+    let sender = try publicKey(for: senderPrivateKey)
+    let provider = try publicKey(for: providerPrivateKey)
+    let zap = try makeReceipt(requestedAmount: "1000", invoicePrefix: "lnbc10n")
+    let relay = try XCTUnwrap(URL(string: "wss://relay.example"))
+    nonisolated(unsafe) var outcome = SourceOutcome.timedOut
+    nonisolated(unsafe) var filters: [String] = []
+
+    func totals(for author: String) async throws -> (ProfileZapTotalsController, () async -> Void) {
+      let container = try ModelContainer(
+        for: RZapReceipt.self, configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+      let store = try NostrEventStore(writer: DatabaseQueue())
+      let scope = ProfileSectionScope(
+        author: author, activeRelays: [relay], allowsExternalRelayReads: false,
+        canUseNetwork: true, dataEpoch: 0, viewer: nil)
+      let controller = ProfileZapTotalsController()
+      return (controller, {
+        await controller.load(scope, makeReader: { key, direction in
+          var reader = GivenActivityReader(
+            publicKey: key, modelContainer: container, kinds: [.zap], zapDirection: direction,
+            store: store)
+          reader.fetchPage = { filter, _ in
+            filters.append(filter)
+            return NostrOneShotResult(outcome: outcome, events: outcome == .answered ? [zap] : [])
+          }
+          reader.validate = { encoded in
+            guard let event = try? JSONDecoder().decode(Event.self, from: encoded),
+              let receipt = ZapReceiptParser.validatedReceipt(
+                from: event, authorizedProviderPublicKey: provider)
+            else { return .rejected }
+            return .accepted(receipt)
+          }
+          return reader
+        }, relayPlan: { $0.activeRelays })
+      })
+    }
+
+    let (received, loadReceived) = try await totals(for: recipient)
+    await loadReceived()
+    XCTAssertEqual(received.received.zapCount, 0)
+    XCTAssertTrue(received.received.isPartial, "Silence is not a total")
+    XCTAssertFalse(received.received.isCounting)
+
+    outcome = .answered
+    await loadReceived()
+    XCTAssertEqual(
+      received.received, ProfileZapTotal(
+        amountSatoshis: 1, zapCount: 1, people: [sender], isPartial: false, isCounting: false))
+    XCTAssertEqual(received.sent.zapCount, 0, "A zap paid to the key is not one it sent")
+    XCTAssertTrue(filters.contains { $0.contains("\"#p\"") })
+    let settled = filters.count
+    await loadReceived()
+    XCTAssertEqual(filters.count, settled, "A finished count is not read again")
+
+    let (sent, loadSent) = try await totals(for: sender)
+    await loadSent()
+    XCTAssertEqual(sent.sent.people, [recipient])
+    XCTAssertEqual(sent.sent.amountSatoshis, 1)
+    XCTAssertEqual(sent.received.zapCount, 0)
+  }
+
+  func testReceivedZapRowsNameTheSenderAndHideAnonymousOnes() throws {
+    let me = String(repeating: "b", count: 64)
+    let row = try XCTUnwrap(ProfileGivenRow(item: ActivityItem(zapReceipt: validated(id: "1", target: me))))
+    let sender = ProfileGivenActor(
+      publicKey: row.item.actorPublicKey, displayName: "Ana", avatarURL: nil, isVerified: false)
+    XCTAssertEqual(row.target, .thisProfile)
+    XCTAssertFalse(row.isAnonymous)
+    XCTAssertEqual(row.attribution(by: sender).action, "zapped 21 sats")
+    XCTAssertTrue(row.attribution(by: sender).opensProfile)
   }
 
   func testGivenItemsStayOutOfReceivedActivity() throws {
