@@ -160,14 +160,6 @@ class RUserProfile {
     nip05VerificationURLString = ""
   }
 
-  var aboutFormatted: AttributedString? {
-    if !about.isEmpty {
-      return try? AttributedString(
-        markdown: about,
-        options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))
-    }
-    return nil
-  }
 }
 
 extension RUserProfile {

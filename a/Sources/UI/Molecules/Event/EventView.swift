@@ -8055,7 +8055,15 @@ private struct PostBodyText: View {
       }
     }
     .padding(.top, 2)
-    .environment(\.openURL, OpenURLAction { url in
+    .opensNostrLinks(with: navigation)
+  }
+}
+
+extension View {
+  /// People, posts and hashtags named in a text open in the app; any other
+  /// address opens as usual.
+  fileprivate func opensNostrLinks(with navigation: AppNavigation) -> some View {
+    environment(\.openURL, OpenURLAction { url in
       if let publicKey = NostrInlineText.profilePublicKey(from: url) {
         navigation.push(.profile(publicKey: publicKey))
         return .handled
@@ -8073,6 +8081,51 @@ private struct PostBodyText: View {
 
       return .systemAction
     })
+  }
+}
+
+/// A profile's bio. The people it mentions show by name, and they, its posts
+/// and its hashtags open as they do in a post.
+struct ProfileBioText: View {
+  private static let maximumMentions = 8
+
+  private let content: AttributedString
+  private let mentionedPublicKeys: [String]
+
+  @EnvironmentObject private var navigation: AppNavigation
+  @EnvironmentObject private var nostrData: NostrData
+  @EnvironmentObject private var keyManager: KeyManager
+  @Query private var mentionedProfiles: [RUserProfile]
+
+  init(about: String) {
+    content = Self.formatted(about)
+    let keys = Array(NostrInlineText.profileMentionPublicKeys(in: about).prefix(Self.maximumMentions))
+    mentionedPublicKeys = keys
+    _mentionedProfiles = Query(
+      filter: #Predicate<RUserProfile> { keys.contains($0.publicKey) })
+  }
+
+  static func formatted(_ about: String) -> AttributedString {
+    let text = NostrInlineText.displayContent(about)
+    let linked = (try? AttributedString(
+      markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
+      ?? AttributedString(text)
+    return EventRenderCache.applyingInlineActionsAndEmphasis(to: linked)
+  }
+
+  var body: some View {
+    let names = Dictionary(
+      mentionedProfiles.filter { $0.name.isValidName() }.map { ($0.publicKey, $0.name) },
+      uniquingKeysWith: { first, _ in first })
+    Text(NostrInlineText.resolvingProfileMentions(in: content, displayNamesByPublicKey: names))
+      .opensNostrLinks(with: navigation)
+      .task(id: mentionedPublicKeys) {
+        let missing = mentionedPublicKeys.filter { names[$0] == nil }
+        guard !missing.isEmpty else { return }
+        ProfileMetadataHydrator.shared.requestMissingProfiles(
+          publicKeys: missing, nostrData: nostrData,
+          allowsExternalRelayReads: !keyManager.requiresAuthenticationForExternalRelayReads)
+      }
   }
 }
 
@@ -8288,7 +8341,7 @@ final class EventRenderCache: @unchecked Sendable {
 
     let displayContent = NostrInlineText.displayContent(textContent)
     let parsedReferences = EventContentParser.references(in: displayContent)
-    let attributed = applyingInlineActionsAndEmphasis(
+    let attributed = Self.applyingInlineActionsAndEmphasis(
       to: NostrInlineText.linkingWebAddresses(in: parsedReferences.displayContent))
     var contentWithoutImageLinks = AttributedString()
     var embeds = parsedReferences.embeds
@@ -8340,7 +8393,7 @@ final class EventRenderCache: @unchecked Sendable {
     )
   }
 
-  private func applyingInlineActionsAndEmphasis(to attributed: AttributedString) -> AttributedString {
+  static func applyingInlineActionsAndEmphasis(to attributed: AttributedString) -> AttributedString {
     let plainText = String(attributed.characters)
     let ranges = NostrInlineText.emphasisRanges(in: plainText)
     let mentionTargets = NostrInlineText.profileMentionTargets(in: plainText)

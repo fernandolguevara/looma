@@ -1079,8 +1079,8 @@ struct ProfileDetailView: View {
           .padding(.top, 2)
       }
 
-      if let about = userProfile.aboutFormatted {
-        Text(about)
+      if !userProfile.about.isEmpty {
+        ProfileBioText(about: userProfile.about)
           .font(.body)
           .lineSpacing(3)
           .multilineTextAlignment(.leading)

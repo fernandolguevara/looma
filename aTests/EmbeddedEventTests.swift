@@ -1845,6 +1845,27 @@ final class EmbeddedEventTests: XCTestCase {
   }
 
   @MainActor
+  func testBioNamesThePeopleItMentionsAndKeepsItsLinks() throws {
+    let first = try XCTUnwrap(bech32_pubkey(alice))
+    let second = try XCTUnwrap(bech32_pubkey(bob))
+    // The first reference has no space before it.
+    let bio = ProfileBioText.formatted(
+      "I made zaps\n\n💍nostr:\(first)\n\nOld key nostr:\(second) was burned. #bitcoin https://example.com/a")
+    let shown = NostrInlineText.resolvingProfileMentions(in: bio, displayNamesByPublicKey: [alice: "Alice"])
+
+    let text = String(shown.characters)
+    XCTAssertTrue(text.hasPrefix("I made zaps\n\n💍@Alice\n\nOld key @npub1"), text)
+    XCTAssertFalse(text.contains("nostr:"), text)
+    XCTAssertFalse(text.contains(second), "Without a name the key is shortened")
+    XCTAssertEqual(
+      shown.runs.compactMap(\.link),
+      [
+        NostrInlineText.profileURL(for: alice), NostrInlineText.profileURL(for: bob),
+        NostrInlineText.hashtagURL(for: "#bitcoin"), URL(string: "https://example.com/a"),
+      ].compactMap { $0 })
+  }
+
+  @MainActor
   func testPublicCacheRequiresApprovalUnlessItsExactURLIsConfigured() async throws {
     let reference = NostrEventReference(id: pollID, kind: 1111)
     let cache = EmbeddedEventLookup.publicCacheRelay

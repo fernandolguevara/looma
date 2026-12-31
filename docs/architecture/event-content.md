@@ -461,6 +461,10 @@ keeps the fragment in view.
   the whole reference for `NIP27` normalization and `p` tagging on publish.
   Deleting backward over a pill or mention turns it back into plain text
   without its last character, and copying it copies the whole reference.
+- **Profile bios** (`ProfileBioText`) use the same mention, hashtag and event
+  link parsing as posts, with the bio's markdown links kept. Up to eight
+  mentioned people show as `@name`, or a short `npub` until their profile is
+  known, and open their profile.
 - **Pasting into Search**: `NostrPastedIdentifier` reads a lone npub,
   nprofile, hex key, note, nevent or naddr. A person opens their profile; a
   note, event or addressable event shows its card under "Open", and tapping it
