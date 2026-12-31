@@ -12,6 +12,10 @@ people keeps working as before.
   is replaced by the existing list: Suggested Accounts while the text is empty,
   profile results while typing. Leaving the field with empty text brings the
   grid back, at the same scroll position and source.
+- While the field is active, the system scope bar switches between **People**
+  (above) and **Posts**. Posts finds words in the posts stored on this device
+  and asks no relay, so it also works offline. A pasted npub, note, nevent or
+  naddr opens from either scope.
 - The search field is the system `.searchable` field, so focus, cancel, keyboard
   and VoiceOver behave like every Apple app.
 - Suggested Accounts are read and ranked only while the active scene shows

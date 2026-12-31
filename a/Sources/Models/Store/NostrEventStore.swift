@@ -37,7 +37,7 @@ struct StoreFilter: Equatable, Sendable {
 final class NostrEventStore: @unchecked Sendable {
   static let shared = NostrEventStore.openDefault()
 
-  private let writer: any DatabaseWriter
+  let writer: any DatabaseWriter
   /// A read-only connection only the main thread uses. The pool's readers are
   /// shared with ingestion and lookups running at lower priority; a screen's
   /// synchronous read waiting for one of them is a priority inversion (the
@@ -192,6 +192,7 @@ final class NostrEventStore: @unchecked Sendable {
         )
       }
     }
+    migrator.registerMigration("post-search") { db in try PostSearchIndex.create(in: db) }
     return migrator
   }
 
@@ -418,6 +419,7 @@ final class NostrEventStore: @unchecked Sendable {
         pubkey: pubkey, timestamp: event.createdAt.timestamp, db: db
       )
     }
+    try PostSearchIndex.insert(event, rowID: rowID, in: db)
 
     if kind == 5 {
       // NIP-09: only the author's own events are deleted.
@@ -515,6 +517,7 @@ final class NostrEventStore: @unchecked Sendable {
       try db.execute(sql: """
         DELETE FROM tags; DELETE FROM events; DELETE FROM deletions; DELETE FROM own_reaction_backfill;
         DELETE FROM pending_post_deletions; DELETE FROM post_deletion_requests; DELETE FROM post_publication_relays;
+        DELETE FROM post_search_backfill;
         """)
     }
   }

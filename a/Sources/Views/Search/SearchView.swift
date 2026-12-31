@@ -3,6 +3,14 @@
 import SwiftData
 import SwiftUI
 
+/// What typed text looks for.
+enum SearchScope: String, CaseIterable, Identifiable {
+  case people = "People"
+  case posts = "Posts"
+
+  var id: Self { self }
+}
+
 struct SearchView: View {
   var onMenuTap: (() -> Void)? = nil
   var onNewPostTap: (() -> Void)? = nil
@@ -18,6 +26,7 @@ struct SearchView: View {
   @Query private var verseWatchers: [VerseWatcher]
 
   @State private var searchText = ""
+  @State private var searchScope = SearchScope.people
   /// The system search field is active: people search replaces the grid.
   @State private var isSearchPresented = false
   @State private var selectedSourceID = VideoFeedStore.shared.selectedSourceID
@@ -28,7 +37,9 @@ struct SearchView: View {
 
   var body: some View {
     Group {
-      if showsPeopleSearch {
+      if showsPostSearch {
+        PostSearchResultsView(query: trimmedSearchText)
+      } else if showsPeopleSearch {
         peopleSearchList
       } else {
         VideoGridView(
@@ -46,8 +57,13 @@ struct SearchView: View {
     .searchable(
       text: $searchText,
       isPresented: $isSearchPresented,
-      prompt: "Name, npub, note, nevent"
+      prompt: searchScope == .posts ? "Words in saved posts" : "Name, npub, note, nevent"
     )
+    .searchScopes($searchScope, activation: .onSearchPresentation) {
+      ForEach(SearchScope.allCases) { scope in
+        Text(scope.rawValue).tag(scope)
+      }
+    }
     .textInputAutocapitalization(.never)
     .autocorrectionDisabled()
     .onChange(of: selectedSourceID) { _, newValue in
@@ -73,6 +89,9 @@ struct SearchView: View {
     .onChange(of: searchText) { _, _ in
       scheduleProfileSearch()
     }
+    .onChange(of: searchScope) { _, _ in
+      scheduleProfileSearch()
+    }
     .onChange(of: activePublicKey) { _, _ in
       suggestions = []
       peopleSearch.invalidateCaches()
@@ -89,12 +108,17 @@ struct SearchView: View {
     isSearchPresented || !trimmedSearchText.isEmpty
   }
 
+  /// A pasted npub, note or event opens from either scope.
+  private var showsPostSearch: Bool {
+    showsPeopleSearch && searchScope == .posts && pastedIdentifier == nil
+  }
+
   private struct SuggestionRequest: Equatable {
     let publicKey: String?
   }
 
   private var suggestionRequest: SuggestionRequest? {
-    guard scenePhase == .active, isSearchPresented, trimmedSearchText.isEmpty else { return nil }
+    guard scenePhase == .active, isSearchPresented, !showsPostSearch, trimmedSearchText.isEmpty else { return nil }
     return SuggestionRequest(publicKey: activePublicKey)
   }
 
@@ -322,6 +346,10 @@ struct SearchView: View {
   }
 
   private func scheduleProfileSearch() {
+    guard !showsPostSearch else {
+      peopleSearch.cancel()
+      return
+    }
     peopleSearch.search(searchText, context: peopleSearchContext)
   }
 

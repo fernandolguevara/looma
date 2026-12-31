@@ -7,6 +7,9 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		A0C0DE000000000000000E06 /* PostSearchTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE000000000000000E05 /* PostSearchTests.swift */; };
+		A0C0DE000000000000000E04 /* PostSearchResultsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE000000000000000E03 /* PostSearchResultsView.swift */; };
+		A0C0DE000000000000000E02 /* PostSearch.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE000000000000000E01 /* PostSearch.swift */; };
 		D25617FC77B38BD1BF32F556 /* HashtagTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BCF2D5F7D2881B43A45CE175 /* HashtagTests.swift */; };
 		36218A12F5B00E81F0E878C7 /* HashtagFeedView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BBF35876F76F2991D9723F70 /* HashtagFeedView.swift */; };
 		00B66C012EB70000007FF8F2 /* ThreadProtocolTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00B66C002EB70000007FF8F2 /* ThreadProtocolTests.swift */; };
@@ -356,6 +359,9 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		A0C0DE000000000000000E05 /* PostSearchTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostSearchTests.swift; sourceTree = "<group>"; };
+		A0C0DE000000000000000E03 /* PostSearchResultsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostSearchResultsView.swift; sourceTree = "<group>"; };
+		A0C0DE000000000000000E01 /* PostSearch.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostSearch.swift; sourceTree = "<group>"; };
 		BCF2D5F7D2881B43A45CE175 /* HashtagTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HashtagTests.swift; sourceTree = "<group>"; };
 		BBF35876F76F2991D9723F70 /* HashtagFeedView.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = HashtagFeedView.swift; sourceTree = "<group>"; };
 		00B66C002EB70000007FF8F2 /* ThreadProtocolTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThreadProtocolTests.swift; sourceTree = "<group>"; };
@@ -740,6 +746,7 @@
 			isa = PBXGroup;
 			children = (
 				A0C0DE00000000000000011D /* NostrEventStore.swift */,
+				A0C0DE000000000000000E01 /* PostSearch.swift */,
 				A0C0DE000000000000000122 /* RelayEventIngester.swift */,
 				A0C0DE000000000000000124 /* NostrEventVerifier.swift */,
 				A0C0DE000000000000000126 /* AppData.swift */,
@@ -1084,6 +1091,7 @@
 				A0C0DE000000000000000116 /* JobTests.swift */,
 				A0C0DE00000000000000011C /* EventStoreBenchmarkTests.swift */,
 				A0C0DE000000000000000120 /* NostrEventStoreTests.swift */,
+				A0C0DE000000000000000E05 /* PostSearchTests.swift */,
 				A0C0DE000000000000000128 /* AppDataTests.swift */,
 				00ADDA100000000000000005 /* ArticleDraftTests.swift */,
 				A0C0DE00000000000000012C /* FeedStoreReaderTests.swift */,
@@ -1270,6 +1278,7 @@
 				A0C0DE0000000000000000F2 /* VideoFeedController.swift */,
 				A0C0DE0000000000000000F4 /* VideoGridView.swift */,
 				A0C0DE0000000000000000F8 /* ProfileSearchController.swift */,
+				A0C0DE000000000000000E03 /* PostSearchResultsView.swift */,
 				A0C0DE0000000000000000F6 /* VideoReelView.swift */,
 			);
 			path = Search;
@@ -1798,6 +1807,7 @@
 				A0C0DE000000000000000117 /* JobTests.swift in Sources */,
 				A0C0DE00000000000000011B /* EventStoreBenchmarkTests.swift in Sources */,
 				A0C0DE000000000000000121 /* NostrEventStoreTests.swift in Sources */,
+				A0C0DE000000000000000E06 /* PostSearchTests.swift in Sources */,
 				A0C0DE000000000000000129 /* AppDataTests.swift in Sources */,
 				00ADDA200000000000000005 /* ArticleDraftTests.swift in Sources */,
 				A0C0DE00000000000000012D /* FeedStoreReaderTests.swift in Sources */,
@@ -1824,6 +1834,7 @@
 				A0C0DE000000000000000133 /* NetworkPathMonitor.swift in Sources */,
 				A0C0DE000000000000000115 /* Jobs.swift in Sources */,
 				A0C0DE00000000000000011E /* NostrEventStore.swift in Sources */,
+				A0C0DE000000000000000E02 /* PostSearch.swift in Sources */,
 				A0C0DE000000000000000123 /* RelayEventIngester.swift in Sources */,
 				A0C0DE000000000000000125 /* NostrEventVerifier.swift in Sources */,
 				A0C0DE000000000000000127 /* AppData.swift in Sources */,
@@ -1918,6 +1929,7 @@
 				A0C0DE0000000000000000F3 /* VideoFeedController.swift in Sources */,
 				A0C0DE0000000000000000F5 /* VideoGridView.swift in Sources */,
 				A0C0DE0000000000000000F9 /* ProfileSearchController.swift in Sources */,
+				A0C0DE000000000000000E04 /* PostSearchResultsView.swift in Sources */,
 				A0C0DE0000000000000000F7 /* VideoReelView.swift in Sources */,
 				A0C0DE000000000000000023 /* LookupOnlyEvents.swift in Sources */,
 				A0C0DE000000000000000F01 /* NostrArticleDocument.swift in Sources */,
