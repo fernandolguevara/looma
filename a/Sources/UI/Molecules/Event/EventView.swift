@@ -637,6 +637,7 @@ private struct RepostOverflowMenu<OriginalActions: View>: View {
 struct EventRepostAttribution: View {
   let displayName: String
   let isVerified: Bool
+  var action = "reposted this"
 
   var body: some View {
     HStack(spacing: 4) {
@@ -650,12 +651,54 @@ struct EventRepostAttribution: View {
           .foregroundStyle(.tint)
       }
 
-      Text("reposted this")
+      Text(action)
         .layoutPriority(1)
     }
     .font(.caption.weight(.semibold))
     .foregroundStyle(.secondary)
     .lineLimit(1)
+  }
+}
+
+/// One line above a post, on the content column's left edge, the one the
+/// author's name and the text share: the mark of what someone did with it,
+/// their avatar, who and what, and when, in the card's own time format.
+struct EventAttributionLegend: View {
+  let systemImage: String
+  var imageStyle = AnyShapeStyle(.secondary)
+  let publicKey: String
+  let avatarURL: URL?
+  let displayName: String
+  let isVerified: Bool
+  var action = "reposted this"
+  let date: Date
+  let updatesPeriodically: Bool
+
+  var body: some View {
+    HStack(alignment: .center, spacing: 6) {
+      Image(systemName: systemImage)
+        .font(.caption.weight(.semibold))
+        .foregroundStyle(imageStyle)
+        .accessibilityHidden(true)
+
+      AvatarView(publicKey: publicKey, url: avatarURL, size: 18)
+
+      HStack(alignment: .center, spacing: 5) {
+        EventRepostAttribution(displayName: displayName, isVerified: isVerified, action: action)
+
+        EventPublicationTimeView(
+          date: date,
+          updatesPeriodically: updatesPeriodically,
+          font: .caption
+        )
+      }
+    }
+    // The legend lines up with the text, wherever the layout puts it.
+    .padding(.leading, EventCardLayoutMetrics.contentLeadingInset)
+    .contentShape(Rectangle())
+    // Profile hydration replaces the placeholder key in place, even when
+    // the surrounding feed is animating a new row.
+    .transaction { $0.animation = nil }
   }
 }
 
@@ -877,34 +920,16 @@ private struct EventCardSurface<HeaderAccessory: View, ActionsMenu: View, Conten
     return "\(name) reposted this, \(EventDateFormatting.fullDateFormatter.string(from: repost.createdAt))"
   }
 
-  /// One line above the card, on the content column's left edge, the one the
-  /// author's name and the text share: the repost mark, the reposter's avatar,
-  /// who reposted, and when, in the card's own time format.
   private func repostLegendContent(_ repost: FeedRepost) -> some View {
-    HStack(alignment: .center, spacing: 6) {
-      Image(systemName: "arrow.2.squarepath")
-        .font(.caption.weight(.semibold))
-        .foregroundStyle(.secondary)
-        .accessibilityHidden(true)
-
-      AvatarView(publicKey: repost.publicKey, url: reposterAvatarURL, size: 18)
-
-      HStack(alignment: .center, spacing: 5) {
-        EventRepostAttribution(displayName: reposterDisplayName, isVerified: isReposterNIP05Verified)
-
-        EventPublicationTimeView(
-          date: repost.createdAt,
-          updatesPeriodically: updatesTimestampPeriodically,
-          font: .caption
-        )
-      }
-    }
-    // The legend lines up with the text, wherever the layout puts it.
-    .padding(.leading, EventCardLayoutMetrics.contentLeadingInset)
-    .contentShape(Rectangle())
-    // Profile hydration replaces the placeholder key in place, even when
-    // the surrounding feed is animating a new row.
-    .transaction { $0.animation = nil }
+    EventAttributionLegend(
+      systemImage: "arrow.2.squarepath",
+      publicKey: repost.publicKey,
+      avatarURL: reposterAvatarURL,
+      displayName: reposterDisplayName,
+      isVerified: isReposterNIP05Verified,
+      date: repost.createdAt,
+      updatesPeriodically: updatesTimestampPeriodically
+    )
   }
 }
 
@@ -6036,6 +6061,10 @@ struct EventReferencePreview: View {
     case messageRepostOriginal
     /// The content of a repost, in the regular post layout under its attribution.
     case repostOriginal
+    /// A post someone liked or zapped, in the regular post layout under a
+    /// legend that says so. Unlike a repost's original it is looked up as any
+    /// post, and may be a repost itself.
+    case attributedPost
     /// The repost itself, opened from its share link.
     case repost
     /// The note a feed reply answers: a full post above the reply, with the
@@ -6044,7 +6073,12 @@ struct EventReferencePreview: View {
     case replyParent
 
     var rendersReferencedPostInline: Bool {
-      self == .repostOriginal || self == .replyParent
+      usesPostLayout || self == .replyParent
+    }
+
+    /// Drawn as a post of its own, with every state on the post's columns.
+    var usesPostLayout: Bool {
+      self == .repostOriginal || self == .attributedPost
     }
 
     var usesRepostOriginalLookup: Bool {
@@ -6097,7 +6131,7 @@ struct RepostDetailView: View {
   }
 }
 
-private struct RepostReferenceCard: View {
+private struct ReferencedFeedPost: View {
   let item: FeedItem
   let onResolvedRepost: (FeedItem) -> Void
 
@@ -6251,7 +6285,7 @@ private struct EventReferenceCard: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .embedCard()
         }
-      case .repostOriginal:
+      case .repostOriginal, .attributedPost:
         repostOriginalContent
       case .repost, .messageRepostOriginal:
         phaseContent
@@ -6314,6 +6348,9 @@ private struct EventReferenceCard: View {
         accessibilityLabel: configuration.loadingTitle,
         appliesVerticalPadding: false
       )
+    case .resolved(let preview)
+    where configuration.role == .attributedPost && !shouldHide(preview.item):
+      feedPost(preview)
     case .resolved(let preview) where !shouldHide(preview.item):
       EventView(
         referencedNote: preview.item,
@@ -6329,6 +6366,15 @@ private struct EventReferenceCard: View {
         .padding(.leading, EventCardLayoutMetrics.contentLeadingInset)
     default:
       phaseContent
+    }
+  }
+
+  /// The post as feeds show it, opening on tap and with its own controls.
+  private func feedPost(_ preview: EventReferencePreviewModel) -> some View {
+    ReferencedFeedPost(item: preview.item) { original in
+      if let repost = preview.item.resolvingRepost(with: original) {
+        applyResolvedOriginal(repost)
+      }
     }
   }
 
@@ -6433,7 +6479,7 @@ private struct EventReferenceCard: View {
         .disabled(identifier == nil)
         .padding(
           .leading,
-          configuration.role == .repostOriginal ? EventCardLayoutMetrics.contentLeadingInset : 0
+          configuration.role.usesPostLayout ? EventCardLayoutMetrics.contentLeadingInset : 0
         )
       case .expired:
         statusLabel(configuration.role == .repostOriginal ? "Original post expired" : "Post expired",
@@ -6458,11 +6504,7 @@ private struct EventReferenceCard: View {
         if shouldHide(preview.item) {
           statusLabel(configuration.unavailableTitle, systemImage: "eye.slash")
         } else if configuration.role == .repost {
-          RepostReferenceCard(item: preview.item) { original in
-            if let repost = preview.item.resolvingRepost(with: original) {
-              applyResolvedOriginal(repost)
-            }
-          }
+          feedPost(preview)
         } else {
           if configuration.role == .message, let repost = preview.item.repost {
             VStack(alignment: .leading, spacing: QuoteCardLayoutMetrics.contentSpacing) {
@@ -6500,7 +6542,7 @@ private struct EventReferenceCard: View {
             article: .version(found.reference, found.article),
             isFramed: previewOwnsCardFrame || (!configuration.role.framesPreview && configuration.role != .messageRepostOriginal),
             actionableVersion: found,
-            showsActions: configuration.role == .repostOriginal
+            showsActions: configuration.role.usesPostLayout
           )
         }
       }
@@ -6564,7 +6606,7 @@ private struct EventReferenceCard: View {
     EventReferenceStatus(
       title: title,
       systemImage: systemImage,
-      alignsWithPost: configuration.role == .repostOriginal,
+      alignsWithPost: configuration.role.usesPostLayout,
       actionTitle: actionTitle,
       onRetry: onAction
     )

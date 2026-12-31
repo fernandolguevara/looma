@@ -30,11 +30,29 @@ struct ProfileGivenRow: Identifiable, Equatable {
     self.item = item
   }
 
-  var title: String {
+  /// What the legend says after the owner's name.
+  var action: String {
     let detail = item.detail ?? ""
-    if item.kind == .zap { return "Zapped \(detail)" }
-    return detail.isEmpty ? "Liked" : "Reacted \(detail)"
+    if item.kind == .zap { return "zapped \(detail.components(separatedBy: Self.separator)[0])" }
+    // A reaction may hold any text, and the legend is one line.
+    return detail.isEmpty ? "liked this" : "reacted \(detail.prefix(24))"
   }
+
+  /// The words sent with a zap.
+  var comment: String? {
+    guard item.kind == .zap, let range = item.detail?.range(of: Self.separator) else { return nil }
+    return item.detail.map { String($0[range.upperBound...]) }
+  }
+
+  private static let separator = " · "
+}
+
+/// The profile's owner, as the legend of each row names them.
+struct ProfileGivenOwner: Equatable {
+  let publicKey: String
+  let displayName: String
+  let avatarURL: URL?
+  let isVerified: Bool
 }
 
 /// One of the two given lists of a profile. Likes and zaps page on their own,
@@ -133,24 +151,35 @@ final class ProfileGivenController: ObservableObject {
   }
 }
 
+/// Laid out as a repost: the legend over the regular post.
 struct ProfileGivenRowView: View {
   let row: ProfileGivenRow
+  let owner: ProfileGivenOwner
 
   @EnvironmentObject private var navigation: AppNavigation
   @EnvironmentObject private var keyManager: KeyManager
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 10) {
-      Label {
-        Text("\(row.title) · \(Text(row.item.createdAt, format: dateFormat))")
-          .lineLimit(2)
-      } icon: {
-        Image(systemName: row.item.kind == .zap ? "bolt.fill" : "heart.fill")
-          .foregroundStyle(row.item.kind == .zap ? .orange : .red)
-          .accessibilityHidden(true)
+    VStack(alignment: .leading, spacing: 6) {
+      EventAttributionLegend(
+        systemImage: row.item.kind == .zap ? "bolt.fill" : "heart.fill",
+        imageStyle: AnyShapeStyle(row.item.kind == .zap ? Color.orange : .red),
+        publicKey: owner.publicKey,
+        avatarURL: owner.avatarURL,
+        displayName: owner.displayName,
+        isVerified: owner.isVerified,
+        action: row.action,
+        date: row.item.createdAt,
+        updatesPeriodically: false
+      )
+      .accessibilityElement(children: .combine)
+
+      if let comment = row.comment {
+        Text(comment)
+          .font(.subheadline)
+          .lineLimit(3)
+          .padding(.leading, EventCardLayoutMetrics.contentLeadingInset)
       }
-      .font(.footnote.weight(.semibold))
-      .foregroundStyle(.secondary)
 
       switch row.target {
       case .post(let reference):
@@ -162,7 +191,7 @@ struct ProfileGivenRowView: View {
           unavailableTitle: "Post unavailable.",
           loadingTitle: "Loading post",
           accessibilityNoun: "post",
-          showsEventActions: true
+          role: .attributedPost
         )
       case .person(let publicKey):
         Button {
@@ -178,13 +207,8 @@ struct ProfileGivenRowView: View {
           .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .padding(.leading, EventCardLayoutMetrics.contentLeadingInset)
       }
     }
-  }
-
-  private var dateFormat: Date.FormatStyle {
-    Calendar.current.isDateInToday(row.item.createdAt)
-      ? .dateTime.hour().minute()
-      : .dateTime.day().month(.abbreviated).year()
   }
 }

@@ -98,7 +98,8 @@ control their own copies.
   Activity's Given list. A page asks every relay again below the oldest event
   read, and includes that whole second. When no relay answered and nothing was
   found, the section offers a retry instead of saying it is empty. The post
-  itself loads in its row, under the event reference rules below.
+  itself loads in its row, laid out as a repost with the owner's legend above
+  it, under the event reference rules below.
 
 ## Relay connections
 

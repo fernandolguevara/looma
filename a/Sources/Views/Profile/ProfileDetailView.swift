@@ -564,9 +564,13 @@ struct ProfileDetailView: View {
   private var activityRows: [ProfileActivityRow] {
     if selectedFeedFilter == .articles { return articleRows.map(ProfileActivityRow.article) }
     if let selectedGiven {
+      let owner = ProfileGivenOwner(
+        publicKey: publicKey, displayName: profileDisplayTitle, avatarURL: userProfile.avatarUrl,
+        isVerified: userProfile.nip05VerificationStatus == .verified
+      )
       return selectedGiven.rows
         .filter { !contentSafety.isBlocked($0.item.personPublicKey) }
-        .map(ProfileActivityRow.given)
+        .map { .given($0, owner: owner) }
     }
     return textNotes.map {
       .note(ProfileFeedRow(item: $0, supplement: supplementStore.supplement(for: $0)))
@@ -614,8 +618,8 @@ struct ProfileDetailView: View {
               FeedEventView(feedItem: note.item, supplement: note.supplement).equatable()
             case .article(let article):
               profileArticleCard(article)
-            case .given(let given):
-              ProfileGivenRowView(row: given)
+            case .given(let given, let owner):
+              ProfileGivenRowView(row: given, owner: owner)
                 .padding(.vertical, EventCardLayoutMetrics.cardVerticalPadding)
             }
           }
@@ -1975,13 +1979,13 @@ private struct ProfileFeedRow: Identifiable, Equatable {
 private enum ProfileActivityRow: Identifiable, Equatable {
   case note(ProfileFeedRow)
   case article(ProfileArticleRow)
-  case given(ProfileGivenRow)
+  case given(ProfileGivenRow, owner: ProfileGivenOwner)
 
   var id: String {
     switch self {
     case .note(let row): row.id
     case .article(let row): row.id
-    case .given(let row): row.id
+    case .given(let row, _): row.id
     }
   }
 }

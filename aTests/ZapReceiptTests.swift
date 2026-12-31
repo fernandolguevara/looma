@@ -213,13 +213,14 @@ final class ZapReceiptTests: XCTestCase {
     event: String? = nil,
     address: String? = nil,
     isAnonymous: Bool = false,
+    comment: String = "",
     at time: TimeInterval = 100
   ) -> ValidatedZapReceipt {
     ValidatedZapReceipt(
       eventID: id, targetEventID: event, targetPublicKey: target,
       senderPublicKey: String(repeating: "b", count: 64),
       providerPublicKey: String(repeating: "c", count: 64),
-      amountMillisatoshis: 21_000, comment: "", isAnonymous: isAnonymous,
+      amountMillisatoshis: 21_000, comment: comment, isAnonymous: isAnonymous,
       createdAt: Date(timeIntervalSince1970: time), targetAddress: address
     )
   }
@@ -394,13 +395,14 @@ final class ZapReceiptTests: XCTestCase {
     XCTAssertTrue(filters.allSatisfy { !$0.contains("9735") }, "Likes never ask for zaps")
 
     let row = try XCTUnwrap(controller.rows.first)
-    XCTAssertEqual(row.title, "Liked")
+    XCTAssertEqual(row.action, "liked this")
     guard case .post(let reference) = row.target else { return XCTFail("Expected a post") }
     XCTAssertEqual(reference.publicKey, try publicKey(for: targetPrivateKey))
     let onProfile = try XCTUnwrap(ProfileGivenRow(item: ActivityItem(
-      givenZap: validated(id: "1", target: me))))
+      givenZap: validated(id: "1", target: me, comment: "nice · one"))))
     XCTAssertEqual(onProfile.target, .person(publicKey: me))
-    XCTAssertTrue(onProfile.title.hasPrefix("Zapped "))
+    XCTAssertEqual(onProfile.action, "zapped 21 sats")
+    XCTAssertEqual(onProfile.comment, "nice · one")
   }
 
   func testGivenItemsStayOutOfReceivedActivity() throws {
