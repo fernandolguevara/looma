@@ -341,6 +341,68 @@ final class ZapReceiptTests: XCTestCase {
       ]), ["given-reaction:\(withdrawn.id)"])
   }
 
+  @MainActor
+  func testProfileGivenSectionsPageAloneKeepTiesAndRetryWhenNoRelayAnswers() async throws {
+    let me = try publicKey(for: senderPrivateKey)
+    let relay = try XCTUnwrap(URL(string: "wss://relay.example"))
+    let container = try ModelContainer(
+      for: RZapReceipt.self, configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+    // 30 likes, 25 of them in one second, so the page edge falls inside it.
+    let likes = try (0..<30).map { index in
+      try NostrEventFactory.signedEvent(
+        privateKeyHex: senderPrivateKey, kind: .custom(7),
+        tags: [
+          EventTag(id: "e", otherInformation: String(format: "%064x", index + 1)),
+          EventTag(id: "p", otherInformation: try publicKey(for: targetPrivateKey)),
+        ],
+        content: "+", createdAt: Timestamp(timestamp: index < 25 ? 2_000 : 1_000 + index))
+    }
+    nonisolated(unsafe) var filters: [String] = []
+    nonisolated(unsafe) var outcome = SourceOutcome.timedOut
+    let scope = ProfileSectionScope(
+      author: me, activeRelays: [relay], allowsExternalRelayReads: false, canUseNetwork: true,
+      dataEpoch: 0, viewer: nil)
+    let store = try NostrEventStore(writer: DatabaseQueue())
+    let makeReader: ProfileGivenController.MakeReader = { key in
+      var reader = GivenActivityReader(
+        publicKey: key, modelContainer: container, kinds: [.reaction], store: store)
+      reader.fetchPage = { filter, _ in
+        filters.append(filter)
+        let until = (try? JSONSerialization.jsonObject(with: Data(filter.utf8)) as? [String: Any])?["until"] as? Int
+        return NostrOneShotResult(
+          outcome: outcome,
+          events: outcome == .answered
+            ? likes.filter { Int($0.createdAt.timestamp) <= until ?? .max } : [])
+      }
+      return reader
+    }
+
+    let controller = ProfileGivenController()
+    await controller.load(scope, makeReader: makeReader) { $0.activeRelays }
+    XCTAssertTrue(controller.rows.isEmpty)
+    XCTAssertTrue(controller.shouldRetry, "Silence is not an empty history")
+    XCTAssertFalse(controller.isLoading)
+
+    outcome = .answered
+    await controller.loadOlder(makeReader: makeReader)
+    XCTAssertFalse(controller.shouldRetry)
+    XCTAssertEqual(controller.rows.count, 25)
+    await controller.loadOlder(makeReader: makeReader)
+    XCTAssertEqual(Set(controller.rows.map(\.id)).count, 30)
+    await controller.loadOlder(makeReader: makeReader)
+    XCTAssertFalse(controller.canLoadOlder)
+    XCTAssertTrue(filters.allSatisfy { !$0.contains("9735") }, "Likes never ask for zaps")
+
+    let row = try XCTUnwrap(controller.rows.first)
+    XCTAssertEqual(row.title, "Liked")
+    guard case .post(let reference) = row.target else { return XCTFail("Expected a post") }
+    XCTAssertEqual(reference.publicKey, try publicKey(for: targetPrivateKey))
+    let onProfile = try XCTUnwrap(ProfileGivenRow(item: ActivityItem(
+      givenZap: validated(id: "1", target: me))))
+    XCTAssertEqual(onProfile.target, .person(publicKey: me))
+    XCTAssertTrue(onProfile.title.hasPrefix("Zapped "))
+  }
+
   func testGivenItemsStayOutOfReceivedActivity() throws {
     let me = String(repeating: "b", count: 64)
     let given = ActivityItem(givenZap: validated(id: "1", target: me))

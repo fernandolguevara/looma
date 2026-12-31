@@ -56,8 +56,11 @@ struct ProfileDetailView: View {
   @State private var bannerRetry = 0
   @StateObject private var profileFeedController = HomeFeedController(ownsHomeLiveCollection: false)
   @StateObject private var articles = ProfileArticlesController()
+  @StateObject private var givenLikes = ProfileGivenController()
+  @StateObject private var givenZaps = ProfileGivenController()
   @ObservedObject private var network = NetworkPathMonitor.shared
   @State private var articlePageTask: Task<Void, Never>?
+  @State private var givenPageTask: Task<Void, Never>?
   @StateObject private var supplementStore = FeedEventSupplementStore()
   @StateObject private var eventPresenter = FeedEventPresenter()
   @StateObject private var pullRefresh = FeedPullRefresh()
@@ -162,16 +165,34 @@ struct ProfileDetailView: View {
     }
   }
 
-  private var articleScope: ProfileArticlesScope {
-    ProfileArticlesScope(author: publicKey,
+  private var sectionScope: ProfileSectionScope {
+    ProfileSectionScope(author: publicKey,
       activeRelays: nostrData.storedRelays.activeRelayAddresses.compactMap(URL.init(string:)),
       allowsExternalRelayReads: externalRelayReadsAllowed,
       canUseNetwork: nostrData.isNetworkEnabled && network.isConnected,
       dataEpoch: nostrData.localDataEpoch, viewer: currentUserPublicKey)
   }
 
-  private var articleTaskScope: ProfileArticlesScope? {
-    selectedFeedFilter == .articles && !isProfileBlocked ? articleScope : nil
+  private var articleTaskScope: ProfileSectionScope? {
+    selectedFeedFilter == .articles && !isProfileBlocked ? sectionScope : nil
+  }
+
+  private struct GivenTask: Hashable {
+    let filter: ProfileFeedFilter
+    let scope: ProfileSectionScope
+  }
+
+  private var givenTask: GivenTask? {
+    selectedGiven != nil && !isProfileBlocked
+      ? GivenTask(filter: selectedFeedFilter, scope: sectionScope) : nil
+  }
+
+  private var selectedGiven: ProfileGivenController? {
+    switch selectedFeedFilter {
+    case .likes: givenLikes
+    case .zaps: givenZaps
+    default: nil
+    }
   }
 
   private var articleRows: [ProfileArticleRow] {
@@ -223,9 +244,9 @@ struct ProfileDetailView: View {
         nostrData: nostrData,
         allowsExternalRelayReads: externalRelayReadsAllowed
       )
-      profileFeedController.setViewportActive(selectedFeedFilter != .articles)
+      profileFeedController.setViewportActive(selectedFeedFilter.usesActivityFeed)
       supplementStore.configure(modelContainer: nostrData.modelContainer, nostrData: nostrData)
-      let activityFilter = selectedFeedFilter == .articles ? ProfileFeedFilter.all : selectedFeedFilter
+      let activityFilter = selectedFeedFilter.usesActivityFeed ? selectedFeedFilter : .all
       profileFeedController.setDisplayedItemFilter { [contentSafety] item in
         activityFilter.matches(item) && !contentSafety.shouldHide(feedItem: item)
       }
@@ -243,7 +264,7 @@ struct ProfileDetailView: View {
       if let currentUserPublicKey {
         nostrData.fetchContactList(forPublicKey: currentUserPublicKey)
       }
-      if selectedFeedFilter != .articles {
+      if selectedFeedFilter.usesActivityFeed {
         await profileFeedController.bootstrapLatestPage()
         refreshFeedSupplements()
       }
@@ -255,6 +276,14 @@ struct ProfileDetailView: View {
     .onChange(of: articleTaskScope) {
       articlePageTask?.cancel()
       articlePageTask = nil
+    }
+    .task(id: givenTask) {
+      guard let givenTask else { return }
+      await loadGiven(givenTask.scope)
+    }
+    .onChange(of: givenTask) {
+      givenPageTask?.cancel()
+      givenPageTask = nil
     }
     .task(id: "\(publicKey)|\(userProfile.nip05)") {
       await verifyDisplayedProfileNIP05IfNeeded()
@@ -269,7 +298,7 @@ struct ProfileDetailView: View {
       supplementStore.updateSelectionPublicKey(publicKey)
     }
     .onChange(of: selectedFeedFilter) { previous, newFilter in
-      if newFilter == .articles {
+      if !newFilter.usesActivityFeed {
         profileFeedController.setViewportActive(false)
         return
       }
@@ -282,7 +311,7 @@ struct ProfileDetailView: View {
         newFilter.scope(publicKey: publicKey), bootstrapImmediately: false
       )
       profileFeedController.setViewportActive(isProfileVisible)
-      if changedScope || previous == .articles {
+      if changedScope || !previous.usesActivityFeed {
         Task { await loadProfileFeed(for: newFilter) }
       } else if textNotes.isEmpty, newFilter.isExistingActivityFilter {
         loadOlderProfilePosts()
@@ -296,7 +325,7 @@ struct ProfileDetailView: View {
     }
     .onAppear {
       isProfileVisible = true
-      profileFeedController.setViewportActive(selectedFeedFilter != .articles)
+      profileFeedController.setViewportActive(selectedFeedFilter.usesActivityFeed)
       if profileObserverID == nil {
         profileObserverID = nostrData.observePersistedProfiles {
           Task { @MainActor in
@@ -317,6 +346,8 @@ struct ProfileDetailView: View {
       pullRefresh.reset()
       articlePageTask?.cancel()
       articlePageTask = nil
+      givenPageTask?.cancel()
+      givenPageTask = nil
       profileFeedController.setViewportActive(false)
       profileMetadataRequest?.cancel()
       profileMetadataRequest = nil
@@ -530,11 +561,20 @@ struct ProfileDetailView: View {
     .accessibilityAction(named: "Refresh Profile", refreshProfile)
   }
 
-  private var profileFeedList: some View {
-    let showsArticles = selectedFeedFilter == .articles
-    let rows: [ProfileActivityRow] = showsArticles ? articleRows.map(ProfileActivityRow.article) : textNotes.map {
+  private var activityRows: [ProfileActivityRow] {
+    if selectedFeedFilter == .articles { return articleRows.map(ProfileActivityRow.article) }
+    if let selectedGiven {
+      return selectedGiven.rows
+        .filter { !contentSafety.isBlocked($0.item.personPublicKey) }
+        .map(ProfileActivityRow.given)
+    }
+    return textNotes.map {
       .note(ProfileFeedRow(item: $0, supplement: supplementStore.supplement(for: $0)))
     }
+  }
+
+  private var profileFeedList: some View {
+    let rows = activityRows
     return FeedCollectionView(
       header: profileHeaderState,
       rows: rows,
@@ -574,6 +614,9 @@ struct ProfileDetailView: View {
               FeedEventView(feedItem: note.item, supplement: note.supplement).equatable()
             case .article(let article):
               profileArticleCard(article)
+            case .given(let given):
+              ProfileGivenRowView(row: given)
+                .padding(.vertical, EventCardLayoutMetrics.cardVerticalPadding)
             }
           }
           .frame(maxWidth: .infinity, alignment: .leading)
@@ -590,7 +633,14 @@ struct ProfileDetailView: View {
           .frame(maxWidth: .infinity)
           .feedCellEnvironment(cellEnvironment)
       },
-      onNearEnd: { loadOlderProfilePosts(automatically: true) },
+      onNearEnd: {
+        if let selectedGiven {
+          // A page that failed waits for the person's retry.
+          if selectedGiven.canLoadOlder { loadOlderGiven() }
+        } else {
+          loadOlderProfilePosts(automatically: true)
+        }
+      },
       onScrollOffsetChange: { offset in
         updatePrincipalOpacity(offset: -offset)
       },
@@ -629,6 +679,33 @@ struct ProfileDetailView: View {
       defer { if !Task.isCancelled { articlePageTask = nil } }
       await articles.loadOlder()
     }
+  }
+
+  private func loadGiven(_ scope: ProfileSectionScope, refresh: Bool = false) async {
+    await selectedGiven?.load(
+      scope, refresh: refresh, makeReader: givenReader, relayPlan: givenRelays)
+  }
+
+  private func loadOlderGiven() {
+    guard givenPageTask == nil, let selectedGiven, givenTask != nil else { return }
+    givenPageTask = Task {
+      defer { if !Task.isCancelled { givenPageTask = nil } }
+      await selectedGiven.loadOlder(makeReader: givenReader)
+    }
+  }
+
+  private func givenReader(publicKey: String) -> GivenActivityReader {
+    nostrData.givenActivityReader(
+      publicKey: publicKey.lowercased(), kinds: selectedFeedFilter == .zaps ? [.zap] : [.reaction])
+  }
+
+  private func givenRelays(for scope: ProfileSectionScope) async -> [URL] {
+    let plan = await AuthorOutboxLookup.relayReadPlan(
+      authorPublicKey: scope.allowsExternalRelayReads ? scope.author : nil,
+      hintRelayURLs: [], trustedRelayURLs: scope.activeRelays,
+      discoveryRelayURLs: scope.activeRelays, modelContainer: nostrData.modelContainer
+    )
+    return scope.allowsExternalRelayReads ? plan.allRelayURLs : plan.trustedRelayURLs
   }
 
   private func externalRelayApprovalCard(_ approval: ProfileExternalRelayApproval) -> some View {
@@ -698,7 +775,7 @@ struct ProfileDetailView: View {
       externalRelayApprovalPublicKey = keyManager.selectedPublicKeyHex
       externalRelayAccess = .allowed
       profileFeedController.setAllowsExternalRelayReads(true)
-      if selectedFeedFilter != .articles {
+      if selectedFeedFilter.usesActivityFeed {
         await profileFeedController.refreshProfilePosts()
         refreshFeedSupplements()
       }
@@ -730,13 +807,15 @@ struct ProfileDetailView: View {
         asksAuthorWriteRelays: externalRelayReadsAllowed || isCurrentUserProfile
       )
       _ = await refreshedPosts
-      if selectedFeedFilter != .articles { refreshFeedSupplements() }
+      if selectedFeedFilter.usesActivityFeed { refreshFeedSupplements() }
     }
   }
 
   private func refreshSelectedProfileActivity() async {
     if selectedFeedFilter == .articles {
-      await articles.load(articleScope, modelContainer: nostrData.modelContainer, refresh: true)
+      await articles.load(sectionScope, modelContainer: nostrData.modelContainer, refresh: true)
+    } else if selectedGiven != nil {
+      await loadGiven(sectionScope, refresh: true)
     } else {
       await profileFeedController.refreshProfilePosts()
     }
@@ -808,6 +887,13 @@ struct ProfileDetailView: View {
       return historyEnd(for: filter, isEmpty: isEmpty)
     }
 
+    if let selectedGiven {
+      if selectedGiven.isLoading { return .loading(filter.initialLoadingAccessibilityLabel) }
+      if selectedGiven.shouldRetry { return .action(.retryGiven, heading: heading) }
+      if selectedGiven.canLoadOlder { return .action(.searchGiven, heading: heading) }
+      return historyEnd(for: filter, isEmpty: isEmpty)
+    }
+
     switch profileFeedController.footerPageState(isEmpty: isEmpty) {
     case .loading:
       return .loading(isEmpty ? filter.initialLoadingAccessibilityLabel : "Loading older posts")
@@ -842,6 +928,7 @@ struct ProfileDetailView: View {
           switch action {
           case .searchPosts, .retryPosts: loadOlderProfilePosts()
           case .searchArticles, .retryArticles: loadOlderArticles()
+          case .searchGiven, .retryGiven: loadOlderGiven()
           }
         }
         .buttonStyle(.inlineAction)
@@ -880,7 +967,7 @@ struct ProfileDetailView: View {
   }
 
   private func loadOlderProfilePosts(automatically: Bool = false) {
-    guard isProfileVisible, selectedFeedFilter != .articles,
+    guard isProfileVisible, selectedFeedFilter.usesActivityFeed,
       profileFeedController.canLoadOlder,
       !profileFeedController.isLoadingOlder
     else {
@@ -1726,11 +1813,22 @@ enum ProfileFeedFilter: String, CaseIterable, Identifiable {
   case polls
   case media
   case voice
+  case likes
+  case zaps
+
+  /// Whether the section selects from the profile's shared activity history.
+  /// The others read and page their own.
+  var usesActivityFeed: Bool {
+    switch self {
+    case .articles, .likes, .zaps: false
+    default: true
+    }
+  }
 
   var isExistingActivityFilter: Bool {
     switch self {
     case .all, .posts, .replies, .reposts, .mentions: true
-    case .articles, .polls, .media, .voice: false
+    case .articles, .polls, .media, .voice, .likes, .zaps: false
     }
   }
 
@@ -1751,6 +1849,8 @@ enum ProfileFeedFilter: String, CaseIterable, Identifiable {
     case .polls: return "Polls"
     case .media: return "Media"
     case .voice: return "Voice"
+    case .likes: return "Likes"
+    case .zaps: return "Zaps"
     }
   }
 
@@ -1765,6 +1865,8 @@ enum ProfileFeedFilter: String, CaseIterable, Identifiable {
     case .polls: return "Loading polls"
     case .media: return "Loading media"
     case .voice: return "Loading voice posts"
+    case .likes: return "Loading likes"
+    case .zaps: return "Loading zaps"
     }
   }
 
@@ -1779,6 +1881,8 @@ enum ProfileFeedFilter: String, CaseIterable, Identifiable {
     case .polls: return "No polls"
     case .media: return "No media"
     case .voice: return "No voice posts"
+    case .likes: return "No likes"
+    case .zaps: return "No zaps"
     }
   }
 
@@ -1793,6 +1897,8 @@ enum ProfileFeedFilter: String, CaseIterable, Identifiable {
     case .polls: return "No polls in loaded history"
     case .media: return "No media in loaded history"
     case .voice: return "No voice posts in loaded history"
+    case .likes: return "No likes in loaded history"
+    case .zaps: return "No zaps in loaded history"
     }
   }
 
@@ -1807,6 +1913,8 @@ enum ProfileFeedFilter: String, CaseIterable, Identifiable {
     case .polls: return "No earlier polls"
     case .media: return "No earlier media"
     case .voice: return "No earlier voice posts"
+    case .likes: return "No earlier likes"
+    case .zaps: return "No earlier zaps"
     }
   }
 
@@ -1822,7 +1930,7 @@ enum ProfileFeedFilter: String, CaseIterable, Identifiable {
       return item.repost != nil
     case .mentions:
       return item.repost == nil && !item.isReply && isMention(item)
-    case .articles:
+    case .articles, .likes, .zaps:
       return false
     case .polls:
       return item.repost == nil && item.poll != nil
@@ -1867,11 +1975,13 @@ private struct ProfileFeedRow: Identifiable, Equatable {
 private enum ProfileActivityRow: Identifiable, Equatable {
   case note(ProfileFeedRow)
   case article(ProfileArticleRow)
+  case given(ProfileGivenRow)
 
   var id: String {
     switch self {
     case .note(let row): row.id
     case .article(let row): row.id
+    case .given(let row): row.id
     }
   }
 }
@@ -1884,13 +1994,14 @@ private enum ProfileActivityFooter: Equatable {
 }
 
 private enum ProfileHistoryAction {
-  case searchPosts, retryPosts, searchArticles, retryArticles
+  case searchPosts, retryPosts, searchArticles, retryArticles, searchGiven, retryGiven
 
   var title: LocalizedStringKey {
     switch self {
-    case .searchPosts, .searchArticles: "Search Earlier"
+    case .searchPosts, .searchArticles, .searchGiven: "Search Earlier"
     case .retryPosts: "Retry Loading Earlier Posts"
     case .retryArticles: "Retry Loading Articles"
+    case .retryGiven: "Try Again"
     }
   }
 }

@@ -246,6 +246,9 @@ struct ActivityPage<Item: Sendable>: Sendable {
   let items: [Item]
   let cursor: ActivityCursor?
   let exhausted: Bool
+  /// Relays were asked and none finished its answer, so an empty page does
+  /// not say that nothing exists.
+  var couldNotRead = false
 }
 
 struct ActivityItem: Identifiable, Hashable, Sendable {
@@ -693,6 +696,8 @@ struct GivenActivityReader {
 
   let publicKey: String
   let modelContainer: ModelContainer
+  /// Which of `Self.kinds` to read.
+  var kinds: Set<ActivityKind> = Self.kinds
   var store: NostrEventStore = .shared
   /// Loads the profiles a receipt's provider is looked up through.
   var hydrateProfiles: ([String]) async -> Void = { _ in }
@@ -703,8 +708,10 @@ struct GivenActivityReader {
     )
   }
 
-  /// The two filters of one request, comma separated as in a `REQ`.
-  nonisolated static func filtersJSON(publicKey: String, until: Int64?, limit: Int) -> String? {
+  /// One filter for each kind, comma separated as in a `REQ`.
+  nonisolated static func filtersJSON(
+    publicKey: String, kinds: Set<ActivityKind> = Self.kinds, until: Int64?, limit: Int
+  ) -> String? {
     var reactions: [String: Any] = ["kinds": [7], "authors": [publicKey], "limit": limit]
     var receipts: [String: Any] = [
       "kinds": [ZapReceiptParser.kind], "#P": [publicKey], "limit": limit,
@@ -713,11 +720,14 @@ struct GivenActivityReader {
       reactions["until"] = until
       receipts["until"] = until
     }
-    let filters = [reactions, receipts].compactMap { filter in
+    let requested = (kinds.contains(.reaction) ? [reactions] : [])
+      + (kinds.contains(.zap) ? [receipts] : [])
+    let filters = requested.compactMap { filter in
       (try? JSONSerialization.data(withJSONObject: filter, options: [.sortedKeys]))
         .flatMap { String(data: $0, encoding: .utf8) }
     }
-    return filters.count == 2 ? filters.joined(separator: ",") : nil
+    return filters.isEmpty || filters.count != requested.count
+      ? nil : filters.joined(separator: ",")
   }
 
   /// What the device already holds.
@@ -734,7 +744,7 @@ struct GivenActivityReader {
     limit: Int,
     relays: [URL]
   ) async -> ActivityPage<ActivityItem> {
-    let events = await relayEvents(through: until, relays: relays)
+    let (events, answered) = await relayEvents(through: until, relays: relays)
     let deletedAuthors = store.deletedAuthorsNow(for: Set(events.map(\.id)))
     var candidatesByID: [String: Candidate] = [:]
     for event in events where !(deletedAuthors[event.id]?.contains(event.publicKey) ?? false) {
@@ -750,10 +760,14 @@ struct GivenActivityReader {
       candidatesByID[candidate.eventID] = candidate
     }
 
-    let selected = Array(candidatesByID.values.sorted(by: Self.newestFirst).prefix(limit))
-    guard let oldest = selected.last else {
-      return ActivityPage(items: [], cursor: nil, exhausted: true)
+    let sorted = candidatesByID.values.sorted(by: Self.newestFirst)
+    guard let oldest = sorted.prefix(limit).last else {
+      return ActivityPage(
+        items: [], cursor: nil, exhausted: true, couldNotRead: !relays.isEmpty && !answered
+      )
     }
+    // The cursor passes the oldest second, so all of that second is included.
+    let selected = sorted.filter { $0.timestamp >= oldest.timestamp }
 
     await hydrateProfiles(Array(Set(selected.map(\.targetPublicKey)).subtracting([""])))
     let validated = await validatedReceipts(in: selected)
@@ -777,10 +791,10 @@ struct GivenActivityReader {
 
   private func candidate(for event: Event) -> Candidate? {
     switch event.kind.integerValue {
-    case 7:
+    case 7 where kinds.contains(.reaction):
       guard event.publicKey == publicKey, NostrEventVerifier.shared.isValid(event) else { return nil }
       return NostrReaction(event: event).map(Candidate.reaction)
-    case ZapReceiptParser.kind:
+    case ZapReceiptParser.kind where kinds.contains(.zap):
       guard let contents = ZapReceiptParser.contents(of: event),
         contents.senderPublicKey == publicKey,
         let encoded = try? JSONEncoder().encode(event)
@@ -794,9 +808,12 @@ struct GivenActivityReader {
   }
 
   private func storedCandidates(through until: Int64?, limit: Int) -> [Candidate] {
-    let reactions = store.eventsNow(matching: StoreFilter(
-      authors: [publicKey], kinds: [7], until: until.map(Int.init), limit: limit
-    )).compactMap(NostrReaction.init(event:)).map(Candidate.reaction)
+    let reactions = kinds.contains(.reaction)
+      ? store.eventsNow(matching: StoreFilter(
+        authors: [publicKey], kinds: [7], until: until.map(Int.init), limit: limit
+      )).compactMap(NostrReaction.init(event:)).map(Candidate.reaction)
+      : []
+    guard kinds.contains(.zap) else { return reactions.sorted(by: Self.newestFirst) }
 
     let key = publicKey
     let cutoff = until.map { Date(timeIntervalSince1970: Double($0)) } ?? .distantFuture
@@ -810,28 +827,33 @@ struct GivenActivityReader {
     return (reactions + receipts).sorted(by: Self.newestFirst)
   }
 
-  private func relayEvents(through until: Int64?, relays: [URL]) async -> [Event] {
+  /// What the relays sent, and whether any of them finished its answer.
+  private func relayEvents(
+    through until: Int64?, relays: [URL]
+  ) async -> (events: [Event], answered: Bool) {
     guard
       let filters = Self.filtersJSON(
-        publicKey: publicKey, until: until, limit: Self.relayPageSize)
+        publicKey: publicKey, kinds: kinds, until: until, limit: Self.relayPageSize)
     else {
-      return []
+      return ([], false)
     }
     let fetchPage = fetchPage
-    return await withTaskGroup(of: [Event].self) { group in
+    return await withTaskGroup(of: NostrOneShotResult.self) { group in
       var waiting = relays.makeIterator()
       for _ in 0..<Self.maximumConcurrentRelays {
         guard let relay = waiting.next() else { break }
-        group.addTask { await fetchPage(filters, relay).events }
+        group.addTask { await fetchPage(filters, relay) }
       }
       var events: [Event] = []
-      while let received = await group.next() {
-        events += received
+      var answered = false
+      while let result = await group.next() {
+        events += result.events
+        answered = answered || result.didComplete
         if let relay = waiting.next(), !Task.isCancelled {
-          group.addTask { await fetchPage(filters, relay).events }
+          group.addTask { await fetchPage(filters, relay) }
         }
       }
-      return events
+      return (events, answered)
     }
   }
 

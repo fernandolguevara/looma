@@ -92,6 +92,13 @@ control their own copies.
   sources keep their cursor until a new request. Editions are selected by address
   in the store after the relay round. The screen keeps its article rows when
   the activity tab changes.
+- Likes and Zaps show what the profile's owner gave, each with its own list and
+  position, so likes never push zaps out of reach. They start only on their
+  tab and use the relays Articles would. Their reader is the one behind
+  Activity's Given list. A page asks every relay again below the oldest event
+  read, and includes that whole second. When no relay answered and nothing was
+  found, the section offers a retry instead of saying it is empty. The post
+  itself loads in its row, under the event reference rules below.
 
 ## Relay connections
 

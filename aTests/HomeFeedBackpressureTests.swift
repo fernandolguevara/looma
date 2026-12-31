@@ -614,7 +614,7 @@ final class HomeFeedBackpressureTests: XCTestCase {
   func testProfileCategoriesReuseActivityAndLeaveArticlesOutOfAll() {
     let owner = String(repeating: "a", count: 64)
     let activity = ProfileFeedFilter.all.scope(publicKey: owner)
-    XCTAssertEqual(ProfileFeedFilter.allCases, [.all, .posts, .replies, .reposts, .mentions, .articles, .polls, .media, .voice])
+    XCTAssertEqual(ProfileFeedFilter.allCases, [.all, .posts, .replies, .reposts, .mentions, .articles, .polls, .media, .voice, .likes, .zaps])
     XCTAssertFalse(TextNoteFeedPolicy.rawEventKinds.contains(NostrAddressReference.articleKind))
     for filter in [ProfileFeedFilter.mentions, .polls, .media, .voice] {
       XCTAssertEqual(filter.scope(publicKey: owner), activity)
@@ -640,7 +640,7 @@ final class HomeFeedBackpressureTests: XCTestCase {
     try await store.insert([old, current, other])
 
     let controller = ProfileArticlesController(store: store)
-    let scope = ProfileArticlesScope(author: owner, activeRelays: [], allowsExternalRelayReads: false,
+    let scope = ProfileSectionScope(author: owner, activeRelays: [], allowsExternalRelayReads: false,
       canUseNetwork: false, dataEpoch: 0, viewer: nil)
     await controller.load(scope, modelContainer: data.modelContainer)
     XCTAssertEqual(controller.rows.map(\.article.reference.id), [current.id])
@@ -678,7 +678,7 @@ final class HomeFeedBackpressureTests: XCTestCase {
     let controller = ProfileArticlesController(store: try makeStore()) { _, relay in
       NostrOneShotResult(outcome: relay == healthy ? .answered : .timedOut, events: [])
     }
-    let scope = ProfileArticlesScope(author: String(repeating: "a", count: 64),
+    let scope = ProfileSectionScope(author: String(repeating: "a", count: 64),
       activeRelays: [healthy, slow], allowsExternalRelayReads: false, canUseNetwork: true,
       dataEpoch: 0, viewer: nil)
 
@@ -697,7 +697,7 @@ final class HomeFeedBackpressureTests: XCTestCase {
     let controller = ProfileArticlesController(store: try makeStore()) { _, relay in
       NostrOneShotResult(outcome: relay == slow ? .timedOut : .failed, events: [])
     }
-    let scope = ProfileArticlesScope(author: String(repeating: "a", count: 64),
+    let scope = ProfileSectionScope(author: String(repeating: "a", count: 64),
       activeRelays: [slow, offline], allowsExternalRelayReads: false, canUseNetwork: true,
       dataEpoch: 0, viewer: nil)
 
@@ -722,7 +722,7 @@ final class HomeFeedBackpressureTests: XCTestCase {
       return NostrOneShotResult(outcome: .answered, events: page)
     }
     let owner = try XCTUnwrap(page.first?.publicKey)
-    let scope = ProfileArticlesScope(author: owner, activeRelays: [relay], allowsExternalRelayReads: false,
+    let scope = ProfileSectionScope(author: owner, activeRelays: [relay], allowsExternalRelayReads: false,
       canUseNetwork: true, dataEpoch: 0, viewer: nil)
 
     await controller.load(scope, modelContainer: data.modelContainer)

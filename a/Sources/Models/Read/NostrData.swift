@@ -2121,11 +2121,14 @@ class NostrData: ObservableObject {
   /// Reads the likes and zaps `publicKey` gave, from this device and the
   /// key's own relays.
   @MainActor
-  func givenActivityReader(publicKey: String) -> GivenActivityReader {
+  func givenActivityReader(
+    publicKey: String, kinds: Set<ActivityKind> = GivenActivityReader.kinds
+  ) -> GivenActivityReader {
     let validator = zapReceiptValidator
     return GivenActivityReader(
       publicKey: publicKey,
       modelContainer: modelContainer,
+      kinds: kinds,
       hydrateProfiles: { [weak self] publicKeys in
         guard let self else { return }
         let missing = ProfileMetadataHydrator.publicKeysMissingDisplayMetadata(
