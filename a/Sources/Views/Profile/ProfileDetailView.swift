@@ -1086,6 +1086,8 @@ struct ProfileDetailView: View {
           .multilineTextAlignment(.leading)
           .frame(maxWidth: .infinity, alignment: .leading)
           .lineLimit(8)
+          // Otherwise the header can squeeze it to one line and leave a gap.
+          .fixedSize(horizontal: false, vertical: true)
       }
 
       profileStatsRow
