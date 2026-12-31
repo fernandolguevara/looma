@@ -127,6 +127,32 @@ final class EmbeddedEventTests: XCTestCase {
   }
 
   @MainActor
+  func testRepostedSelfReplyDoesNotRequireRootParticipantToHaveWrittenParent() throws {
+    let parent = try event(id: "40d7f0e5964e6900cd05fe341f3a28fcf172be8fa1e4a2c887714e4a5cfd02cf",
+      kind: 1, publicKey: bob)
+    let reply = try XCTUnwrap(FeedItem(networkEvent: try event(
+      id: "cd7a831d0c7375fa81ac062d895e124bcacaf654dc79dbf964a383cf101d32f0",
+      kind: 1, publicKey: bob,
+      tags: [
+        ["p", alice],
+        ["e", "000029d012b250f393fc7d0bbe733dbcc3da9cf92bbc5ef5d02b17cd77d16a9b", "", "root"],
+        ["e", parent.id, "", "reply"],
+      ]
+    ), includeReplies: true))
+    let wrapper = try XCTUnwrap(FeedItem(networkEvent: try event(
+      id: "322ff707d40fca3be8ce3f66b1dd25dcbe244d47a11a534351d752140d6cb818",
+      kind: 6, publicKey: bob, tags: [["e", reply.eventId], ["p", bob]]
+    )))
+    let resolved = try XCTUnwrap(wrapper.resolvingRepost(with: reply))
+    let model = EventViewModel(feedItem: resolved)
+    let reference = try XCTUnwrap(model.replyParentReference)
+    XCTAssertEqual(reference.id, parent.id)
+    XCTAssertNil(model.replyContext?.parentAuthorPublicKey)
+    XCTAssertNil(reference.publicKey)
+    XCTAssertTrue(EmbeddedEventLookup.matches(parent, reference))
+  }
+
+  @MainActor
   func testRepostedReplyKeepsParentAndExplicitQuoteInBothFeedResolutionPaths() throws {
     func uniqueID() -> String {
       UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased() + alice.prefix(32)

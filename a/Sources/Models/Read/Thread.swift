@@ -311,13 +311,15 @@ struct ThreadReplyContext: Hashable, Sendable {
     let references = NIP10ThreadStrategy().references(in: tags)
     guard let parent = references.parent else { return nil }
 
+    let author = Self.normalizedPublicKey(parent.publicKey)
     if let root = references.root, root.canonicalKey != parent.canonicalKey {
+      // A lone participant can be the root author, even when the parent is a self-reply.
+      parentAuthorPublicKey = author
       target = ThreadTarget(focused: parent, root: root, commentProtocol: .nip10)
     } else {
       target = ThreadTarget(focused: parent)
+      parentAuthorPublicKey = author ?? Self.singleParticipantPublicKey(in: tags)
     }
-    parentAuthorPublicKey = Self.normalizedPublicKey(parent.publicKey)
-      ?? Self.singleParticipantPublicKey(in: tags)
   }
 
   /// For a feed row. Rows read from the cache keep only the ids of the note
