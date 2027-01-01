@@ -99,7 +99,7 @@ enum VideoNoteDetection {
   /// keeps the grid from listing a note the reel cannot play.
   static func videoURL(for item: FeedItem) -> URL? {
     if item.kind == LookupOnlyEventKind.shortVideo, case .video(let video) = item.typedContent {
-      return video.url
+      return video.youTube == nil ? video.url : nil
     }
     guard item.poll == nil, mayContainVideo(content: item.content, tags: item.tags) else { return nil }
     return EventRenderCache.shared.rendered(

@@ -1311,19 +1311,25 @@ struct TypedPostBody: View {
   var body: some View {
     switch content {
     case .picture(let post):
-      PicturePostCaption(post: post, descriptionLineLimit: descriptionLineLimit)
+      PicturePostCaption(
+        post: post,
+        sourceEventID: sourceEventID,
+        descriptionLineLimit: descriptionLineLimit
+      )
     case .video(let post):
       MediaPostCaption(
         title: post.title,
         description: post.description,
+        sourceEventID: sourceEventID,
         descriptionLineLimit: descriptionLineLimit
       )
     case .fileMetadata(let file):
       if !file.description.isEmpty {
-        Text(file.description)
-          .font(.subheadline)
-          .lineLimit(descriptionLineLimit)
-          .frame(maxWidth: .infinity, alignment: .leading)
+        TypedPostText(
+          content: file.description,
+          sourceEventID: sourceEventID,
+          lineLimit: descriptionLineLimit
+        )
       }
     case .highlight(let highlight):
       NostrHighlightView(
@@ -1368,6 +1374,7 @@ struct TypedPostInteraction: View {
 struct MediaPostCaption: View {
   let title: String
   let description: String
+  let sourceEventID: String
   var descriptionLineLimit: Int? = nil
 
   var body: some View {
@@ -1377,22 +1384,25 @@ struct MediaPostCaption: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
     if !description.isEmpty {
-      Text(description)
-        .font(.subheadline)
-        .lineLimit(descriptionLineLimit)
-        .frame(maxWidth: .infinity, alignment: .leading)
+      TypedPostText(
+        content: description,
+        sourceEventID: sourceEventID,
+        lineLimit: descriptionLineLimit
+      )
     }
   }
 }
 
 struct PicturePostCaption: View {
   let post: NostrPicturePost
+  let sourceEventID: String
   var descriptionLineLimit: Int? = nil
 
   var body: some View {
     MediaPostCaption(
       title: post.title,
       description: post.description,
+      sourceEventID: sourceEventID,
       descriptionLineLimit: descriptionLineLimit
     )
   }
@@ -1508,21 +1518,41 @@ private struct HighlightPassageText: View {
   }
 }
 
-/// What the person wrote about the highlight. Names, hashtags and addresses
-/// open as they do in a post's own text.
-private struct HighlightCommentText: View {
+/// What the person wrote in a typed post: a video, picture or file caption, or
+/// the comment on a highlight. Names, hashtags and addresses open as they do in
+/// a post's own text.
+private struct TypedPostText: View {
   private let text: AttributedString
   private let mentionedPublicKeys: [String]
   private let lineLimit: Int?
 
+  init(content: String, sourceEventID: String, lineLimit: Int?) {
+    text = EventRenderCache.shared.inlineText(id: sourceEventID, content: content)
+    mentionedPublicKeys = Array(NostrInlineText.profileMentionPublicKeys(in: content).prefix(8))
+    self.lineLimit = lineLimit
+  }
+
+  var body: some View {
+    // Most captions name nobody and need no profile query of their own.
+    if mentionedPublicKeys.isEmpty {
+      TypedPostLinkedText(text: text, lineLimit: lineLimit)
+    } else {
+      TypedPostMentionText(text: text, publicKeys: mentionedPublicKeys, lineLimit: lineLimit)
+    }
+  }
+}
+
+private struct TypedPostMentionText: View {
+  let text: AttributedString
+  let mentionedPublicKeys: [String]
+  let lineLimit: Int?
+
   @EnvironmentObject private var nostrData: NostrData
   @EnvironmentObject private var keyManager: KeyManager
-  @EnvironmentObject private var navigation: AppNavigation
   @Query private var profiles: [RUserProfile]
 
-  init(comment: String, sourceEventID: String, lineLimit: Int?) {
-    text = EventRenderCache.shared.inlineText(id: sourceEventID, content: comment)
-    let publicKeys = Array(NostrInlineText.profileMentionPublicKeys(in: comment).prefix(8))
+  init(text: AttributedString, publicKeys: [String], lineLimit: Int?) {
+    self.text = text
     mentionedPublicKeys = publicKeys
     self.lineLimit = lineLimit
     _profiles = Query(
@@ -1542,14 +1572,39 @@ private struct HighlightCommentText: View {
   }
 
   var body: some View {
-    Text(NostrInlineText.resolvingProfileMentions(in: text, displayNamesByPublicKey: names))
+    TypedPostLinkedText(
+      text: NostrInlineText.resolvingProfileMentions(in: text, displayNamesByPublicKey: names),
+      lineLimit: lineLimit
+    )
+    .task(id: missingPublicKeys) { requestMissingProfiles() }
+  }
+
+  /// A stored profile reaches `profiles` through SwiftData once it lands.
+  @MainActor
+  private func requestMissingProfiles() {
+    guard !missingPublicKeys.isEmpty else { return }
+    ProfileMetadataHydrator.shared.requestMissingProfiles(
+      publicKeys: missingPublicKeys,
+      nostrData: nostrData,
+      allowsExternalRelayReads: !keyManager.requiresAuthenticationForExternalRelayReads
+    )
+  }
+}
+
+private struct TypedPostLinkedText: View {
+  let text: AttributedString
+  let lineLimit: Int?
+
+  @EnvironmentObject private var navigation: AppNavigation
+
+  var body: some View {
+    Text(text)
       .font(.subheadline)
       .foregroundStyle(.primary)
       .lineLimit(lineLimit)
       .multilineTextAlignment(.leading)
       .frame(maxWidth: .infinity, alignment: .leading)
       .environment(\.openURL, OpenURLAction { open($0) })
-      .task(id: missingPublicKeys) { requestMissingProfiles() }
   }
 
   private func open(_ url: URL) -> OpenURLAction.Result {
@@ -1563,17 +1618,6 @@ private struct HighlightCommentText: View {
       return .systemAction
     }
     return .handled
-  }
-
-  /// A stored profile reaches `profiles` through SwiftData once it lands.
-  @MainActor
-  private func requestMissingProfiles() {
-    guard !missingPublicKeys.isEmpty else { return }
-    ProfileMetadataHydrator.shared.requestMissingProfiles(
-      publicKeys: missingPublicKeys,
-      nostrData: nostrData,
-      allowsExternalRelayReads: !keyManager.requiresAuthenticationForExternalRelayReads
-    )
   }
 }
 
@@ -1590,8 +1634,8 @@ struct NostrHighlightView: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
       if !highlight.comment.isEmpty {
-        HighlightCommentText(
-          comment: highlight.comment,
+        TypedPostText(
+          content: highlight.comment,
           sourceEventID: sourceEventID,
           lineLimit: lineLimit
         )
@@ -1849,7 +1893,7 @@ struct VoiceMessageEmbed: View {
       TypedPostBody(content: .highlight(EmbedFixtures.highlight), sourceEventID: "")
       TypedPostBody(content: .fileMetadata(EmbedFixtures.file), sourceEventID: "")
       TypedPostInteraction(content: .fileMetadata(EmbedFixtures.file))
-      PicturePostCaption(post: EmbedFixtures.picture)
+      PicturePostCaption(post: EmbedFixtures.picture, sourceEventID: "")
     }
     .padding()
     .environmentObject(Coordinator())

@@ -261,6 +261,8 @@ func fetchReplyPage(
 ) async throws -> ThreadPage<ThreadItem>
 ```
 
+The focused event itself is asked for by id alone. `note` links, many `nevent` links and NIP-10 parents carry no kind, so the target's kind is a guess until the event arrives and never filters the lookup.
+
 For NIP-10, relay and cache filters use `kinds: [1, 1111, 1244]` and `#e: [parent event ID]`, plus `until` and a bounded raw limit. The extra kinds provide read compatibility with NIP-22 text and voice replies to kind `1` notes.
 
 For NIP-22, relay filters use `kinds: [1111, 1244]` and the lowercase direct-parent index appropriate to the target: `#e`, `#a`, or `#i`. For regular event-ID roots and parents, the same query also includes kind `1` for legacy replies. Root-scope lookups may additionally use uppercase `#E`, `#A`, or `#I` when the relay supports those indexes. Direct-child classification is still performed by the strategy after parsing.

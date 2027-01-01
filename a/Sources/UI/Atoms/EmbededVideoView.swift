@@ -50,16 +50,20 @@ struct YouTubeEventPlayer: View {
 
   private var poster: some View {
     ZStack {
+      // An overlay, so a thumbnail of another shape never makes the button larger
+      // than the player and takes touches from the text around it.
       Color.black
-
-      if coordinator.selectedAttachmentLoadingMode == .automatically {
-        KFImage(embed.thumbnailURL)
-          .resizable()
-          .cancelOnDisappear(true)
-          .scaledToFill()
-          .clipped()
-          .accessibilityHidden(true)
-      }
+        .overlay {
+          if coordinator.selectedAttachmentLoadingMode == .automatically {
+            KFImage(embed.thumbnailURL)
+              .resizable()
+              .cancelOnDisappear(true)
+              .scaledToFill()
+              .allowsHitTesting(false)
+              .accessibilityHidden(true)
+          }
+        }
+        .clipped()
 
       Image(systemName: "play.fill")
         .font(.title2.weight(.semibold))

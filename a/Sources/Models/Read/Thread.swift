@@ -1140,6 +1140,17 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
     return item
   }
 
+  /// The event a target names, of whatever kind it really is. A kind the thread
+  /// cannot show is accepted only when the target asked for it by name.
+  static func focusedItem(from event: Event, for target: ThreadTarget) -> ThreadItem? {
+    let kind = event.kind.integerValue
+    guard kind == target.focused.nostrKind || EventReferenceLookupJob.isSupportedOriginalKind(kind)
+    else { return nil }
+    return ThreadItem(event: event, context: target)
+  }
+
+  /// Asks by id alone. An id names one event, while the target's kind is often
+  /// a guess: `note` links, many `nevent` links and NIP-10 parents carry none.
   @discardableResult
   func fetchFocusedItem(
     for target: ThreadTarget,
@@ -1150,13 +1161,12 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
       return ThreadRequest()
     }
 
-    let kind = target.focused.nostrKind
     var fallbackTask: Task<Void, Never>?
     let directRequest = aggregateRelayEvents(
       subscribe: { relay, relayCompletion in
         relay.subscribeThreadEvent(
           eventID: eventID,
-          eventKind: kind,
+          eventKind: nil,
           completion: relayCompletion
         )
       }
@@ -1164,7 +1174,7 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
       guard let self else { return }
       let item = pages.joined()
         .first(where: { $0.id == eventID })
-        .flatMap { ThreadItem(event: $0, context: target) }
+        .flatMap { Self.focusedItem(from: $0, for: target) }
       if let item {
         self.persist([item])
         completion(.success(item))
@@ -1188,10 +1198,10 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
   private func recoverFocusedItem(for target: ThreadTarget, eventID: String) async -> ThreadItem? {
     let reference = NostrEventReference(
       id: eventID, relayHints: target.focused.relayHints,
-      kind: target.focused.nostrKind, publicKey: target.focused.publicKey
+      kind: nil, publicKey: target.focused.publicKey
     )
     if let original = try? await NostrEventStore.shared.recoverOriginal(matching: reference),
-      let item = ThreadItem(event: original, context: target)
+      let item = Self.focusedItem(from: original, for: target)
     {
       return item
     }
@@ -1202,7 +1212,7 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
     let cached = await EmbeddedEventLookup.lookupOnPublicCache(
       reference, activeRelayURLs: active, allowsExternalRelayReads: allowsExternalRelayReads
     )
-    if let event = cached.value { return ThreadItem(event: event, context: target) }
+    if let event = cached.value { return Self.focusedItem(from: event, for: target) }
     guard !Task.isCancelled else { return nil }
 
     let hints = reference.relayHints.compactMap(PublishedRelayListPolicy.normalizedRelayURL)
@@ -1212,7 +1222,7 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
         discoveryRelayURLs: active, excludingRelayURLs: active, modelContainer: nostrData.modelContainer
       )
       if let found, EmbeddedEventLookup.matches(found, reference),
-        let item = ThreadItem(event: found, context: target)
+        let item = Self.focusedItem(from: found, for: target)
       {
         return item
       }
@@ -1227,7 +1237,7 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
     )
     let relays = allowsExternalRelayReads ? plan.allRelayURLs : plan.trustedRelayURLs
     let recovered = await EmbeddedEventLookup.recoverSignedCopy(for: reference, relays: relays)
-    return recovered.value.flatMap { ThreadItem(event: $0, context: target) }
+    return recovered.value.flatMap { Self.focusedItem(from: $0, for: target) }
   }
 
   @discardableResult
