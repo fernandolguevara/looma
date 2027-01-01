@@ -125,21 +125,21 @@ struct ProfileFloatingActivityPicker: View {
   let selection: ProfileActivitySelection
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-  private var transition: Animation? { reduceMotion ? nil : .smooth(duration: 0.22) }
+  private var transition: Animation? { reduceMotion ? nil : .snappy(duration: 0.22) }
 
   var body: some View {
-    ZStack {
-      if selection.isFloating {
-        pills.transition(.opacity)
-      }
-    }
-    .animation(transition, value: selection.isFloating)
+    pills
+      .opacity(selection.isFloating ? 1 : 0)
+      .offset(y: selection.isFloating || reduceMotion ? 0 : -10)
+      .allowsHitTesting(selection.isFloating)
+      .accessibilityHidden(!selection.isFloating)
+      .animation(transition, value: selection.isFloating)
   }
 
   private var pills: some View {
     ScrollViewReader { proxy in
       ScrollView(.horizontal) {
-        GlassEffectContainer(spacing: 0) {
+        GlassEffectContainer(spacing: 8) {
           HStack(spacing: 8) {
             ForEach(ProfileFeedFilter.allCases) { filter in
               pill(filter)
@@ -164,12 +164,22 @@ struct ProfileFloatingActivityPicker: View {
   }
 
   private func pill(_ filter: ProfileFeedFilter) -> some View {
-    let isSelected = selection.filter == filter
-
-    return Button {
+    GlassFilterPill(title: filter.title, isSelected: selection.filter == filter) {
       selection.select(filter)
-    } label: {
-      Text(filter.title)
+    }
+  }
+}
+
+/// A Liquid Glass capsule filter pill matching the floating profile picker:
+/// primary tint when selected, regular interactive glass otherwise.
+struct GlassFilterPill: View {
+  let title: String
+  let isSelected: Bool
+  let action: () -> Void
+
+  var body: some View {
+    Button(action: action) {
+      Text(title)
         .font(.subheadline.weight(.semibold))
         .foregroundStyle(isSelected ? Color(.systemBackground) : .primary)
         .fixedSize()
