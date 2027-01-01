@@ -514,8 +514,8 @@ final class NavigationContractTests: XCTestCase {
 
     for _ in 0..<2 {
       tabs.selected = .home
-      try await Task.sleep(for: .milliseconds(600))
-      XCTAssertNil(searchFieldFrame(in: window))
+      let hidden = try await waitForSearchFieldToHide(in: window)
+      XCTAssertTrue(hidden, "The search field stayed visible after leaving Search: \(String(describing: searchFieldFrame(in: window)))")
       tabs.selected = .search
       let nextFrame = try await settledSearchFieldFrame(in: window)
       let nextVisit = try XCTUnwrap(
@@ -548,6 +548,16 @@ final class NavigationContractTests: XCTestCase {
     XCTAssertTrue(compact.showsPeople)
     compact.setFieldActive(false, isRegularWidth: false)
     XCTAssertFalse(compact.showsPeople)
+  }
+
+  /// Waits for the search field to collapse or leave the window after switching
+  /// away from Search, matching `settledSearchFieldFrame`'s tolerance for busy CI runners.
+  private func waitForSearchFieldToHide(in window: UIWindow) async throws -> Bool {
+    for _ in 0..<60 {
+      if searchFieldFrame(in: window) == nil { return true }
+      try await Task.sleep(for: .milliseconds(100))
+    }
+    return false
   }
 
   /// The visible search field once it holds still for five reads, or nil when
