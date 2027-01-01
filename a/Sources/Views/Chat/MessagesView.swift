@@ -197,15 +197,19 @@ struct MessagesView: View {
 
   private var filterPills: some View {
     ScrollView(.horizontal) {
-      HStack(spacing: 8) {
-        ForEach(ConversationFilter.allCases) { option in
-          FilterPill(title: option.rawValue, isSelected: option == filter) {
-            filter = option
+      GlassEffectContainer(spacing: 8) {
+        HStack(spacing: 8) {
+          ForEach(ConversationFilter.allCases) { option in
+            GlassFilterPill(title: option.rawValue, isSelected: option == filter) {
+              filter = option
+            }
           }
         }
       }
+      .animation(.snappy(duration: 0.22), value: filter)
     }
     .scrollIndicators(.hidden)
+    .scrollClipDisabled()
   }
 
   @ToolbarContentBuilder

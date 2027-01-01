@@ -6,6 +6,10 @@ import UIKit
 /// themselves only when they scroll into view; moving the offset by their
 /// correction keeps the rows being read in place.
 final class ReadingPositionListLayout: UICollectionViewCompositionalLayout {
+  /// Whether the list is held at a chosen offset, which corrections above the
+  /// reading area must not move.
+  var isHoldingOffset: () -> Bool = { false }
+
   convenience init(
     estimatedRowHeight: CGFloat,
     spacing: CGFloat,
@@ -35,7 +39,7 @@ final class ReadingPositionListLayout: UICollectionViewCompositionalLayout {
 
     let heightDelta = preferredAttributes.frame.height - originalAttributes.frame.height
     let viewportTop = collectionView.contentOffset.y + collectionView.adjustedContentInset.top
-    if heightDelta != 0, originalAttributes.frame.minY < viewportTop {
+    if heightDelta != 0, originalAttributes.frame.minY < viewportTop, !isHoldingOffset() {
       context.contentOffsetAdjustment.y += heightDelta
     }
     return context

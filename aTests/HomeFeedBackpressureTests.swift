@@ -3467,6 +3467,129 @@ final class FeedCollectionScrollingTests: XCTestCase {
     try assertPosition(lastPosition, equals: saved)
   }
 
+  private struct HeaderHarness: View {
+    let rows: [Row]
+    var request: FeedHeaderScrollRequest?
+    var headerHeight: CGFloat = 400
+
+    var body: some View {
+      FeedCollectionView(
+        header: headerHeight, rows: rows, footer: 0, headerScrollRequest: request,
+        rowSpacing: 16, contentInsets: .zero, registersAsContentScrollView: false,
+        headerContent: { Color.red.frame(height: $0) },
+        rowContent: { row in Color.blue.frame(height: row.height) },
+        footerContent: { _ in Color.clear.frame(height: 44) },
+        onNearEnd: {}
+      )
+    }
+  }
+
+  func testHeaderScrollRequestHoldsItsPlaceWhileASectionIsShortAndThenLoads() async throws {
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+    let window = UIWindow(windowScene: scene)
+    let host = UIHostingController(rootView: HeaderHarness(rows: Self.rows("notes", count: 30)))
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer { window.isHidden = true }
+    try await settle()
+    let list = try XCTUnwrap(host.view.firstFeedSubview(ofType: UICollectionView.self))
+    func offset() -> CGFloat { list.contentOffset.y + list.adjustedContentInset.top }
+    list.scrollToItem(at: IndexPath(item: 15, section: 0), at: .top, animated: false)
+    try await settle()
+    XCTAssertGreaterThan(offset(), 1_000)
+
+    let request = FeedHeaderScrollRequest(id: 1, headerOffset: 356)
+    host.rootView = HeaderHarness(rows: [], request: request)
+    try await settle()
+    XCTAssertEqual(offset(), 356, accuracy: 1)
+    XCTAssertGreaterThan(list.contentInset.bottom, 0)
+
+    host.rootView = HeaderHarness(rows: Self.rows("media", count: 1), request: request)
+    try await settle()
+    XCTAssertEqual(offset(), 356, accuracy: 1)
+
+    host.rootView = HeaderHarness(rows: Self.rows("media", count: 30), request: request)
+    try await settle()
+    XCTAssertEqual(offset(), 356, accuracy: 1)
+    XCTAssertEqual(list.contentInset.bottom, 0, accuracy: 1)
+
+    // Newer rows that arrive while the section is still at its start show first.
+    let newer = Self.rows("newer", count: 3) + Self.rows("media", count: 30)
+    host.rootView = HeaderHarness(rows: newer, request: request)
+    try await settle()
+    XCTAssertEqual(offset(), 356, accuracy: 1)
+
+    // The header grows by a line of text, and the section stays under its tabs.
+    let grown = FeedHeaderScrollRequest(id: 1, headerOffset: 382)
+    host.rootView = HeaderHarness(rows: newer, request: grown, headerHeight: 426)
+    try await settle()
+    XCTAssertEqual(offset(), 382, accuracy: 1)
+
+    // A list that gets shorter than that place keeps it too.
+    host.rootView = HeaderHarness(rows: [], request: grown, headerHeight: 426)
+    try await settle()
+    XCTAssertEqual(offset(), 382, accuracy: 1)
+    host.rootView = HeaderHarness(rows: newer, request: grown, headerHeight: 426)
+    try await settle()
+    XCTAssertEqual(offset(), 382, accuracy: 1)
+
+    // The same request does not pull a reader back.
+    list.scrollToItem(at: IndexPath(item: 10, section: 0), at: .top, animated: false)
+    try await settle()
+    host.rootView = HeaderHarness(rows: newer + Self.rows("older", count: 1), request: request)
+    try await settle()
+    XCTAssertGreaterThan(offset(), 1_000)
+  }
+
+  func testProfileSectionsFloatOnlyWhileScrollingBackPastTheHeaderTabs() {
+    let selection = ProfileActivitySelection()
+    selection.updateScrollDirection(.towardStart)
+    selection.updateScrollOffset(900)
+    XCTAssertFalse(selection.isFloating, "The header has not been laid out yet")
+    selection.updateTabsOffset(356)
+    XCTAssertTrue(selection.isFloating)
+    selection.updateScrollDirection(.towardEnd)
+    XCTAssertFalse(selection.isFloating)
+    selection.updateScrollOffset(1_200)
+    XCTAssertFalse(selection.isFloating)
+    selection.updateScrollDirection(.towardStart)
+    XCTAssertTrue(selection.isFloating)
+    selection.updateScrollOffset(200)
+    XCTAssertFalse(selection.isFloating, "The header's tabs are back in view")
+
+    selection.select(.replies)
+    XCTAssertNil(selection.scrollRequest, "Tabs in the header leave the profile where it is")
+
+    selection.updateScrollOffset(900)
+    selection.select(.media)
+    XCTAssertEqual(selection.scrollRequest, FeedHeaderScrollRequest(id: 1, headerOffset: 356))
+    selection.updateScrollOffset(356)
+    XCTAssertTrue(selection.isFloating, "The pills stay after opening a section")
+    selection.select(.media)
+    XCTAssertEqual(selection.scrollRequest?.id, 1)
+    selection.select(.voice)
+    XCTAssertEqual(selection.scrollRequest?.id, 2)
+
+    selection.updateTabsOffset(382)
+    XCTAssertEqual(selection.scrollRequest, FeedHeaderScrollRequest(id: 2, headerOffset: 382))
+
+    selection.updateScrollOffset(0)
+    XCTAssertFalse(selection.isFloating)
+  }
+
+  func testDragDirectionIgnoresSmallMovementsAndFollowsTurns() {
+    var drag = FeedDragDirection()
+    XCTAssertNil(drag.update(translation: -8))
+    XCTAssertEqual(drag.update(translation: -20), .towardEnd)
+    XCTAssertNil(drag.update(translation: -200))
+    XCTAssertNil(drag.update(translation: -192), "A finger trembles without turning")
+    XCTAssertEqual(drag.update(translation: -188), .towardStart)
+    XCTAssertNil(drag.update(translation: -100))
+    XCTAssertEqual(drag.update(translation: -112), .towardEnd)
+    drag.begin()
+    XCTAssertEqual(drag.update(translation: 12), .towardStart)
+  }
+
   private func assertPosition(_ actual: FeedReadingPosition?, equals expected: FeedReadingPosition) throws {
     let actual = try XCTUnwrap(actual)
     XCTAssertEqual(actual.rowID, expected.rowID)
