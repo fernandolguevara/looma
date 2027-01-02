@@ -143,6 +143,17 @@ final class ProfileHeadLoader: ObservableObject {
 }
 
 extension NostrData {
+  /// The relays `scope` may ask for what its author published.
+  @MainActor
+  func profileRelays(for scope: ProfileSectionScope) async -> [URL] {
+    let plan = await AuthorOutboxLookup.relayReadPlan(
+      authorPublicKey: scope.allowsExternalRelayReads ? scope.author : nil,
+      hintRelayURLs: [], trustedRelayURLs: scope.activeRelays,
+      discoveryRelayURLs: scope.activeRelays, modelContainer: modelContainer
+    )
+    return scope.allowsExternalRelayReads ? plan.allRelayURLs : plan.trustedRelayURLs
+  }
+
   @MainActor
   func profileHeadSource(publicKey: String) -> ProfileHeadLoader.Source {
     ProfileHeadLoader.Source(

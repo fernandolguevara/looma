@@ -6351,6 +6351,7 @@ private struct EventReferenceCard: View {
     case resolvedLookupOnly(LookupOnlyPreviewModel)
     case resolvedArticle(ReferencedArticle)
     case resolvedZap(ReferencedZap)
+    case pinnedList(publicKey: String)
     case unsupportedKind(Int)
     case externalRelayAuthorization([URL])
     /// Every relay that was asked answered without it.
@@ -6505,7 +6506,7 @@ private struct EventReferenceCard: View {
     switch phase {
     case .loading, .couldNotLoad, .notFound, .externalRelayAuthorization:
       return cachedResolvedPhase ?? phase
-    case .resolved, .resolvedLookupOnly, .resolvedArticle, .resolvedZap, .unsupportedKind, .expired:
+    case .resolved, .resolvedLookupOnly, .resolvedArticle, .resolvedZap, .pinnedList, .unsupportedKind, .expired:
       return phase
     }
   }
@@ -6577,6 +6578,17 @@ private struct EventReferenceCard: View {
         )
       case .notFound:
         statusLabel(configuration.missingTitle, systemImage: "doc")
+      case .pinnedList(let publicKey):
+        if contentSafety.isBlocked(publicKey) {
+          statusLabel(configuration.unavailableTitle, systemImage: "eye.slash")
+        } else {
+          // A quote is already drawn on the card surface.
+          PinnedListCard(publicKey: publicKey, isFramed: !configuration.role.framesPreview)
+            .padding(
+              .leading,
+              configuration.role.usesPostLayout ? EventCardLayoutMetrics.contentLeadingInset : 0
+            )
+        }
       case .unsupportedKind(let kind):
         let identifier = NostrEventReference(
           id: reference.id,
@@ -6965,6 +6977,8 @@ private struct EventReferenceCard: View {
       phase = .resolvedArticle(article)
     case .zap(let zap):
       phase = .resolvedZap(zap)
+    case .pinnedList(let publicKey):
+      phase = .pinnedList(publicKey: publicKey)
     case .unsupportedKind(let kind):
       phase = .unsupportedKind(kind)
     case .needsExternalRelayApproval(let relayURLs):
@@ -7118,7 +7132,7 @@ private struct EventReferenceCard: View {
   @discardableResult
   private func promoteFromCachedQuoteIfAvailable() -> Bool {
     switch phase {
-    case .resolved, .resolvedLookupOnly, .resolvedArticle, .resolvedZap, .unsupportedKind, .expired:
+    case .resolved, .resolvedLookupOnly, .resolvedArticle, .resolvedZap, .pinnedList, .unsupportedKind, .expired:
       return true
     case .loading, .couldNotLoad, .notFound, .externalRelayAuthorization:
       break

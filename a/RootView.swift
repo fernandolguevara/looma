@@ -1465,6 +1465,8 @@ struct AppRouteDestination: View {
       ThreadView(target: target)
     case .article(let target):
       ArticleReaderView(target: target)
+    case .pinnedPosts(let publicKey):
+      PinnedPostsView(publicKey: publicKey)
     case .hashtag(let hashtag):
       HashtagFeedView(hashtag: hashtag)
     case .notifications:

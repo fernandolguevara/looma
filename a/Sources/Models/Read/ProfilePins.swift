@@ -167,6 +167,9 @@ final class ProfilePinsController: ObservableObject {
     let readsRelayHints: Bool
   }
 
+  /// A relay answered for this author's list, so an empty one means no pins.
+  var wasAnswered: Bool { settledSource != nil }
+
   private var author: String?
   private var dataEpoch: Int?
   private var settledSource: Source?

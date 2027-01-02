@@ -272,6 +272,14 @@ enum RepostedAddress: Hashable, Sendable {
     }
   }
 
+  /// The author, when the repost names one.
+  var publicKey: String? {
+    switch self {
+    case .address(let reference): reference.publicKey
+    case .version(let reference, _): reference.publicKey
+    }
+  }
+
   var encodedIdentifier: String? {
     switch self {
     case .address(let reference): reference.encoded
@@ -385,6 +393,7 @@ enum NostrKindName {
   /// A name and symbol for well-known kinds, a generic one otherwise.
   static func label(kind: Int) -> (title: String, systemImage: String) {
     switch kind {
+    case ProfilePins.kind: return ("Pinned posts", "pin")
     case 30000: return ("Follow set", "person.2")
     case 30003: return ("Bookmarks", "bookmark")
     case 30009: return ("Badge", "rosette")

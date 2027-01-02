@@ -72,6 +72,11 @@ start at their full size.
   alone: nothing is asked of relays. Tapping it copies the event's identifier.
   An `naddr` whose kind cannot be addressed stays visible text. To support a
   kind, give it a card of its own, as articles have.
+- A reference to an account's public pin list (kind 10001), by `naddr`, `nevent`
+  or `note`, shows a card with its author (`PinnedListCard`), which pushes
+  `.pinnedPosts`. The card needs only the author: an `naddr`, or an `nevent` that
+  names them, asks nothing of relays. Any other link is looked up by ID, and a
+  signed edition its author has replaced still counts as found.
 - Post and chat text is plain text (NIP-10) and is shown as written. Markdown
   is not interpreted, so no label can hide where a link goes; addresses written
   in full are made tappable. Articles (kind 30023) are markdown and keep it.
@@ -256,6 +261,7 @@ references and kind 16 reposts.
 | --- | --- | --- | --- |
 | Article (NIP-23) | 30023 via `naddr` / `kind: 16` | `NostrAddressReference`, `NostrArticle` | `ArticleReferencePreview`, `RepostedArticlePreview` |
 | Zap receipt (NIP-57), by reference only | 9735 | `ReferencedZap` | `ZapReferenceCard` |
+| Pin list (NIP-51) | 10001 | `EventReferenceResolution.pinnedList`, `ProfilePins` | `PinnedListCard` |
 | Addressable event | `10000..<20000`, `30000..<40000` (non-30023) | `NostrAddressReference` | `AddressableReferencePreview` (unsupported) |
 | Poll (NIP-88) | 1068 | `NostrPoll`, `NostrPollTally` | `NostrPollView` |
 | Voice message (NIP-A0) | 1222, 1244 | `NostrVoiceMessage` | `VoiceMessageEmbed` |

@@ -53,6 +53,12 @@ to the chronological feed. Skip unavailable
 posts. A pin can name another author's post. Keep each row once and leave
 history, pagination cursors and other filters unchanged.
 
+`PinnedPostsView` lists every visible pin of one account under each other, in the
+list's order. It is opened from a link to the list and reads it as a profile
+does (`ProfileHeadLoader`, `ProfilePinsController`, `ProfilePinPage`), so it shows
+the newest list and not the edition the link named. It says there are no pins
+only after a relay answered; otherwise it offers to try again.
+
 A single visible pin uses a normal card. Multiple visible pins share one
 horizontal, full-width pager above history. Each page sizes to its post. The
 pager's height follows the swipe from one page's height to the next, so the

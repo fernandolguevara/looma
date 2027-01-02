@@ -891,11 +891,12 @@ private struct UnloadableReferenceCard: View {
 
 // MARK: - Addressable event
 
-/// A linked or reposted addressable event of a kind the app cannot read yet.
-/// Its kind is all the card needs, so nothing is fetched.
+/// A linked or reposted addressable event without a reader of its own. Its kind
+/// is all the card needs, so nothing is fetched. A pin list opens its posts.
 struct AddressableReferencePreview: View {
   private let kind: Int
   private let identifier: String?
+  private let publicKey: String?
   private let isFramed: Bool
   private let onOpenRepost: (() -> Void)?
 
@@ -910,11 +911,20 @@ struct AddressableReferencePreview: View {
   init(address: RepostedAddress, isFramed: Bool = true, onOpenRepost: (() -> Void)? = nil) {
     kind = address.kind
     identifier = address.encodedIdentifier
+    publicKey = address.publicKey
     self.isFramed = isFramed
     self.onOpenRepost = onOpenRepost
   }
 
   var body: some View {
+    if kind == ProfilePins.kind, let publicKey {
+      PinnedListCard(publicKey: publicKey, isFramed: isFramed)
+    } else {
+      unsupportedCard
+    }
+  }
+
+  private var unsupportedCard: some View {
     Button {
       if let onOpenRepost {
         onOpenRepost()
@@ -933,6 +943,43 @@ struct AddressableReferencePreview: View {
     }
     .buttonStyle(.plain)
     .accessibilityHint(onOpenRepost == nil ? "Copies the event ID" : "Opens the repost")
+  }
+}
+
+// MARK: - Pinned posts
+
+/// A link to an account's public pin list (NIP-51, kind 10001): whose it is.
+/// The posts are read only once it is opened.
+struct PinnedListCard: View {
+  let publicKey: String
+  var isFramed = true
+
+  @EnvironmentObject private var navigation: AppNavigation
+  @EnvironmentObject private var keyManager: KeyManager
+
+  var body: some View {
+    Button {
+      navigation.push(.pinnedPosts(publicKey: publicKey))
+    } label: {
+      if isFramed {
+        card.embedCard()
+      } else {
+        card.contentShape(Rectangle())
+      }
+    }
+    .buttonStyle(.plain)
+  }
+
+  private var card: some View {
+    VStack(alignment: .leading, spacing: AddressableEmbedLayout.spacing) {
+      EmbeddedAuthorLabel(
+        publicKey: publicKey,
+        allowsExternalRelayReads: !keyManager.requiresAuthenticationForExternalRelayReads,
+        isProminent: true)
+      EmbedCardFooter(systemImage: "pin", kind: "Pinned posts", action: "View Pins")
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .accessibilityElement(children: .combine)
   }
 }
 

@@ -1028,6 +1028,31 @@ final class HomeFeedBackpressureTests: XCTestCase {
     XCTAssertEqual(pins.otherAddresses.map(\.coordinate), coordinates)
     XCTAssertEqual(pins.otherAddresses.first?.relayHints, ["wss://hint.example"])
     XCTAssertTrue(pins.articleBatches.isEmpty)
+
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: "pin-pages-\(UUID().uuidString)"))
+    let (all, posts) = await MainActor.run {
+      let safety = ContentSafetyStore(defaults: defaults)
+      let rows = pins.items.map { ProfileFeedRow(item: $0, supplement: nil) }
+      return (ProfilePinPage.pages(of: pins, posts: rows, contentSafety: safety),
+              ProfilePinPage.pages(of: pins, posts: rows, postsOnly: true, contentSafety: safety))
+    }
+    XCTAssertEqual(all.map(\.id), pins.references.map(\.id))
+    XCTAssertEqual(posts.map(\.id), [repost.id, comment.id])
+  }
+
+  func testPinnedPostsSaysWhyItShowsNothing() {
+    func status(
+      blocked: Bool = false, pages: Bool = false, pins: Bool = false, loading: Bool = false,
+      answered: Bool = false
+    ) -> PinnedPostsView.Status {
+      .current(isBlocked: blocked, hasPages: pages, hasPins: pins, isLoading: loading, wasAnswered: answered)
+    }
+    XCTAssertEqual(status(loading: true), .loading)
+    XCTAssertEqual(status(pages: true, loading: true), .hidden)
+    XCTAssertEqual(status(answered: true), .none)
+    XCTAssertEqual(status(), .failed)
+    XCTAssertEqual(status(pins: true, answered: true), .unavailable)
+    XCTAssertEqual(status(blocked: true, pages: true), .blocked)
   }
 
   func testProfilePins() async throws {

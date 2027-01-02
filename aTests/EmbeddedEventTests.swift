@@ -1337,6 +1337,39 @@ final class EmbeddedEventTests: XCTestCase {
   }
 
   @MainActor
+  func testPinListLinksResolveToTheirAuthor() async throws {
+    let store = try NostrEventStore(writer: DatabaseQueue())
+    let list = try NostrEventFactory.signedEvent(
+      privateKeyHex: String(repeating: "1", count: 64), kind: .custom(ProfilePins.kind),
+      tags: [EventTag(id: "e", otherInformation: String(repeating: "a", count: 64))],
+      content: "", createdAt: Timestamp(timestamp: 1_700_000_050))
+    func resolve(
+      _ reference: NostrEventReference, lookup: LookupResult<Event> = .notFound
+    ) async -> EventReferenceResolution {
+      await JobRunner().run(EventReferenceLookupJob(
+        reference: reference, allowsExternalRelayReads: false, nostrData: .shared, store: store,
+        exactLookup: { _, _ in lookup }))
+    }
+    func assertList(_ resolution: EventReferenceResolution, line: UInt = #line) {
+      guard case .pinnedList(list.publicKey) = resolution else {
+        return XCTFail("Expected the author's pin list, got \(resolution)", line: line)
+      }
+    }
+
+    // A link that names the author needs no lookup.
+    assertList(await resolve(NostrEventReference(
+      id: list.id, kind: ProfilePins.kind, publicKey: list.publicKey)))
+    // Otherwise the signed event names them, with or without a kind in the link.
+    try await store.insert([list])
+    assertList(await resolve(NostrEventReference(id: list.id)))
+    assertList(await resolve(NostrEventReference(id: list.id, kind: ProfilePins.kind)))
+
+    let address = try XCTUnwrap(NostrAddressReference(
+      coordinate: "\(ProfilePins.kind):\(list.publicKey):", relayHint: nil))
+    XCTAssertEqual(RepostedAddress.address(address).publicKey, list.publicKey)
+  }
+
+  @MainActor
   func testUnsupportedEventKindsResolveExplicitlyInsteadOfNotFound() async throws {
     let store = try NostrEventStore(writer: DatabaseQueue())
     let torrentEvent = try NostrEventFactory.signedEvent(

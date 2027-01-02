@@ -627,35 +627,14 @@ struct ProfileDetailView: View {
         .filter { !contentSafety.isBlocked($0.item.personPublicKey) }
         .map { .given($0, owner: owner) }
     }
-    let pinned = visiblePins
-    var pages: [String: ProfilePinPage] = [:]
-    for item in pinned {
-      pages[item.id] = .note(ProfileFeedRow(item: item, supplement: supplementStore.supplement(for: item)))
+    let posts = visiblePins.map {
+      ProfileFeedRow(item: $0, supplement: supplementStore.supplement(for: $0))
     }
-    if selectedFeedFilter == .all, pinScope != nil {
-      for ref in pins.snapshot.events.previews {
-        guard let author = ref.publicKey,
-          !contentSafety.shouldHide(eventID: ref.id, authorPublicKey: author) else { continue }
-        pages[ref.id] = .event(ref)
-      }
-      for address in pins.snapshot.otherAddresses where !contentSafety.isBlocked(address.publicKey) {
-        pages[address.id] = .address(address)
-      }
-      for row in pins.snapshot.articles where !NIP40.hasExpired(row.article.expiresAt)
-        && !contentSafety.shouldHide(eventID: row.article.reference.id, authorPublicKey: row.address.publicKey) {
-        pages[row.id] = .article(row)
-      }
-      for (id, row) in pins.snapshot.currentEditions where !NIP40.hasExpired(row.article.expiresAt)
-        && !contentSafety.shouldHide(eventID: row.article.reference.id, authorPublicKey: row.address.publicKey) {
-        pages[id] = .article(row)
-      }
-    }
-    // A replaced edition and its address can both name the same article.
-    var pageIDs = Set<String>()
-    let ordered = pins.snapshot.references.compactMap { pages[$0.id] }
-      .filter { pageIDs.insert($0.id).inserted }
-    var rows: [ProfileActivityRow] = ordered.isEmpty ? [] : [.pins(ordered)]
-    for item in textNotes where pages[item.id] == nil {
+    let pages = pinScope == nil ? [] : ProfilePinPage.pages(
+      of: pins.snapshot, posts: posts, postsOnly: selectedFeedFilter != .all, contentSafety: contentSafety)
+    let pinnedIDs = Set(posts.map(\.id))
+    var rows: [ProfileActivityRow] = pages.isEmpty ? [] : [.pins(pages)]
+    for item in textNotes where !pinnedIDs.contains(item.id) {
       rows.append(.note(ProfileFeedRow(item: item, supplement: supplementStore.supplement(for: item))))
     }
     return rows
@@ -706,25 +685,11 @@ struct ProfileDetailView: View {
           Group {
             switch row {
             case .pins(let pages):
-              ProfilePinCarousel(pages: pages, selection: pinSelection) { page in
-                switch page {
-                case .note(let note):
-                  FeedEventView(feedItem: note.item, supplement: note.supplement).equatable()
-                case .article(let article):
-                  profileArticleCard(article)
-                case .address(let address):
-                  AddressableReferencePreview(reference: address)
-                case .event(let reference):
-                  EventReferencePreview(
-                    reference: reference, sourceEventID: "", missingTitle: "Pinned event not found.",
-                    unloadableTitle: "Couldn’t load pinned event.", unavailableTitle: "Pinned event unavailable.",
-                    loadingTitle: "Loading pinned event", accessibilityNoun: "pinned event")
-                }
-              }
+              ProfilePinCarousel(pages: pages, selection: pinSelection) { ProfilePinPageView(page: $0) }
             case .note(let note):
               FeedEventView(feedItem: note.item, supplement: note.supplement).equatable()
             case .article(let article):
-              profileArticleCard(article)
+              ProfileArticleCard(row: article)
             case .given(let given, let owner):
               ProfileGivenRowView(row: given, owner: owner)
             case .zapTotals(let received, let sent, let selection):
@@ -776,19 +741,6 @@ struct ProfileDetailView: View {
     .ignoresSafeArea(.container, edges: .vertical)
   }
 
-  @ViewBuilder
-  private func profileArticleCard(_ row: ProfileArticleRow) -> some View {
-    if row.article.contentPresentation(hideGeneralWarnings: coordinator.hideGeneralContentWarnings)
-      == .sensitiveUnavailable {
-      let reason = ContentSafetyPolicy.contentWarning(from: row.article.tags).reason
-      let canOpen = row.article.contentPresentation(hideGeneralWarnings: false) == .display
-      SensitiveContentUnavailableView(reason: reason.isEmpty ? "Sensitive content" : reason,
-        onViewAnyway: canOpen ? { navigation.push(.article(.address(row.address))) } : nil)
-    } else {
-      ThreadArticleCard(address: row.address, article: row.article.article)
-    }
-  }
-
   private func loadOlderArticles() {
     guard articlePageTask == nil, articleTaskScope != nil else { return }
     articlePageTask = Task {
@@ -836,12 +788,7 @@ struct ProfileDetailView: View {
   }
 
   private func sectionRelays(for scope: ProfileSectionScope) async -> [URL] {
-    let plan = await AuthorOutboxLookup.relayReadPlan(
-      authorPublicKey: scope.allowsExternalRelayReads ? scope.author : nil,
-      hintRelayURLs: [], trustedRelayURLs: scope.activeRelays,
-      discoveryRelayURLs: scope.activeRelays, modelContainer: nostrData.modelContainer
-    )
-    return scope.allowsExternalRelayReads ? plan.allRelayURLs : plan.trustedRelayURLs
+    await nostrData.profileRelays(for: scope)
   }
 
   private func externalRelayApprovalCard(_ approval: ProfileExternalRelayApproval) -> some View {
@@ -2112,29 +2059,6 @@ enum ProfileFeedFilter: String, CaseIterable, Identifiable {
       return !content.mediaItems.isEmpty || content.youTube != nil
     default:
       return false
-    }
-  }
-}
-
-private struct ProfileFeedRow: Identifiable, Equatable {
-  let item: FeedItem
-  let supplement: FeedEventSupplement?
-
-  var id: String { item.id }
-}
-
-private enum ProfilePinPage: Identifiable, Equatable {
-  case event(NostrEventReference)
-  case address(NostrAddressReference)
-  case note(ProfileFeedRow)
-  case article(ProfileArticleRow)
-
-  var id: String {
-    switch self {
-    case .event(let reference): reference.id
-    case .address(let address): address.id
-    case .note(let note): note.id
-    case .article(let article): article.id
     }
   }
 }

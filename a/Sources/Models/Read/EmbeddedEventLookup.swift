@@ -386,6 +386,11 @@ enum EmbeddedEventLookup {
       // normal store reader intentionally omits expired content.
       if NIP40.hasExpired(NIP40.expiration(of: event)) { return .found(event) }
       if let stored = try? await NostrEventStore.shared.event(id: event.id) { return .found(stored) }
+      // The store refuses a pin list its author has replaced. The signed answer
+      // still names the author, which is all its card needs.
+      if event.kind.integerValue == ProfilePins.kind, NostrEventVerifier.shared.isValid(event) {
+        return .found(event)
+      }
     }
     return LookupResult(nil, sourceOutcomes: page.sourceOutcomes)
   }
@@ -509,6 +514,9 @@ enum EventReferenceResolution {
   case lookupOnly(LookupOnlyEvent)
   case article(ReferencedArticle)
   case zap(ReferencedZap)
+  /// An account's public pin list (kind 10001), by its author: the list is
+  /// replaceable, so the newest one is shown and not this edition.
+  case pinnedList(publicKey: String)
   /// The referenced event exists (or declares a kind) outside the app's supported event kinds.
   case unsupportedKind(Int)
   /// Not on this device's relays, and External Relay Reads protection asks
@@ -554,7 +562,7 @@ struct EventReferenceLookupJob: Job {
   func run(_ context: JobContext) async -> EventReferenceResolution {
     let resolution = await execute(context)
     switch resolution {
-    case .note, .lookupOnly, .article, .zap, .unsupportedKind, .notFound, .expired:
+    case .note, .lookupOnly, .article, .zap, .pinnedList, .unsupportedKind, .notFound, .expired:
       context.report(.finished(.complete))
     case .needsExternalRelayApproval, .couldNotLoad:
       context.report(.finished(.incomplete))
@@ -563,10 +571,13 @@ struct EventReferenceLookupJob: Job {
   }
 
   private func execute(_ context: JobContext) async -> EventReferenceResolution {
+    if repostEventID == nil, reference.kind == ProfilePins.kind, let author = reference.publicKey {
+      return .pinnedList(publicKey: author.lowercased())
+    }
     // Articles resolve like a link without a kind: one exact edition, by id.
     if repostEventID != nil || reference.isRepost || reference.kind == nil
       || reference.kind == NostrAddressReference.articleKind
-      || reference.kind == ZapReceiptParser.kind
+      || reference.kind == ZapReceiptParser.kind || reference.kind == ProfilePins.kind
     {
       return await resolveExactReference(context)
     }
@@ -579,7 +590,7 @@ struct EventReferenceLookupJob: Job {
     var incompleteLookup = false
     let localAndTrusted = await resolveLocalAndTrusted(context)
     switch localAndTrusted {
-    case .note, .lookupOnly, .article, .zap, .unsupportedKind, .expired:
+    case .note, .lookupOnly, .article, .zap, .pinnedList, .unsupportedKind, .expired:
       return localAndTrusted
     case .couldNotLoad:
       incompleteLookup = true
@@ -650,7 +661,7 @@ struct EventReferenceLookupJob: Job {
     )
     if let externalResolution = await resolveExternal(context, plan: plan) {
       switch externalResolution {
-      case .note, .lookupOnly, .article, .zap, .unsupportedKind, .expired:
+      case .note, .lookupOnly, .article, .zap, .pinnedList, .unsupportedKind, .expired:
         return externalResolution
       case .couldNotLoad:
         incompleteLookup = true
@@ -701,6 +712,9 @@ struct EventReferenceLookupJob: Job {
       }
       if actualKind == ZapReceiptParser.kind {
         return zapResolution(for: event)
+      }
+      if actualKind == ProfilePins.kind {
+        return .pinnedList(publicKey: event.publicKey.lowercased())
       }
       if let resolved = resolvedOriginal(event) {
         return resolved
