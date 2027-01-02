@@ -3,6 +3,7 @@
 import Kingfisher
 import NostrKit
 import SwiftData
+import SDWebImage
 import SDWebImageSwiftUI
 import SwiftUI
 
@@ -615,10 +616,10 @@ struct ProfileDetailView: View {
       contentInsets: NSDirectionalEdgeInsets(top: 0, leading: 0, bottom: 16, trailing: 0),
       headerContent: { state in
         VStack(spacing: 0) {
-          if let bannerImage = state.bannerImage {
-            ProfileBannerView(image: bannerImage)
-          }
           VStack(spacing: 0) {
+            if let bannerImage = state.bannerImage {
+              ProfileBannerView(image: bannerImage, animatedURL: state.animatedBannerURL)
+            }
             profileHeaderDetails(
               username: state.username,
               avatarUrl: state.avatarURL,
@@ -898,6 +899,9 @@ struct ProfileDetailView: View {
       avatarURL: userProfile.avatarUrl,
       avatarRetry: avatarRetry,
       bannerImage: displayedBanner,
+      animatedBannerURL: userProfile.bannerUrl.flatMap {
+        ProfileBannerImage.isAnimated($0) ? $0 : nil
+      },
       about: userProfile.about,
       nip05: userProfile.nip05,
       nip05VerificationStatus: userProfile.nip05VerificationStatusRaw,
@@ -1545,6 +1549,8 @@ private struct ProfileHeaderState: Equatable {
   let avatarURL: URL?
   let avatarRetry: Int
   let bannerImage: UIImage?
+  /// The banner's address when it is a moving picture.
+  let animatedBannerURL: URL?
   let about: String
   let nip05: String
   let nip05VerificationStatus: String
@@ -2329,16 +2335,37 @@ private struct ProfileBannerRequest: Equatable {
 
 /// Loading and sizing shared by profile banners.
 enum ProfileBannerImage {
-  /// The decoded picture is cropped to a 3:1 strip.
-  static let aspectRatio: CGFloat = 3
+  /// Width over height of the banner's frame: the golden ratio.
+  static let aspectRatio: CGFloat = (1 + CGFloat(5).squareRoot()) / 2
 
-  /// The banner spans the whole screen, so it is decoded for a full-width,
-  /// 3x display (about 1,200 pixels) instead of the narrower inset it had.
-  static let processor = DownsamplingImageProcessor(size: CGSize(width: 1_200, height: 400))
+  /// The longest edge a banner is decoded at, the same as an uploaded one. Most
+  /// banners are wide strips cropped at the sides, so they need the extra
+  /// pixels to stay sharp at the frame's height.
+  private static let pixelSize = CGSize(
+    width: MediaUploadPolicy.optimizedProfileBannerLongEdge,
+    height: MediaUploadPolicy.optimizedProfileBannerLongEdge
+  )
 
-  /// The decoded banner when Kingfisher already holds it in memory.
+  static let processor = DownsamplingImageProcessor(size: pixelSize)
+
+  /// Shared by the loader and the view, so a moving banner is downloaded once.
+  static let animatedContext: [SDWebImageContextOption: Any] = [
+    .animatedImageClass: SDAnimatedImage.self,
+    .imageThumbnailPixelSize: pixelSize,
+  ]
+
+  /// Whether the picture can move. Kingfisher would keep only its first frame.
+  static func isAnimated(_ url: URL) -> Bool {
+    ["gif", "webp"].contains(url.pathExtension.lowercased())
+  }
+
+  /// The decoded banner when it is already held in memory.
   static func memoryCachedImage(for url: URL) -> UIImage? {
-    ImageCache.default.retrieveImageInMemoryCache(
+    if isAnimated(url) {
+      let key = SDWebImageManager.shared.cacheKey(for: url, context: animatedContext)
+      return SDImageCache.shared.imageFromMemoryCache(forKey: key)
+    }
+    return ImageCache.default.retrieveImageInMemoryCache(
       forKey: url.cacheKey,
       options: [.processor(processor)]
     )
@@ -2352,6 +2379,7 @@ enum ProfileBannerImage {
   @MainActor
   static func load(for url: URL, using manager: KingfisherManager = .shared) async -> UIImage? {
     guard !hasFailedLoading(for: url) else { return nil }
+    if isAnimated(url) { return await loadAnimated(url) }
     let download = Download()
     let result: Result<UIImage, KingfisherError>? = await withTaskCancellationHandler {
       await withCheckedContinuation { continuation in
@@ -2375,6 +2403,35 @@ enum ProfileBannerImage {
       if !error.isTaskCancelled { markFailed(url) }
       return nil
     }
+  }
+
+  @MainActor
+  private final class AnimatedDownload {
+    var operation: SDWebImageCombinedOperation?
+  }
+
+  @MainActor
+  private static func loadAnimated(_ url: URL) async -> UIImage? {
+    let download = AnimatedDownload()
+    let image: UIImage? = await withTaskCancellationHandler {
+      await withCheckedContinuation { continuation in
+        guard !Task.isCancelled else {
+          continuation.resume(returning: nil)
+          return
+        }
+        download.operation = SDWebImageManager.shared.loadImage(
+          with: url, options: .retryFailed, context: animatedContext, progress: nil
+        ) { image, _, _, _, finished, _ in
+          guard finished else { return }
+          continuation.resume(returning: image)
+        }
+      }
+    } onCancel: {
+      Task { @MainActor in download.operation?.cancel() }
+    }
+    guard !Task.isCancelled else { return nil }
+    if image == nil { markFailed(url) } else { clearFailure(for: url) }
+    return image
   }
 
   private static let failedURLsLock = NSLock()
@@ -2405,16 +2462,25 @@ enum ProfileBannerImage {
 /// The decoded kind 0 banner is decorative, so VoiceOver skips it.
 private struct ProfileBannerView: View {
   let image: UIImage
+  let animatedURL: URL?
+  @Environment(\.accessibilityPlayAnimatedImages) private var playsAnimatedImages
 
   var body: some View {
-    Color.clear
-      .aspectRatio(ProfileBannerImage.aspectRatio, contentMode: .fit)
-      .overlay {
-        Image(uiImage: image)
-          .resizable()
-          .scaledToFill()
-      }
-      .clipped()
+    picture
+      .coveringMediaFrame(aspectRatio: image.size.width / max(image.size.height, 1))
+      .mediaShape(ProfileBannerImage.aspectRatio)
       .accessibilityHidden(true)
+  }
+
+  @ViewBuilder
+  private var picture: some View {
+    if let animatedURL, playsAnimatedImages {
+      AnimatedImage(url: animatedURL, context: ProfileBannerImage.animatedContext)
+        .resizable()
+        .id(animatedURL)
+    } else {
+      Image(uiImage: image)
+        .resizable()
+    }
   }
 }

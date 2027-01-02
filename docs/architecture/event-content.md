@@ -202,14 +202,16 @@ is created at all; the caches below only make a created view cheaper.
 - **Profile banner** is the NIP-24 `banner` field of the kind 0 content. It is
   stored on `RUserProfile.banner` (empty by default, so older stores migrate
   without a reset), filled in by every kind 0 that reaches the app, and shown
-  above the profile header only when it is an http(s) address. It runs the full
-  width of the screen, with no inset or rounded corners, and its frame is
-  always 3:1 so the header does not change height when it loads. The profile
+  above the profile header only when it is an http(s) address. It is as wide
+  as the reading column (the whole screen on iPhone), with no inset or rounded
+  corners, and its height follows the golden ratio whatever the picture's own
+  shape. GIF and WebP banners move, except when the system setting to play
+  animated images is off. The profile
   editor adds, replaces and removes it like the photo: a picked picture is
   uploaded when the profile is saved (resized to 2,048 px on its long edge,
   within the avatar's 5 MB budget, and remembered so a retry does not upload
   it twice); removing it publishes no `banner` key. The editor previews it in
-  the same 3:1 frame the profile uses. Any save republishes the banner, so
+  the same golden ratio frame the profile uses. Any save republishes the banner, so
   leaving it out would erase it everywhere else. The kind 0 uploaded to the
   recovery store (`/api/identity-events`) is the whole signed event, so the
   banner travels in its content and needs no separate upload.

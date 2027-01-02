@@ -3,6 +3,7 @@ import Foundation
 import ImageIO
 import Kingfisher
 import NostrKit
+import SDWebImage
 import SDWebImageSwiftUI
 import SwiftData
 import SwiftUI
@@ -968,6 +969,40 @@ final class ProfileBannerTests: XCTestCase {
     defer { ImageCache.default.removeImage(forKey: url.cacheKey, processorIdentifier: otherIdentifier) }
 
     XCTAssertNil(ProfileBannerImage.memoryCachedImage(for: url))
+  }
+
+  func testBannerFrameFollowsTheGoldenRatio() {
+    let ratio = ProfileBannerImage.aspectRatio
+    XCTAssertEqual(ratio, 1.618, accuracy: 0.001)
+    XCTAssertEqual(ratio, 1 + 1 / ratio, accuracy: 0.000_1)
+  }
+
+  @MainActor
+  func testAMovingBannerKeepsItsFrames() async throws {
+    let url = FileManager.default.temporaryDirectory
+      .appendingPathComponent("banner-\(UUID().uuidString).gif")
+    let destination = try XCTUnwrap(
+      CGImageDestinationCreateWithURL(url as CFURL, UTType.gif.identifier as CFString, 2, nil)
+    )
+    for color in [UIColor.red, .blue] {
+      let frame = UIGraphicsImageRenderer(size: CGSize(width: 8, height: 8)).image { context in
+        color.setFill()
+        context.fill(CGRect(x: 0, y: 0, width: 8, height: 8))
+      }
+      CGImageDestinationAddImage(destination, try XCTUnwrap(frame.cgImage), nil)
+    }
+    XCTAssertTrue(CGImageDestinationFinalize(destination))
+    defer {
+      try? FileManager.default.removeItem(at: url)
+      let key = SDWebImageManager.shared.cacheKey(
+        for: url, context: ProfileBannerImage.animatedContext)
+      SDImageCache.shared.removeImage(forKey: key, withCompletion: nil)
+    }
+
+    XCTAssertTrue(ProfileBannerImage.isAnimated(url))
+    let image = await ProfileBannerImage.load(for: url)
+    XCTAssertEqual((image as? SDAnimatedImage)?.animatedImageFrameCount, 2)
+    XCTAssertNotNil(ProfileBannerImage.memoryCachedImage(for: url))
   }
 
   func testTracksFailedBannerURLsUntilCleared() {

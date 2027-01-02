@@ -409,7 +409,7 @@ struct EditProfileView: View {
     .accessibilityLabel(banner.hasImage ? "Change Banner" : "Add Banner")
   }
 
-  /// The banner as the profile shows it: the same 3:1 frame, the picture
+  /// The banner as the profile shows it: the same golden ratio frame, the picture
   /// covering it, so what is cropped here is what is cropped there.
   private var bannerPreview: some View {
     Rectangle()
