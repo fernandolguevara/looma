@@ -1343,6 +1343,7 @@ private struct FeedCellEnvironmentModifier: ViewModifier {
       .environmentObject(environment.contentSafety)
       .environmentObject(environment.mediaPresenter)
       .environmentObject(environment.eventPresenter)
+      .environment(environment.eventPresenter.expandedPosts)
       .environment(\.modelContext, environment.modelContext)
   }
 }

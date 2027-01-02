@@ -111,10 +111,76 @@ final class EventEngagementReaderTests: XCTestCase {
       engagement.likerPublicKeys(of: note.id),
       [like.publicKey.lowercased(), heart.publicKey.lowercased()]
     )
-    XCTAssertTrue(engagement.likerPublicKeys(of: other.id).isEmpty, "Only `+` and hearts are likes")
+    XCTAssertTrue(engagement.likerPublicKeys(of: other.id).isEmpty, "An unrelated emoji does not count as a like")
     XCTAssertEqual(NostrReaction(event: like)?.reactedEventId, note.id)
     XCTAssertEqual(NostrReaction(event: like)?.targetPublicKey, note.publicKey)
     XCTAssertTrue(EventEngagementReader.touches([heart], eventIDs: [note.id]))
+  }
+
+  func testEmptyReactionCountsAsALikeEverywhere() async throws {
+    let store = try NostrEventStore(writer: DatabaseQueue())
+    let note = try event(alice, kind: 1, content: "note", at: 100)
+    let like = try event(bob, kind: 7, tags: [eTag(note.id)], content: "", at: 110)
+    try await store.insert([note, like])
+    let result = await EventEngagementReader.engagement(for: [note.id], store: store)
+    XCTAssertEqual(result.likerPublicKeys(of: note.id), [like.publicKey])
+    XCTAssertEqual(result.reactors(to: note.id).first?.reaction, "")
+    let refs = await EventEngagementReader.likeReferences(for: note.id, by: like.publicKey, store: store)
+    XCTAssertEqual(refs.map(\.id), [like.id])
+    var tally = VideoLikeTally()
+    tally.record(like, among: [note.id])
+    XCTAssertEqual(tally.count(for: note.id), 1)
+    XCTAssertEqual(PostAttribution.Mark(reaction: ""), .symbol(PostAttribution.likeSymbol))
+    XCTAssertFalse(NostrReaction.isLike("-"))
+    XCTAssertFalse(NostrReaction.isLike("🤙"))
+  }
+
+  func testParticipantStatusRequiresEveryRelayAndAnUncappedPage() {
+    let limit = VideoLikeCounter.reactionLimitPerQuery
+    XCTAssertEqual(ParticipantStatus.relayResult([], largestPage: 0), .unavailable)
+    for outcome in [SourceOutcome.failed, .cancelled, .timedOut, .deferred, .refused] {
+      XCTAssertEqual(ParticipantStatus.relayResult([.answered, outcome], largestPage: 0), .unavailable)
+    }
+    XCTAssertEqual(ParticipantStatus.relayResult([.answered], largestPage: 0), .complete)
+    XCTAssertEqual(ParticipantStatus.relayResult([.answered, .answered], largestPage: limit), .limited)
+    XCTAssertEqual(ParticipantStatus.relayResult([.answered], largestPage: limit - 1), .complete)
+    for status in [ParticipantStatus.loading, .limited, .unavailable] {
+      XCTAssertEqual(EventParticipantKind.reactions.countLabel(0, status: status), "Reactions")
+    }
+    XCTAssertEqual(EventParticipantKind.reactions.countLabel(0, status: .complete), "0 Reactions")
+    XCTAssertEqual(EventParticipantKind.reposts.countLabel(2, status: .limited), "2+ Reposts")
+  }
+
+  func testParticipantStoreBoundsAreIndependent() async throws {
+    let store = try NostrEventStore(writer: DatabaseQueue())
+    let note = try event(alice, kind: 1, content: "note", at: 100)
+    let first = try event(bob, kind: 7, tags: [eTag(note.id)], at: 110)
+    let second = try event(carol, kind: 7, tags: [eTag(note.id)], at: 120)
+    let repost = try event(carol, kind: 6, tags: [eTag(note.id)], at: 130)
+    try await store.insert([note, first, second, repost])
+    let page = await EventEngagementReader.engagement(for: [note.id], store: store, limit: 1)
+    XCTAssertEqual(page.localStatus[.reactions], .limited)
+    XCTAssertEqual(page.reactors(to: note.id).map(\.publicKey), [second.publicKey])
+    XCTAssertEqual(page.localStatus[.reposts], .complete)
+    let another = try event(bob, kind: 6, tags: [eTag(note.id)], at: 140)
+    try await store.insert([another])
+    let next = await EventEngagementReader.engagement(for: [note.id], store: store, limit: 1)
+    XCTAssertEqual(next.localStatus[.reposts], .limited)
+  }
+
+  @MainActor
+  func testOfflineParticipantsKeepCachedPeopleWithoutReportingAnEmptySuccess() async throws {
+    let store = try NostrEventStore(writer: DatabaseQueue())
+    let model = StoredEngagementModel(store: store, ingester: RelayEventIngester(store: store))
+    let note = try event(alice, kind: 1, content: "note", at: 100)
+    let like = try event(bob, kind: 7, tags: [eTag(note.id)], at: 110)
+    try await store.insert([note, like])
+    XCTAssertEqual(model.status(for: .reposts), .loading)
+    await model.loadParticipants(for: note.id, relays: [])
+    XCTAssertEqual(model.status(for: .reposts), .unavailable)
+    XCTAssertTrue(model.people(for: .reposts).isEmpty)
+    XCTAssertEqual(model.status(for: .reactions), .unavailable)
+    XCTAssertEqual(model.people(for: .reactions).map(\.publicKey), [like.publicKey])
   }
 
   func testReactionsToAProfileAreNamedAndOpenTheReactor() async throws {
@@ -331,6 +397,56 @@ final class EventEngagementReaderTests: XCTestCase {
     XCTAssertFalse(EventEngagementReader.touches([reply], eventIDs: ["other"]))
   }
 
+  func testThePostScreenDateHasTheTimeAndTheWholeDate() throws {
+    let date = Date(timeIntervalSince1970: 1_798_759_920)
+    let zone = try XCTUnwrap(TimeZone(identifier: "America/Argentina/Buenos_Aires"))
+    func label(_ locale: String) -> String {
+      EventDateFormatting.detailLabel(for: date, locale: Locale(identifier: locale), timeZone: zone)
+        .replacingOccurrences(of: "\u{202F}", with: " ")
+        .replacingOccurrences(of: "\u{A0}", with: " ")
+    }
+    XCTAssertEqual(label("en_US"), "8:32 PM · Dec 31, 2026")
+    XCTAssertEqual(label("es_ES"), "20:32 · 31 dic 2026")
+  }
+
+  func testClientNameComesFromTheFirstClientTag() {
+    func name(_ values: [String]...) -> String? {
+      NIP89.clientName(
+        in: [NostrTag(id: "t", values: ["client"])] + values.map { NostrTag(id: "client", values: $0) })
+    }
+    XCTAssertEqual(name(["Amethyst", "31990:abc:1", "wss://relay.example"], ["Other"]), "Amethyst")
+    XCTAssertEqual(name(["  My\n app "]), "My app")
+    XCTAssertEqual(name([String(repeating: "a", count: 90)])?.count, NIP89.maximumClientNameLength)
+    XCTAssertNil(name())
+    XCTAssertNil(name([]))
+    XCTAssertNil(name([" "]))
+    XCTAssertNil(name(["31990:abc:1"]))
+  }
+
+  func testPeopleAreListedOnceNewestFirstWithTheirNewestReaction() async throws {
+    let store = try NostrEventStore(writer: DatabaseQueue())
+    let note = try event(alice, kind: 1, content: "note", at: 100)
+    let like = try event(bob, kind: 7, tags: [eTag(note.id)], content: "+", at: 110)
+    let emoji = try event(bob, kind: 7, tags: [eTag(note.id)], content: "🤙", at: 130)
+    let dislike = try event(carol, kind: 7, tags: [eTag(note.id)], content: "-", at: 120)
+    let repost = try event(carol, kind: 6, tags: [eTag(note.id)], at: 140)
+    let genericRepost = try event(carol, kind: 16, tags: [eTag(note.id)], at: 150)
+    let olderRepost = try event(bob, kind: 6, tags: [eTag(note.id)], at: 145)
+    try await store.insert([note, like, emoji, dislike, repost, genericRepost, olderRepost])
+
+    let engagement = await EventEngagementReader.engagement(for: [note.id], store: store)
+
+    let reactors = engagement.reactors(to: note.id)
+    XCTAssertEqual(reactors.map(\.publicKey), [emoji.publicKey, dislike.publicKey])
+    XCTAssertEqual(reactors.map(\.reaction), ["🤙", "-"])
+    XCTAssertEqual(
+      engagement.likerPublicKeys(of: note.id), [like.publicKey], "An emoji does not take the like back")
+    let reposters = engagement.reposters(of: note.id)
+    XCTAssertEqual(reposters.map(\.publicKey), [genericRepost.publicKey, olderRepost.publicKey])
+    XCTAssertEqual(reposters.first?.date, Date(timeIntervalSince1970: 150))
+    XCTAssertTrue(engagement.reactors(to: "other").isEmpty)
+  }
+
   @MainActor
   func testACardReadsAgainWhenTheStoreAddsAReplyToItsNote() async throws {
     let store = try NostrEventStore(writer: DatabaseQueue())
@@ -365,6 +481,7 @@ final class EventEngagementReaderTests: XCTestCase {
     await model.pendingRead?.value
     XCTAssertEqual(model.engagement.likerPublicKeys(of: note.id), [likeOne.publicKey.lowercased()])
 
+    XCTAssertEqual(model.people(for: .reactions).count, 1)
     let references = await EventEngagementReader.likeReferences(
       for: note.id,
       by: likeOne.publicKey,
@@ -381,6 +498,7 @@ final class EventEngagementReaderTests: XCTestCase {
     await model.pendingRead?.value
 
     XCTAssertEqual(model.engagement.likerPublicKeys(of: note.id), [])
+    XCTAssertTrue(model.people(for: .reactions).isEmpty)
   }
 }
 

@@ -327,7 +327,7 @@ struct VideoReelSeedQueue {
 }
 
 /// Distinct people who liked each note, from stored reactions and from a
-/// targeted query. A like is a kind 7 whose content is `+` or a heart, for the
+/// targeted query. A like is a kind 7 whose content is empty, `+` or a heart, for the
 /// note named by its last `e` tag (NIP-25). Counts are lower bounds.
 struct VideoLikeTally: Equatable {
   private(set) var likersByEventID: [String: Set<String>] = [:]
@@ -343,17 +343,13 @@ struct VideoLikeTally: Equatable {
   /// Records `event` when it is a like of one of `eventIDs`.
   mutating func record(_ event: Event, among eventIDs: Set<String>) {
     guard event.kind.integerValue == 7,
-      Self.isLike(event.content),
+      NostrReaction.isLike(event.content),
       let reactedID = event.tags.last(where: { $0.id == "e" })?.otherInformation.first,
       eventIDs.contains(reactedID)
     else {
       return
     }
     recordLike(eventID: reactedID, reactorPublicKey: event.publicKey)
-  }
-
-  static func isLike(_ content: String) -> Bool {
-    content == "+" || content == "\u{2764}" || content == "\u{2764}\u{FE0F}"
   }
 }
 
@@ -447,7 +443,7 @@ final class VideoLikeCounter: ObservableObject {
     )
   }
 
-  private nonisolated static func filterJSON(kinds: [Int], eventIDs: [String]) -> String? {
+  nonisolated static func filterJSON(kinds: [Int], eventIDs: [String]) -> String? {
     let object: [String: Any] = [
       "kinds": kinds,
       "#e": eventIDs,

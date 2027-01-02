@@ -271,7 +271,7 @@ control their own copies.
   or answered, come from the event store (`EventEngagementReader`) on Home
   cards and thread cards; video tiles and notifications read reactions there
   too. A repost counts for the note its first `e` tag names, a like (a NIP-25
-  reaction of `+` or a heart) for the note its last `e` tag names, a reply
+  reaction with empty content, `+` or a heart) for the note its last `e` tag names, a reply
   for the note it answers directly: a note by NIP-10, a NIP-22 comment by its
   parent `e` tag. Older reactions are backfilled from each stored key's own
   active configured relays. Each account/relay pair pages independently and

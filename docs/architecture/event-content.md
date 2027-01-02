@@ -48,6 +48,11 @@ for a user-initiated YouTube player.
   page still starts collapsed and can expand and collapse. Page boundaries affect display only.
   The signed content, tags, hashtag index and thread references stay complete.
 
+- Which posts are open, and the pages a long one has loaded, belongs to the
+  screen (`ExpandedPosts`, owned by its `FeedEventPresenter`), not to the row:
+  rows are recycled while scrolling. A post stays open until Show Less or until
+  the screen closes, in threads, feeds and highlights.
+
 - Ordinary shorter notes detect Read More with a SwiftUI text probe capped
   at nine lines; neither it nor the blank-line check lays out an unlimited
   hidden copy of the note.
@@ -395,6 +400,22 @@ unmarked one of the same name.
   author name and npub open the author's profile, and the repost attribution
   opens the reposter's profile. The focused post in the thread has the
   direct Follow or Following button.
+- The focused post in the thread shows its whole date above its counts, and no
+  relative time in its header. A post hidden by a content warning has no such
+  line and keeps the header time, as do feeds and replies.
+- The focused post in the thread says how many people reacted and reposted,
+  below its zappers, and then the app it came from ("via Amethyst") when its
+  `client` tag (NIP-89, read by `NIP89.clientName`) names one. Each count opens
+  a list, newest first, one row per person. The list and post observe the same
+  store reads, including deletion of the last reaction or repost. Reactions
+  include all kind 7 reactions. Empty content, `+` and hearts count as likes.
+- The focused post requests reactions and reposts separately from the account's
+  configured relays. Both show cached people while loading. Only after every
+  relay answers with EOSE, ingestion finishes and the store read succeeds can
+  an empty list say there are no participants. A full relay page (500 events)
+  or a truncated store read (2,000 reactions or 2,000 reposts and replies)
+  marks that count as partial. Offline, refused, failed and timed-out reads
+  show an unavailable status. Incomplete nonzero counts show a lower bound.
 - **Picture posts** are kind 20 events whose pictures are `imeta` tags. A
   picture counts when its address is http(s) and its stated `m` type, if any,
   is an image; the same address counts once, at most 20. The `title` tag and
