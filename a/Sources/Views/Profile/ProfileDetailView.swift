@@ -35,7 +35,6 @@ struct ProfileDetailView: View {
   @State private var showBlockConfirmation = false
   @State private var showProfileReportDialog = false
   @State private var isPublishingModeration = false
-  @State private var profileMetadataRequest: ProfileSearchRequest?
   @State private var isProfileVisible = false
   @State private var activitySelection = ProfileActivitySelection()
   /// Whether this profile's own write relays, outside the selected account's
@@ -65,6 +64,7 @@ struct ProfileDetailView: View {
   @ObservedObject private var network = NetworkPathMonitor.shared
   @State private var articlePageTask: Task<Void, Never>?
   @State private var givenPageTask: Task<Void, Never>?
+  @StateObject private var profileHead = ProfileHeadLoader()
   @StateObject private var pins = ProfilePinsController()
   @State private var pinSelection = ProfilePinSelection()
   @StateObject private var supplementStore = FeedEventSupplementStore()
@@ -294,7 +294,7 @@ struct ProfileDetailView: View {
         activityFilter.scope(publicKey: publicKey),
         bootstrapImmediately: false
       )
-      refreshDisplayedProfileMetadata()
+      refreshProfileHead()
       ProfileMetadataHydrator.shared.requestMissingProfiles(
         publicKeys: [publicKey],
         nostrData: nostrData,
@@ -311,7 +311,7 @@ struct ProfileDetailView: View {
     }
     .task(id: pinTask) {
       guard let pinTask else { return }
-      await pins.load(pinTask.scope, readsRelayHints: pinTask.readsRelayHints, relayPlan: sectionRelays)
+      await loadPins(pinTask)
     }
     .task(id: articleTaskScope) {
       guard let scope = articleTaskScope else { return }
@@ -397,8 +397,7 @@ struct ProfileDetailView: View {
       givenPageTask?.cancel()
       givenPageTask = nil
       profileFeedController.setViewportActive(false)
-      profileMetadataRequest?.cancel()
-      profileMetadataRequest = nil
+      profileHead.cancelUnfinished()
       if let profileObserverID {
         nostrData.removePersistedProfileObserver(profileObserverID)
         self.profileObserverID = nil
@@ -934,7 +933,7 @@ struct ProfileDetailView: View {
         ProfileBannerImage.clearFailure(for: bannerURL)
         bannerRetry += 1
       }
-      refreshDisplayedProfileMetadata()
+      refreshProfileHead(force: true)
       async let refreshedPosts: Void = refreshSelectedProfileActivity()
       nostrData.fetchContactList(forPublicKey: publicKey, force: true, rescanFollowers: true)
       await ProfileMetadataHydrator.shared.hydrate(
@@ -957,8 +956,8 @@ struct ProfileDetailView: View {
       await loadGiven(sectionScope, refresh: true)
     } else if let pinTask {
       async let history = profileFeedController.refreshProfilePosts()
-      await pins.load(
-        pinTask.scope, readsRelayHints: pinTask.readsRelayHints, refresh: true, relayPlan: sectionRelays)
+      // Joins the read the pull just started.
+      await loadPins(pinTask)
       _ = await history
     } else {
       await profileFeedController.refreshProfilePosts()
@@ -1365,29 +1364,22 @@ struct ProfileDetailView: View {
     await nostrData.verifyNIP05IfNeeded(forPublicKey: publicKey, identifier: identifier)
   }
 
-  @MainActor
-  private func refreshDisplayedProfileMetadata() {
-    profileMetadataRequest?.cancel()
+  /// The profile's details and pin list, read together. Opening the profile,
+  /// its pins and a pull share one run.
+  private func refreshProfileHead(force: Bool = false) {
+    let run = profileHead.start(
+      sectionScope, refresh: force, source: nostrData.profileHeadSource(publicKey: publicKey),
+      relayPlan: sectionRelays)
+    Task {
+      _ = await run.value
+      await verifyDisplayedProfileNIP05IfNeeded()
+    }
+  }
 
-    let requestedPublicKey = publicKey.lowercased()
-    let repository = NostrProfileSearchRepository(nostrData: nostrData)
-    profileMetadataRequest = repository.search(
-      mode: .publicKey(requestedPublicKey),
-      limit: 1,
-      freshness: .refreshFromRelays
-    ) { profiles in
-      let resolvedProfile = profiles.first { $0.publicKey == requestedPublicKey }
-      Task { @MainActor in
-        profileMetadataRequest = nil
-        guard let resolvedProfile else { return }
-
-        let identifier = resolvedProfile.nip05.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard NIP05.parse(identifier) != nil else { return }
-        await nostrData.verifyNIP05IfNeeded(
-          forPublicKey: requestedPublicKey,
-          identifier: identifier
-        )
-      }
+  private func loadPins(_ task: PinTask) async {
+    await pins.load(task.scope, readsRelayHints: task.readsRelayHints) { scope in
+      await profileHead.load(
+        scope, source: nostrData.profileHeadSource(publicKey: publicKey), relayPlan: sectionRelays)
     }
   }
 

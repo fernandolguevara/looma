@@ -182,6 +182,20 @@ enum ProfileSearchMode: Hashable, Sendable {
 struct ProfileSearchRelayQuery: Hashable, Sendable {
   let mode: ProfileSearchMode
   let limit: Int
+  /// Replaceable kinds to read.
+  var kinds = [0]
+
+  struct Filter: Encodable, Equatable {
+    let kinds: [Int]
+    let authors: [String]?
+    let search: String?
+    let limit: Int
+  }
+
+  /// One filter per kind, so one kind never uses up another's limit.
+  var filters: [Filter] {
+    kinds.map { Filter(kinds: [$0], authors: authors, search: search, limit: relayLimit) }
+  }
 
   var authors: [String]? {
     guard case .publicKey = mode else { return nil }
@@ -317,7 +331,7 @@ final class NostrProfileSearchRepository: ProfileSearchRepositoryProtocol {
         relay.connect()
       }
 
-      let subscriptionID = relay.subscribeProfileSearch(query: query) { events in
+      let subscriptionID = relay.subscribeProfileSearch(query: query) { events, _ in
         state.lock.lock()
         guard !state.cancelled else {
           state.lock.unlock()

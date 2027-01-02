@@ -663,7 +663,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
   private static let eventLookupSubscriptionTimeout: TimeInterval = 8
   private static let olderTextNotePageTimeout: TimeInterval = 10
   private static let threadPageTimeout: TimeInterval = 10
-  private static let profileSearchTimeout: TimeInterval = 4
+  static let profileSearchTimeout: TimeInterval = 4
   private static let muteListTimeout: TimeInterval = 6
   private static let profileRefreshDelay: TimeInterval = 1.5
   private static let contactListFollowingLimit = 1
@@ -1449,13 +1449,6 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     }
   }
 
-  private struct RawProfileSearchFilter: Encodable {
-    let kinds: [Int]
-    let authors: [String]?
-    let search: String?
-    let limit: Int
-  }
-
   private enum TextNotePagePurpose {
     case latest
     case older
@@ -1512,7 +1505,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     let subscriptionID: String
     let query: ProfileSearchRelayQuery
     var receivedEvents: [Event]
-    let completion: ([Event]) -> Void
+    let completion: ([Event], SourceOutcome) -> Void
   }
 
   private struct MuteListSub {
@@ -1587,9 +1580,10 @@ final class NostrRelay: NSObject, @unchecked Sendable {
   @discardableResult
   func subscribeProfileSearch(
     query: ProfileSearchRelayQuery,
-    completion: @escaping ([Event]) -> Void
+    subscriptionID: String = UUID().uuidString,
+    timeout: TimeInterval = NostrRelay.profileSearchTimeout,
+    completion: @escaping ([Event], SourceOutcome) -> Void
   ) -> String {
-    let subscriptionID = UUID().uuidString
     let sub = ProfileSearchSub(
       subscriptionID: subscriptionID,
       query: query,
@@ -1602,7 +1596,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     logRelay(
       "REQ purpose=profile-search sub=\(subscriptionID) mode=\(mode) limit=\(query.limit)"
     )
-    scheduleProfileSearchTimeout(subscriptionID: subscriptionID)
+    scheduleProfileSearchTimeout(subscriptionID: subscriptionID, after: timeout)
     return subscriptionID
   }
 
@@ -1613,7 +1607,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
 
     let sub = profileSearchSubs.remove(at: index)
     unsubscribe(subscriptionID: subscriptionID)
-    sub.completion([])
+    sub.completion([], .cancelled)
   }
 
   private func unsubscribeProfileSearchesForAll() {
@@ -1621,7 +1615,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     profileSearchSubs.removeAll()
     for sub in subs {
       unsubscribe(subscriptionID: sub.subscriptionID)
-      sub.completion([])
+      sub.completion([], .cancelled)
     }
   }
 
@@ -1725,13 +1719,13 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     }
   }
 
-  private func scheduleProfileSearchTimeout(subscriptionID: String) {
-    DispatchQueue.main.asyncAfter(deadline: .now() + Self.profileSearchTimeout) { [weak self] in
-      self?.completeProfileSearch(subscriptionID: subscriptionID, reason: "timeout")
+  private func scheduleProfileSearchTimeout(subscriptionID: String, after timeout: TimeInterval) {
+    DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
+      self?.completeProfileSearch(subscriptionID: subscriptionID, outcome: .timedOut)
     }
   }
 
-  private func completeProfileSearch(subscriptionID: String, reason: String) {
+  private func completeProfileSearch(subscriptionID: String, outcome: SourceOutcome) {
     guard let index = profileSearchSubs.firstIndex(where: {
       $0.subscriptionID == subscriptionID
     }) else { return }
@@ -1740,9 +1734,9 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     unsubscribe(subscriptionID: subscriptionID)
     let events = sub.receivedEvents.sorted(by: Self.newestEventFirst)
     logRelay(
-      "PAGE-END purpose=profile-search reason=\(reason) sub=\(subscriptionID) raw=\(events.count)"
+      "PAGE-END purpose=profile-search outcome=\(outcome.rawValue) sub=\(subscriptionID) raw=\(events.count)"
     )
-    sub.completion(events)
+    sub.completion(events, outcome)
   }
 
   private func scheduleThreadEventLookupTimeout(subscriptionID: String) {
@@ -2034,14 +2028,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
   }
 
   private func sendProfileSearchSubscribe(_ sub: ProfileSearchSub) {
-    let filter = RawProfileSearchFilter(
-      kinds: [0],
-      authors: sub.query.authors,
-      search: sub.query.search,
-      limit: sub.query.relayLimit
-    )
-
-    sendRawSubscribe(id: sub.subscriptionID, filters: [filter])
+    sendRawSubscribe(id: sub.subscriptionID, filters: sub.query.filters)
   }
 
   private func sendRawSubscribe<Filter: Encodable>(id: String, filters: [Filter]) {
@@ -2489,7 +2476,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     }
     pendingThreadPages.forEach { $0.completion(ThreadRelayPage(events: $0.receivedEvents, outcome: .failed)) }
     pendingThreadLookups.forEach { $0.completion([]) }
-    pendingProfileSearches.forEach { $0.completion([]) }
+    pendingProfileSearches.forEach { $0.completion($0.receivedEvents, .failed) }
     pendingMuteLists.forEach {
       $0.completion(RelayMuteListPage(events: [], completedByEOSE: false))
     }
@@ -3087,7 +3074,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
       }
 
       if let profileSearchIndex = profileSearchSubs.firstIndex(where: {
-        $0.subscriptionID == id && event.kind.integerValue == 0
+        $0.subscriptionID == id && $0.query.kinds.contains(event.kind.integerValue)
       }) {
         profileSearchSubs[profileSearchIndex].receivedEvents.append(event)
         return
@@ -3333,7 +3320,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
             self.completeThreadEventLookup(subscriptionID: subscriptionId, reason: "closed")
           }
           if self.profileSearchSubs.contains(where: { $0.subscriptionID == subscriptionId }) {
-            self.completeProfileSearch(subscriptionID: subscriptionId, reason: "closed")
+            self.completeProfileSearch(subscriptionID: subscriptionId, outcome: .refused)
           }
           if self.muteListSubs.contains(where: { $0.subscription.id == subscriptionId }) {
             self.completeMuteList(subscriptionID: subscriptionId, reason: "closed")
@@ -3420,7 +3407,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
           if self.profileSearchSubs.contains(where: {
             $0.subscriptionID == subscriptionId
           }) {
-            self.completeProfileSearch(subscriptionID: subscriptionId, reason: "eose")
+            self.completeProfileSearch(subscriptionID: subscriptionId, outcome: .answered)
           }
 
           if self.muteListSubs.contains(where: {

@@ -650,23 +650,152 @@ final class HomeFeedBackpressureTests: XCTestCase {
           // A redundant source never sends EOSE. The verified ID is sufficient.
           try await Task.sleep(for: .seconds(2))
           XCTFail("Waited for a redundant relay after resolving every ID")
-        } else if relays == [trusted] {
-          try await store.insert([old])
-          configuredRead.fulfill()
         } else {
-          XCTAssertEqual(relays, [external])
-          try await store.insert([latest])
+          XCTFail("The list comes from the profile read: \(filter)")
         }
       } catch is CancellationError {
         // Expected when the store has every requested ID.
       } catch { XCTFail(String(describing: error)) }
       return Self.pinAnswer()
     }
-    await controller.load(scope) { _ in
-      await self.fulfillment(of: [configuredRead], timeout: 2)
-      return [trusted, external]
+    let source = ProfileHeadLoader.Source(
+      showStored: {},
+      configured: { _, relay in
+        XCTAssertEqual(relay, trusted)
+        _ = try? await store.insert([old])
+        configuredRead.fulfill()
+        return Self.pinAnswer([old])
+      },
+      external: { _, relay in
+        XCTAssertEqual(relay, external)
+        _ = try? await store.insert([latest])
+        return Self.pinAnswer([latest])
+      },
+      saveDetails: { _ in })
+    let head = ProfileHeadLoader()
+    await controller.load(scope) { scope in
+      await head.load(scope, source: source) { _ in
+        await self.fulfillment(of: [configuredRead], timeout: 2)
+        return [trusted, external]
+      }
     }
     XCTAssertEqual(controller.items.map(\.eventId), [note.id])
+  }
+
+  @MainActor
+  func testProfileHeadReadsDetailsAndPinListInOneRequestPerRelayAndReusesIt() async throws {
+    let key = String(repeating: "1", count: 64)
+    func details(_ name: String, by key: String, at timestamp: Int) throws -> Event {
+      try NostrEventFactory.signedEvent(privateKeyHex: key, kind: .custom(0), tags: [],
+        content: "{\"name\":\"\(name)\"}", createdAt: Timestamp(timestamp: timestamp))
+    }
+    let profile = try details("Alice", by: key, at: 100)
+    let stranger = try details("Mallory", by: String(repeating: "2", count: 64), at: 200)
+    let list = try NostrEventFactory.signedEvent(privateKeyHex: key, kind: .custom(10001),
+      tags: [], content: "", createdAt: Timestamp(timestamp: 100))
+    let trusted = URL(string: "wss://trusted.example")!
+    let external = URL(string: "wss://external.example")!
+    func scope(external: Bool = true, online: Bool = true) -> ProfileSectionScope {
+      ProfileSectionScope(author: profile.publicKey, activeRelays: [trusted],
+        allowsExternalRelayReads: external, canUseNetwork: online, dataEpoch: 0, viewer: nil)
+    }
+    var asked: [URL] = []
+    var saved: [String] = []
+    var outcome = SourceOutcome.answered
+    var clock = Date()
+    let source = ProfileHeadLoader.Source(
+      showStored: {},
+      configured: { _, relay in
+        asked.append(relay)
+        return Self.pinAnswer([profile, list, stranger], outcome)
+      },
+      external: { filter, relay in
+        asked.append(relay)
+        XCTAssertTrue(filter.contains("\"kinds\":[0,10001]"), filter)
+        return Self.pinAnswer([], outcome)
+      },
+      saveDetails: { saved += $0.map(\.id) })
+    let plan: (ProfileSectionScope) async -> [URL] = { _ in [trusted, external] }
+    let head = ProfileHeadLoader(now: { clock })
+
+    // Opening the profile and loading its pins share one run.
+    let opening = head.start(scope(), source: source, relayPlan: plan)
+    let first = await head.load(scope(), source: source, relayPlan: plan)
+    let opened = await opening.value
+    XCTAssertEqual(first, opened)
+    XCTAssertEqual(first.relays, [trusted, external])
+    XCTAssertTrue(first.answered)
+    XCTAssertEqual(Set(asked), [trusted, external])
+    XCTAssertEqual(asked.count, 2)
+    XCTAssertEqual(saved, [profile.id], "Only the profile's own details are saved")
+
+    _ = await head.load(scope(), source: source, relayPlan: plan)
+    XCTAssertEqual(asked.count, 2)
+    clock += ProfileHeadLoader.reuseInterval
+    let later = await head.load(scope(), source: source, relayPlan: plan)
+    XCTAssertNotEqual(later.runID, first.runID)
+    XCTAssertEqual(asked.count, 4)
+    _ = await head.start(scope(), refresh: true, source: source, relayPlan: plan).value
+    XCTAssertEqual(asked.count, 6)
+
+    // Without permission or a network, nothing else is asked.
+    asked = []
+    _ = await head.load(scope(external: false), source: source) { _ in XCTFail("Unexpected discovery"); return [] }
+    XCTAssertEqual(asked, [trusted])
+    let offline = await head.load(scope(online: false), source: source, relayPlan: plan)
+    XCTAssertFalse(offline.answered)
+    XCTAssertEqual(asked, [trusted])
+
+    // With no answer at all, the next visit asks again.
+    outcome = .timedOut
+    asked = []
+    for _ in 0..<2 { _ = await head.load(scope(external: false), source: source, relayPlan: plan) }
+    XCTAssertEqual(asked.count, 2)
+  }
+
+  @MainActor
+  func testProfileHeadUsesOneRequestOnAConfiguredRelaysConnection() async throws {
+    let key = String(repeating: "1", count: 64)
+    let profile = try NostrEventFactory.signedEvent(privateKeyHex: key, kind: .custom(0), tags: [],
+      content: "{\"name\":\"Alice\"}", createdAt: Timestamp(timestamp: 100))
+    let list = try NostrEventFactory.signedEvent(privateKeyHex: key, kind: .custom(10001),
+      tags: [], content: "", createdAt: Timestamp(timestamp: 100))
+    let schema = Schema([RUserProfile.self, RContactList.self, RFollowNotification.self])
+    let container = try ModelContainer(
+      for: schema, configurations: [ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)])
+    let admission = HomeLiveEventAdmission()
+    let relay = NostrRelay(
+      urlString: "wss://relay.example.com", modelContainer: container,
+      persistenceActor: RelayPersistenceActor(modelContainer: container),
+      zapReceiptValidator: ZapReceiptValidator(modelContainer: container),
+      eventIngester: RelayEventIngester(store: try makeStore()),
+      homeLiveAdmission: { admission.admit(eventID: $0, createdAt: $1, item: $2) })
+    let query = ProfileSearchRelayQuery(
+      mode: .publicKey(profile.publicKey), limit: 1, kinds: ProfileHeadLoader.kinds)
+    XCTAssertEqual(query.filters, [0, 10001].map {
+      .init(kinds: [$0], authors: [profile.publicKey], search: nil, limit: 1)
+    })
+
+    var answers: [(ids: [String], outcome: SourceOutcome)] = []
+    func subscribe(_ id: String) {
+      relay.subscribeProfileSearch(query: query, subscriptionID: id) { answers.append(($0.map(\.id), $1)) }
+    }
+    subscribe("head")
+    relay.parse(.event("head", profile))
+    relay.parse(.event("head", list))
+    XCTAssertTrue(answers.isEmpty, "Only the end of the relay's answer settles the list")
+    relay.parse(try RelayMessage(text: #"["EOSE","head"]"#))
+    for _ in 0..<200 where answers.count < 1 { try await Task.sleep(for: .milliseconds(5)) }
+    XCTAssertEqual(Set(answers.first?.ids ?? []), [profile.id, list.id])
+    XCTAssertEqual(answers.first?.outcome, .answered)
+
+    subscribe("refused")
+    relay.parse(try RelayMessage(text: #"["CLOSED","refused","restricted: no"]"#))
+    for _ in 0..<200 where answers.count < 2 { try await Task.sleep(for: .milliseconds(5)) }
+    XCTAssertEqual(answers.last?.outcome, .refused)
+    subscribe("left")
+    relay.cancelProfileSearch(subscriptionID: "left")
+    XCTAssertEqual(answers.last?.outcome, .cancelled)
   }
 
   @MainActor
@@ -693,15 +822,14 @@ final class HomeFeedBackpressureTests: XCTestCase {
       allowsExternalRelayReads: false, canUseNetwork: true, dataEpoch: 0, viewer: nil)
     let controller = ProfilePinsController(store: store) { filter, relays in
       XCTAssertEqual(relays, [relay])
-      if filter.contains("10001") {
-        _ = try? await store.insert([list])
-      } else {
-        XCTAssertTrue(filter.contains("#d") && filter.contains("Article:One") && filter.contains("Second"))
-        _ = try? await store.insert([latest, other])
-      }
+      XCTAssertTrue(filter.contains("#d") && filter.contains("Article:One") && filter.contains("Second"))
+      _ = try? await store.insert([latest, other])
       return Self.pinAnswer()
     }
-    await controller.load(scope) { _ in XCTFail("Unexpected external discovery"); return [] }
+    await controller.load(scope) { _ in
+      _ = try? await store.insert([list])
+      return Self.listRead(from: [relay])
+    }
     XCTAssertEqual(controller.snapshot.references.map(\.id), [first, note.id, second, "30000:\(author):set"])
     XCTAssertEqual(controller.snapshot.articles.map { $0.article.reference.id }, [latest.id, other.id])
     XCTAssertEqual(controller.items.map(\.eventId), [note.id])
@@ -713,43 +841,50 @@ final class HomeFeedBackpressureTests: XCTestCase {
     EmbeddedEventLookup.QueryResult(events: events, sourceOutcomes: [outcome])
   }
 
+  private static func listRead(
+    _ runID: Int = 1, from relays: [URL], answered: Bool = true
+  ) -> ProfileHeadLoader.Coverage {
+    ProfileHeadLoader.Coverage(runID: runID, relays: relays, answered: answered)
+  }
+
   @MainActor
-  func testProfilePinsReadRelaysOncePerScopeAndStayVisibleWhenItChanges() async throws {
+  func testProfilePinsReadRelaysOncePerRunAndStayVisibleWhenTheScopeChanges() async throws {
     let store = try makeStore()
     let key = String(repeating: "1", count: 64)
     let note = try storedNote(by: key, content: "Pinned", at: Date())
     let list = try NostrEventFactory.signedEvent(privateKeyHex: key, kind: .custom(10001),
-      tags: [EventTag(id: "e", otherInformation: note.id)], content: "", createdAt: Timestamp(date: Date()))
+      tags: [EventTag(id: "e", otherInformation: note.id),
+             EventTag(id: "e", otherInformation: String(repeating: "f", count: 64))], content: "", createdAt: Timestamp(date: Date()))
     try await store.insert([note, list])
     func scope(online: Bool, author: String? = nil) -> ProfileSectionScope {
       ProfileSectionScope(author: author ?? note.publicKey,
         activeRelays: [URL(string: "wss://configured.example")!],
         allowsExternalRelayReads: false, canUseNetwork: online, dataEpoch: 0, viewer: nil)
     }
+    // A pinned post no relay has, so each new read asks for it again.
     var queries = 0
-    var outcome = SourceOutcome.timedOut
+    let relay = URL(string: "wss://configured.example")!
     let controller = ProfilePinsController(store: store) { _, _ in
       queries += 1
-      return Self.pinAnswer([], outcome)
+      return Self.pinAnswer()
     }
-    await controller.load(scope(online: true)) { _ in [] }
+    await controller.load(scope(online: true)) { _ in Self.listRead(1, from: [relay], answered: false) }
     XCTAssertEqual(queries, 1)
-    outcome = .answered
-    await controller.load(scope(online: true)) { _ in [] }
+    await controller.load(scope(online: true)) { _ in Self.listRead(2, from: [relay]) }
     XCTAssertEqual(queries, 2, "No relay answered the first time, so the next visit asks again")
 
     var published: [[String]] = []
     let observation = controller.$snapshot.sink { published.append($0.items.map(\.eventId)) }
     defer { observation.cancel() }
-    await controller.load(scope(online: true)) { _ in [] }
-    await controller.load(scope(online: false)) { _ in [] }
-    await controller.load(scope(online: true)) { _ in [] }
+    await controller.load(scope(online: true)) { _ in Self.listRead(2, from: [relay]) }
+    await controller.load(scope(online: false)) { _ in XCTFail("Offline"); return Self.listRead(2, from: []) }
+    await controller.load(scope(online: true)) { _ in Self.listRead(2, from: [relay]) }
     XCTAssertEqual(queries, 2)
     XCTAssertTrue(published.allSatisfy { $0 == [note.id] }, "Pins must not blink when the scope changes")
-    await controller.load(scope(online: true), refresh: true) { _ in [] }
+    await controller.load(scope(online: true)) { _ in Self.listRead(3, from: [relay]) }
     XCTAssertEqual(queries, 3)
 
-    await controller.load(scope(online: false, author: String(repeating: "a", count: 64))) { _ in [] }
+    await controller.load(scope(online: false, author: String(repeating: "a", count: 64))) { _ in Self.listRead(from: []) }
     XCTAssertTrue(controller.items.isEmpty)
   }
 
@@ -779,12 +914,12 @@ final class HomeFeedBackpressureTests: XCTestCase {
       if hosts.contains("articles.example") { _ = try? await store.insert([article]) }
       return Self.pinAnswer()
     }
-    await controller.load(scope) { _ in [relay] }
+    await controller.load(scope) { _ in Self.listRead(from: [relay]) }
     XCTAssertEqual(Set(asked.flatMap(\.relays)), [relay.absoluteString])
     XCTAssertEqual(controller.items.map(\.eventId), [note.id])
 
     asked = []
-    await controller.load(scope, readsRelayHints: true) { _ in [relay] }
+    await controller.load(scope, readsRelayHints: true) { _ in Self.listRead(from: [relay]) }
     XCTAssertEqual(controller.items.map(\.eventId), [note.id, hinted.id])
     XCTAssertEqual(controller.snapshot.articles.map { $0.article.reference.id }, [article.id])
     let hintQueries = asked.filter { $0.relays == ["wss://hint.example"] }
@@ -802,19 +937,20 @@ final class HomeFeedBackpressureTests: XCTestCase {
     let list = try NostrEventFactory.signedEvent(privateKeyHex: key, kind: .custom(10001),
       tags: [EventTag(id: "e", otherInformation: old.id)], content: "", createdAt: Timestamp(date: Date()))
     try await store.insert([latest, list])
-    let scope = ProfileSectionScope(author: old.publicKey, activeRelays: [URL(string: "wss://configured.example")!],
+    let relay = URL(string: "wss://configured.example")!
+    let scope = ProfileSectionScope(author: old.publicKey, activeRelays: [relay],
       allowsExternalRelayReads: false, canUseNetwork: true, dataEpoch: 0, viewer: nil)
     let controller = ProfilePinsController(store: store) { filter, _ in
       Self.pinAnswer(filter.contains(old.id) ? [old] : [])
     }
-    for _ in 0..<2 {
-      await controller.load(scope) { _ in [] }
+    for run in 1...2 {
+      await controller.load(scope) { _ in Self.listRead(run, from: [relay]) }
       XCTAssertEqual(controller.snapshot.currentEditions.mapValues { $0.article.reference.id }, [old.id: latest.id])
     }
     let deletion = try NostrEventFactory.signedEvent(privateKeyHex: key, kind: .custom(5),
       tags: [EventTag(id: "e", otherInformation: old.id)], content: "", createdAt: Timestamp(date: Date()))
     try await store.insert([deletion])
-    await controller.load(scope) { _ in [] }
+    await controller.load(scope) { _ in Self.listRead(3, from: [relay]) }
     XCTAssertTrue(controller.snapshot.currentEditions.isEmpty)
   }
 

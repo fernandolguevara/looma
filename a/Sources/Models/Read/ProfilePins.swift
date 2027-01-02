@@ -160,10 +160,10 @@ final class ProfilePinsController: ObservableObject {
   @Published private(set) var snapshot = ProfilePins(references: [])
   var items: [FeedItem] { snapshot.items }
 
-  /// What a finished read covered. Showing the profile again reads the relays
-  /// only when this changes or the person refreshes.
+  /// The profile read whose list these pins finished loading. Showing the
+  /// profile again asks for the pinned events only after a new read.
   private struct Source: Equatable {
-    let scope: ProfileSectionScope
+    let runID: Int
     let readsRelayHints: Bool
   }
 
@@ -183,42 +183,6 @@ final class ProfilePinsController: ObservableObject {
   }) {
     self.store = store
     self.query = query
-  }
-
-  // Configured sources can answer while NIP-65 discovery is still running.
-  // Both sets share a concurrency budget and a single completion barrier.
-  private func loadList(
-    filter: String, scope: ProfileSectionScope, relayPlan: (ProfileSectionScope) async -> [URL]
-  ) async -> (relays: [URL], answered: Bool) {
-    let gate = RequestGate(limit: EmbeddedEventLookup.maximumConcurrentRelays)
-    let query = self.query
-    return await withTaskGroup(of: Bool.self) { group in
-      func enqueue(_ relays: [URL]) {
-        for relay in relays {
-          group.addTask {
-            await gate.acquire()
-            var answered = false
-            if !Task.isCancelled {
-              answered = await query(filter, [relay]).sourceOutcomes.contains(.answered)
-            }
-            await gate.release()
-            return answered
-          }
-        }
-      }
-      let trusted = PublishedRelayListPolicy.uniqueURLs(scope.activeRelays)
-      enqueue(trusted)
-      var relays = trusted
-      if scope.allowsExternalRelayReads {
-        let plan = RelayReadPlan.classify(
-          trustedRelayURLs: trusted, candidateRelayURLs: await relayPlan(scope))
-        enqueue(plan.externalRelayURLs)
-        relays = plan.allRelayURLs
-      }
-      var answered = false
-      for await result in group { answered = answered || result }
-      return (relays, answered)
-    }
   }
 
   /// Publishes what the store holds for the pinned IDs.
@@ -339,10 +303,12 @@ final class ProfilePinsController: ObservableObject {
   }
 
   /// `readsRelayHints` lets the relays named by the pins' own tags be asked.
-  /// An approval for this profile's relays does not cover them.
+  /// An approval for this profile's relays does not cover them. `readList`
+  /// returns once the newest list any permitted relay has is stored
+  /// (`ProfileHeadLoader`).
   func load(
-    _ scope: ProfileSectionScope, readsRelayHints: Bool = false, refresh: Bool = false,
-    relayPlan: (ProfileSectionScope) async -> [URL]
+    _ scope: ProfileSectionScope, readsRelayHints: Bool = false,
+    readList: (ProfileSectionScope) async -> ProfileHeadLoader.Coverage
   ) async {
     request += 1
     let ticket = request
@@ -354,20 +320,17 @@ final class ProfilePinsController: ObservableObject {
     }
     self.author = author
     dataEpoch = scope.dataEpoch
-    let source = Source(scope: scope, readsRelayHints: readsRelayHints)
     func current() -> Bool { request == ticket && !Task.isCancelled }
     do {
       let cached = try await readStored(author: author)
       guard current() else { return }
       snapshot = cached
       editions.merge(cached.events.editions) { _, new in new }
-      guard scope.canUseNetwork, refresh || settledSource != source else { return }
-      guard let filter = EmbeddedEventLookup.filterJSON([
-        "authors": [author], "kinds": [ProfilePins.kind], "limit": 1
-      ]) else { return }
-
-      let (relays, answered) = await loadList(filter: filter, scope: scope, relayPlan: relayPlan)
-      guard current(), !relays.isEmpty else { return }
+      guard scope.canUseNetwork else { return }
+      let coverage = await readList(scope)
+      let source = Source(runID: coverage.runID, readsRelayHints: readsRelayHints)
+      let relays = coverage.relays
+      guard current(), !relays.isEmpty, settledSource != source else { return }
       await RelayEventIngester.shared.flushNow()
       let list = try await readStored(author: author)
       guard current() else { return }
@@ -396,7 +359,7 @@ final class ProfilePinsController: ObservableObject {
       guard current() else { return }
       snapshot.currentEditions = currentEditions
       // With no answer at all, the next visit tries again.
-      if answered { settledSource = source }
+      if coverage.answered { settledSource = source }
     } catch {
       // Keep the last successful read. Pins never block history or its pagination.
     }
