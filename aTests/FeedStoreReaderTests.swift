@@ -239,6 +239,91 @@ final class FeedStoreReaderTests: XCTestCase {
     XCTAssertEqual(mismatchedLiveKind.unresolvedRepostReference?.kind, 1)
   }
 
+  private func video(kind: Int = 34236, clip: String = "clip", at timestamp: Int) throws -> Event {
+    try event(alice, kind: kind, tags: [
+      EventTag(id: "d", otherInformation: "Clip:one"),
+      EventTag(id: "imeta", otherInformation: "url https://cdn.example/\(clip).mp4", "m video/mp4"),
+    ], content: "Caption", at: timestamp)
+  }
+
+  func testAddressableVideoRepostsPlayTheSignedOrNewestEdition() throws {
+    for kind in [34235, 34236] {
+      let original = try video(kind: kind, at: 100)
+      let coordinate = "\(kind):\(original.publicKey):Clip:one"
+      let payload = try XCTUnwrap(String(data: JSONEncoder().encode(original), encoding: .utf8))
+      let tags = [
+        EventTag(id: "e", otherInformation: original.id),
+        EventTag(id: "p", otherInformation: original.publicKey),
+        EventTag(id: "k", otherInformation: String(kind)),
+      ]
+
+      let signed = try XCTUnwrap(
+        FeedItem(networkEvent: event(bob, kind: 16, tags: tags, content: payload, at: 120)))
+      XCTAssertNil(signed.repostedAddress)
+      XCTAssertNil(signed.unresolvedRepostReference)
+      XCTAssertEqual(signed.eventId, original.id)
+      XCTAssertEqual(signed.kind, kind)
+      guard case .video? = signed.typedContent else { return XCTFail("Expected the video post") }
+
+      let byID = try XCTUnwrap(FeedItem(networkEvent: event(bob, kind: 16, tags: tags, at: 120)))
+      XCTAssertEqual(byID.unresolvedRepostReference?.kind, kind)
+
+      let byAddress = try XCTUnwrap(FeedItem(networkEvent: event(
+        bob, kind: 16, tags: tags + [EventTag(id: "a", otherInformation: coordinate)], at: 120)))
+      guard case .address(let address)? = byAddress.repostedAddress else {
+        return XCTFail("Expected the video's address")
+      }
+      XCTAssertEqual(address.coordinate, coordinate)
+      XCTAssertTrue(address.isVideo)
+      XCTAssertEqual(byAddress.kind, kind)
+    }
+    XCTAssertFalse(try XCTUnwrap(NostrAddressReference(coordinate: articleCoordinate)).isVideo)
+  }
+
+  @MainActor
+  func testVideoAddressOpensItsNewestStoredEditionUntilDeleted() async throws {
+    let store = try NostrEventStore(writer: DatabaseQueue())
+    let old = try video(clip: "old", at: 100)
+    let new = try video(clip: "new", at: 200)
+    let address = try XCTUnwrap(NostrAddressReference.videoAddress(of: old))
+    XCTAssertEqual(address.identifier, "Clip:one")
+    XCTAssertNil(NostrAddressReference.videoAddress(of: try event(alice, kind: 22, at: 100)))
+
+    let missing = await EmbeddedEventLookup.storedVideo(for: address, store: store)
+    XCTAssertNil(missing)
+    try await store.insert([old])
+    let first = await EmbeddedEventLookup.storedVideo(for: address, store: store)
+    XCTAssertEqual(first?.id, old.id)
+    try await store.insert([new])
+    try await store.insert([old])
+    let edition = await EmbeddedEventLookup.storedVideo(for: address, store: store)
+    let latest = try XCTUnwrap(edition)
+    XCTAssertEqual(latest.id, new.id)
+    XCTAssertEqual(latest.kind, 34236)
+    guard case .video(let post)? = EmbeddedEventLookup.cachedLookupOnlyEvent(for: latest)?.content else {
+      return XCTFail("Expected the edition ready to draw")
+    }
+    XCTAssertEqual(post.url.lastPathComponent, "new.mp4")
+    // Only an answer from relays settles the address for the session.
+    XCTAssertNil(EmbeddedEventLookup.cachedVideo(for: address))
+
+    try await store.insert([try event(alice, kind: 5, tags: [
+      EventTag(id: "a", otherInformation: address.coordinate),
+      EventTag(id: "e", otherInformation: new.id),
+    ], at: 300)])
+    let deleted = await EmbeddedEventLookup.storedVideo(for: address, store: store)
+    XCTAssertNil(deleted)
+  }
+
+  func testEditionsOfAVideoShareTheThreadOfItsAddress() throws {
+    let old = try XCTUnwrap(ThreadItem(event: video(at: 100)))
+    let new = try XCTUnwrap(ThreadItem(event: video(clip: "new", at: 200)))
+    XCTAssertEqual(old.reference.canonicalKey, "a:34236:\(old.publicKey):Clip:one")
+    XCTAssertEqual(new.reference.canonicalKey, old.reference.canonicalKey)
+    XCTAssertEqual(new.reference.eventID, new.id)
+    XCTAssertEqual(new.target.commentProtocol, .nip22)
+  }
+
   func testNoteRepostsDoNotBecomeArticleRows() throws {
     let note = try event(alice, kind: 1, content: "alice", at: 100)
     let kind6 = try event(carol, kind: 6, tags: [

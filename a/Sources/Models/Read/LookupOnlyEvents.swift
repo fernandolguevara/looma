@@ -40,6 +40,11 @@ enum LookupOnlyEventKind {
     kind == video || kind == shortVideo || kind == addressableVideo || kind == addressableShortVideo
   }
 
+  /// NIP-71 videos named by an address, whose author can replace them.
+  static func isAddressableVideoKind(_ kind: Int) -> Bool {
+    kind == addressableVideo || kind == addressableShortVideo
+  }
+
   static func isShortVideoKind(_ kind: Int) -> Bool {
     kind == shortVideo || kind == addressableShortVideo
   }
@@ -552,7 +557,7 @@ struct NostrPicturePost: Hashable, Sendable {
 
 // MARK: - NIP-71 video posts
 
-/// A NIP-71 video event (`kind: 21` normal video, `kind: 22` short/vertical video).
+/// A NIP-71 video: `kind: 21` or `34235` normal, `kind: 22` or `34236` short/vertical.
 /// Reads `imeta` video entries first and falls back to top-level `url`/`m`/`dim` tags.
 /// The address may be a YouTube page instead of a file; clients that mirror
 /// YouTube give the type of its thumbnail, so the type is not asked of those.

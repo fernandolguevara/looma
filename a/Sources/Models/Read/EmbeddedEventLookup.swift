@@ -38,6 +38,9 @@ enum EmbeddedEventLookup {
   private static let articles: NSCache<NSString, Box<ReferencedArticle>> = bounded(200)
   private static let lookupOnlyEvents: NSCache<NSString, Box<LookupOnlyEvent>> = bounded(200)
 
+  /// The edition each video address resolved to, by coordinate.
+  private static let videos: NSCache<NSString, Box<NostrEventReference>> = bounded(200)
+
   private static let zaps: NSCache<NSString, Box<ReferencedZap>> = bounded(200)
 
   static func cachedZap(for reference: NostrEventReference) -> ReferencedZap? {
@@ -182,6 +185,54 @@ enum EmbeddedEventLookup {
       _ = try? await NostrEventStore.shared.insert([newest])
     }
     return LookupResult(newest, sourceOutcomes: result.sourceOutcomes)
+  }
+
+  // MARK: Addressable videos
+
+  /// The edition relays already confirmed this session, while its post is
+  /// still cached, so a row that comes back is measured with its video.
+  static func cachedVideo(for address: NostrAddressReference) -> NostrEventReference? {
+    guard let edition = videos.object(forKey: address.coordinate as NSString)?.value,
+      cachedLookupOnlyEvent(for: edition) != nil
+    else { return nil }
+    return edition
+  }
+
+  /// The edition of a video address the device has, ready for the exact-event
+  /// card. The store keeps the newest one and applies its author's deletions.
+  static func storedVideo(
+    for address: NostrAddressReference, store: NostrEventStore = .shared
+  ) async -> NostrEventReference? {
+    guard address.isVideo,
+      let event = try? await store.events(matching: StoreFilter(
+        authors: [address.publicKey], kinds: [address.kind], tags: ["d": [address.identifier]], limit: 1
+      )).first(where: address.matches),
+      let video = LookupOnlyEvent(event: event), video.post != nil
+    else { return nil }
+    remember(video)
+    return NostrEventReference(
+      id: event.id, relayHints: address.relayHints, kind: address.kind, publicKey: address.publicKey)
+  }
+
+  /// The newest edition after every permitted relay answered or timed out.
+  static func video(
+    for address: NostrAddressReference,
+    activeRelayURLs: [URL],
+    modelContainer: ModelContainer,
+    allowsExternalRelayReads: Bool
+  ) async -> LookupResult<NostrEventReference> {
+    guard address.isVideo else { return .notFound }
+    if let cached = cachedVideo(for: address) { return .found(cached) }
+    let newest = await newestEvent(
+      for: address, activeRelayURLs: activeRelayURLs, modelContainer: modelContainer,
+      allowsExternalRelayReads: allowsExternalRelayReads)
+    guard !Task.isCancelled else { return .couldNotLoad }
+    // Read back from the store, which may hold a newer edition or a deletion.
+    guard let edition = await storedVideo(for: address) else { return newest.flatMap { _ in nil } }
+    if newest.value != nil {
+      videos.setObject(Box(edition), forKey: address.coordinate as NSString)
+    }
+    return .found(edition)
   }
 
   // MARK: Lookup-only events

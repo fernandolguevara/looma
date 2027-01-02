@@ -535,10 +535,10 @@ enum ThreadProtocolStrategies {
     let tags = event.tags.map(NostrTag.init(eventTag:))
     let typedContent = LookupOnlyEvent.parseContent(event)
     guard !LookupOnlyEventKind.contains(kind) || typedContent != nil else { return nil }
-    // Comments on an addressable event (an article) name its address, so the
-    // thread of an edition is the thread of the article.
+    // Editions share the NIP-22 thread at the address. Keep the signed ID too.
     let address = kind == NostrAddressReference.articleKind
-      ? NostrArticleDocument.address(tags: tags, publicKey: event.publicKey) : nil
+      ? NostrArticleDocument.address(tags: tags, publicKey: event.publicKey)
+      : NostrAddressReference.videoAddress(of: event)
     let reference: ThreadReference = address.map {
       .address(
         coordinate: $0.coordinate, eventID: event.id, kind: kind,

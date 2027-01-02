@@ -65,8 +65,12 @@ start at their full size.
 - A quoted or answered note (or referenced NIP-22 `kind: 1111` comment) is looked up by id: the device cache and this device's connected relays, then the public cache (`wss://cache2.primal.net/v1`), then the reference's relay hints and its author's write relays, as the thread screen does. A lookup by id returns the note whether or not it is a reply; hiding replies is a feed rule and never applies to a lookup, while `kind: 1111` comments remain excluded from timeline feeds and preserve their NIP-22 kind and thread target. A note found outside this device's relays is remembered for the session.
 - Distinct `naddr` references to NIP-23 articles (kind 30023) become article
   cards, after the event cards and in source order.
+- An `naddr` of a video (kinds 34235 and 34236) plays the newest edition, as an
+  exact link to that event does (`AddressableVideoPreview`). The device's copy
+  shows at once, and the newest one is settled after every permitted relay has
+  answered or timed out.
 - Any other `naddr` of a replaceable or addressable kind (10000-19999,
-  30000-39999: apps, listings, live events, calendar events, videos, ...) is not
+  30000-39999: apps, listings, live events, calendar events, ...) is not
   supported yet. It shows the "isn't supported yet" card
   (`AddressableReferencePreview`), after the article cards, decided by its kind
   alone: nothing is asked of relays. Tapping it copies the event's identifier.
@@ -164,6 +168,9 @@ The kind of a reply follows the note it answers:
 | `kind 1111`, voice reply | `kind 1111` | NIP-22 |
 | any other kind (article, poll, picture, video, highlight, ...) | `kind 1111` | NIP-22 |
 
+Editions of an addressable video (34235, 34236) share the thread of its address,
+as an article's do, and comments and reactions name that address.
+
 Threads read both: an addressable or typed root accepts NIP-22 comments and
 legacy `kind 1` replies. A `kind 1` is an article reply only when its `a` tag is
 marked `root` or `reply`; unmarked and `mention` address tags are references.
@@ -256,7 +263,8 @@ references and kind 16 reposts.
 | --- | --- | --- | --- |
 | Article (NIP-23) | 30023 via `naddr` / `kind: 16` | `NostrAddressReference`, `NostrArticle` | `ArticleReferencePreview`, `RepostedArticlePreview` |
 | Zap receipt (NIP-57), by reference only | 9735 | `ReferencedZap` | `ZapReferenceCard` |
-| Addressable event | `10000..<20000`, `30000..<40000` (non-30023) | `NostrAddressReference` | `AddressableReferencePreview` (unsupported) |
+| Addressable video (NIP-71) | 34235, 34236 | `NostrAddressReference`, `NostrVideoPost` | `AddressableVideoPreview` by address, otherwise as a video post |
+| Other addressable event | `10000..<20000`, `30000..<40000` | `NostrAddressReference` | `AddressableReferencePreview` (unsupported) |
 | Poll (NIP-88) | 1068 | `NostrPoll`, `NostrPollTally` | `NostrPollView` |
 | Voice message (NIP-A0) | 1222, 1244 | `NostrVoiceMessage` | `VoiceMessageEmbed` |
 | Picture post (NIP-68) | 20 | `NostrPicturePost` | `PicturePostCaption` and the note media renderer |
@@ -317,7 +325,9 @@ unmarked one of the same name.
   supplies its relay hint unless a `k` tag explicitly names a different kind.
   With only an `e` reference, the matching signed addressable event in the
   payload supplies the exact edition even after a newer edition replaces it in
-  the store. The embedded edition retains its content warning and expiration and
+  the store. Videos differ: an `e` reference to one is an ordinary repost, and an
+  `a` tag shows its newest edition in the standard post layout. The embedded
+  edition retains its content warning and expiration and
   observes author deletions. Both show the repost attribution and an article or
   unsupported-event card without creating a standalone feed note or thread
   context. The overflow menu copies the `naddr` for the coordinate and

@@ -891,11 +891,11 @@ private struct UnloadableReferenceCard: View {
 
 // MARK: - Addressable event
 
-/// A linked or reposted addressable event of a kind the app cannot read yet.
-/// Its kind is all the card needs, so nothing is fetched.
+/// A linked or reposted addressable event other than an article. A video plays
+/// from its newest edition. For any other kind, the kind is all the card needs,
+/// so nothing is fetched.
 struct AddressableReferencePreview: View {
-  private let kind: Int
-  private let identifier: String?
+  private let address: RepostedAddress
   private let isFramed: Bool
   private let onOpenRepost: (() -> Void)?
 
@@ -908,22 +908,30 @@ struct AddressableReferencePreview: View {
   }
 
   init(address: RepostedAddress, isFramed: Bool = true, onOpenRepost: (() -> Void)? = nil) {
-    kind = address.kind
-    identifier = address.encodedIdentifier
+    self.address = address
     self.isFramed = isFramed
     self.onOpenRepost = onOpenRepost
   }
 
   var body: some View {
+    if case .address(let reference) = address, reference.isVideo {
+      AddressableVideoPreview(
+        address: reference, role: isFramed ? .quote : .messageRepostOriginal, onOpenRepost: onOpenRepost)
+    } else {
+      unsupportedCard
+    }
+  }
+
+  private var unsupportedCard: some View {
     Button {
       if let onOpenRepost {
         onOpenRepost()
-      } else if let identifier {
+      } else if let identifier = address.encodedIdentifier {
         EventIDClipboard.copy(identifier)
       }
     } label: {
       let card = UnsupportedEventCard(
-        kind: kind, action: onOpenRepost == nil ? "Copy ID" : "Open Repost"
+        kind: address.kind, action: onOpenRepost == nil ? "Copy ID" : "Open Repost"
       )
       if isFramed {
         card.embedCard()
@@ -933,6 +941,195 @@ struct AddressableReferencePreview: View {
     }
     .buttonStyle(.plain)
     .accessibilityHint(onOpenRepost == nil ? "Copies the event ID" : "Opens the repost")
+  }
+}
+
+// MARK: - Addressable video
+
+/// A NIP-71 video named by its address. Finds the newest edition, then hands
+/// it to the card or post an exact link to that event uses.
+struct AddressableVideoPreview: View {
+  let address: NostrAddressReference
+  var role: EventReferencePreview.Role = .quote
+  /// The repost this is the content of, for `.repostOriginal`.
+  var repostEventID = ""
+  var onOpenRepost: (() -> Void)?
+
+  @EnvironmentObject private var keyManager: KeyManager
+
+  private struct Identity: Hashable {
+    let address: NostrAddressReference
+    let account: String?
+    let protectsExternalReads: Bool
+  }
+
+  var body: some View {
+    // An approval to read other relays belongs to one address and account.
+    AddressableVideoCard(configuration: self)
+      .id(Identity(
+        address: address, account: keyManager.selectedPublicKeyHex,
+        protectsExternalReads: keyManager.requiresAuthenticationForExternalRelayReads))
+  }
+}
+
+private struct AddressableVideoCard: View {
+  private enum Phase: Equatable {
+    case loading
+    case resolved(NostrEventReference)
+    case externalRelayAuthorization([URL])
+    case notFound
+    case couldNotLoad
+  }
+
+  private struct LookupRequest: Equatable {
+    let allowsExternalRelayReads: Bool
+    let attempt: Int
+  }
+
+  let configuration: AddressableVideoPreview
+
+  @EnvironmentObject private var nostrData: NostrData
+  @EnvironmentObject private var keyManager: KeyManager
+  @EnvironmentObject private var contentSafety: ContentSafetyStore
+
+  @State private var phase: Phase
+  @State private var isExternalRelayApproved = false
+  @State private var isAuthorizingExternalRelay = false
+  /// Bumped by Try Again, which restarts the lookup.
+  @State private var attempt = 0
+
+  private var address: NostrAddressReference { configuration.address }
+  private var role: EventReferencePreview.Role { configuration.role }
+
+  init(configuration: AddressableVideoPreview) {
+    self.configuration = configuration
+    _phase = State(
+      initialValue: EmbeddedEventLookup.cachedVideo(for: configuration.address).map(Phase.resolved) ?? .loading)
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: AddressableEmbedLayout.footerSpacing) {
+      content
+      if let onOpenRepost = configuration.onOpenRepost {
+        Button("Open Repost", action: onOpenRepost)
+          .buttonStyle(.inlineAction)
+      }
+    }
+    .task(id: lookupRequest) { await resolve(lookupRequest) }
+  }
+
+  @ViewBuilder
+  private var content: some View {
+    if contentSafety.isBlocked(address.publicKey) {
+      status("Video unavailable.", systemImage: "eye.slash")
+    } else {
+      switch phase {
+      case .loading where role.usesPostLayout:
+        EventCardSkeleton(
+          showsActions: true, accessibilityLabel: "Loading video", appliesVerticalPadding: false)
+      case .loading:
+        surface(AddressableEmbedSkeleton(accessibilityLabel: "Loading video", showsSummary: false))
+      case .resolved(let edition):
+        EventReferencePreview(
+          reference: edition, sourceEventID: configuration.repostEventID,
+          missingTitle: "Video not found.", unloadableTitle: "Couldn’t load the video.",
+          unavailableTitle: "Video unavailable.", loadingTitle: "Loading video",
+          accessibilityNoun: "video", role: role)
+      case .externalRelayAuthorization(let relayURLs):
+        Button(action: authorizeExternalRelayRead) {
+          surface(ExternalRelayApprovalCard(
+            relayURLs: relayURLs, isAuthenticating: isAuthorizingExternalRelay))
+        }
+        .buttonStyle(.plain)
+        .disabled(isAuthorizingExternalRelay)
+      case .notFound:
+        status("Video not found.", systemImage: "play.rectangle", actionTitle: "Copy ID") {
+          EventIDClipboard.copy(address.encoded)
+        }
+      case .couldNotLoad:
+        status(
+          "Couldn’t load the video.", systemImage: "exclamationmark.arrow.triangle.2.circlepath"
+        ) {
+          attempt += 1
+        }
+      }
+    }
+  }
+
+  private func status(
+    _ title: String, systemImage: String, actionTitle: String = "Try Again",
+    onAction: (() -> Void)? = nil
+  ) -> some View {
+    surface(EventReferenceStatus(
+      title: title, systemImage: systemImage, alignsWithPost: false, actionTitle: actionTitle,
+      onRetry: onAction))
+  }
+
+  /// The card surface of a quote, or the post's own column in a repost.
+  @ViewBuilder
+  private func surface(_ content: some View) -> some View {
+    if role.framesPreview {
+      content.embedCard()
+    } else {
+      content.padding(.leading, role.usesPostLayout ? EventCardLayoutMetrics.contentLeadingInset : 0)
+    }
+  }
+
+  private var lookupRequest: LookupRequest {
+    LookupRequest(
+      allowsExternalRelayReads: !keyManager.requiresAuthenticationForExternalRelayReads
+        || isExternalRelayApproved,
+      attempt: attempt)
+  }
+
+  private func resolve(_ request: LookupRequest) async {
+    if EmbeddedEventLookup.cachedVideo(for: address) == nil {
+      // The device's own copy shows at once; relays may hold a newer one.
+      let stored = await EmbeddedEventLookup.storedVideo(for: address)
+      guard !Task.isCancelled else { return }
+      if let stored {
+        phase = .resolved(stored)
+      } else if case .resolved = phase {
+        // Keep the post on screen while it is asked for again.
+      } else {
+        phase = .loading
+      }
+    }
+    let activeRelayURLs = nostrData.storedRelays.activeRelayAddresses.compactMap(URL.init(string:))
+    let result = await EmbeddedEventLookup.video(
+      for: address, activeRelayURLs: activeRelayURLs, modelContainer: nostrData.modelContainer,
+      allowsExternalRelayReads: request.allowsExternalRelayReads)
+    guard !Task.isCancelled else { return }
+    if let edition = result.value {
+      phase = .resolved(edition)
+      return
+    }
+    if !request.allowsExternalRelayReads {
+      let plan = await EmbeddedEventLookup.relayReadPlan(
+        hints: address.relayHints, authorPublicKey: address.publicKey,
+        activeRelayURLs: activeRelayURLs, modelContainer: nostrData.modelContainer)
+      guard !Task.isCancelled else { return }
+      if !plan.externalRelayURLs.isEmpty {
+        phase = .externalRelayAuthorization(plan.externalRelayURLs)
+        return
+      }
+    }
+    if case .couldNotLoad = result {
+      phase = .couldNotLoad
+    } else {
+      phase = .notFound
+    }
+  }
+
+  private func authorizeExternalRelayRead() {
+    guard !isAuthorizingExternalRelay, let account = keyManager.selectedPublicKeyHex else { return }
+    isAuthorizingExternalRelay = true
+    Task { @MainActor in
+      defer { isAuthorizingExternalRelay = false }
+      guard await keyManager.authorizeExternalRelayRead(), keyManager.selectedPublicKeyHex == account
+      else { return }
+      isExternalRelayApproved = true
+    }
   }
 }
 

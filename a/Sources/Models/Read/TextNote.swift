@@ -1464,8 +1464,10 @@ extension NIP18 {
 
   static func targetsAddressableVersion(_ repost: Event, original: Event) -> Bool {
     let kind = original.kind.integerValue
+    // A signed video is an ordinary post: the repost row shows it directly.
     let isNonArticleAddressable =
       kind != NostrAddressReference.articleKind
+      && !LookupOnlyEventKind.isAddressableVideoKind(kind)
       && ((10_000..<20_000).contains(kind) || (30_000..<40_000).contains(kind))
     return repost.kind.integerValue == 16
       && isNonArticleAddressable

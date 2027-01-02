@@ -1705,6 +1705,9 @@ struct FeedEventView: View, Equatable {
           RepostedArticlePreview(
             article: article, actionableVersion: repostedArticleVersion, showsActions: true)
             .padding(.leading, EventCardLayoutMetrics.contentLeadingInset)
+        } else if case .address(let address)? = event.repostedAddress, address.isVideo {
+          AddressableVideoPreview(
+            address: address, role: .repostOriginal, repostEventID: event.repost?.eventId ?? "")
         } else if let address = event.repostedAddress {
           AddressableReferencePreview(address: address)
             .padding(.leading, EventCardLayoutMetrics.contentLeadingInset)

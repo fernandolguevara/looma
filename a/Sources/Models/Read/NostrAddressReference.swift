@@ -6,9 +6,9 @@ import NostrKit
 /// A NIP-19 `naddr` pointer to an addressable event: its kind, author, `d`
 /// identifier and relay hints, decoded once below SwiftUI.
 ///
-/// Long-form articles (NIP-23, kind 30023) are the supported kind: the event is
-/// fetched to draw their card and never enters the feed. Every other
-/// replaceable or addressable kind shows as unsupported, from its kind alone.
+/// Long-form articles (NIP-23, kind 30023) and videos (NIP-71, kinds 34235 and
+/// 34236) are fetched to show their newest edition. Every other replaceable or
+/// addressable kind shows as unsupported, from its kind alone.
 /// See `docs/architecture/event-content.md`.
 struct NostrAddressReference: Hashable, Sendable, Identifiable {
   static let articleKind = 30023
@@ -34,8 +34,21 @@ struct NostrAddressReference: Hashable, Sendable, Identifiable {
     (10_000..<20_000).contains(kind) || (30_000..<40_000).contains(kind)
   }
 
-  /// An addressable kind the app cannot read yet.
+  /// A NIP-71 video, played from its newest edition.
+  var isVideo: Bool { LookupOnlyEventKind.isAddressableVideoKind(kind) }
+
+  /// Anything but an article. `AddressableReferencePreview` shows these: it
+  /// plays videos and offers Copy ID for the kinds the app cannot read yet.
   var isUnsupported: Bool { !isArticle && isAddressableKind }
+
+  /// The address of a signed addressable video. Its `d` value is kept as written.
+  static func videoAddress(of event: Event) -> Self? {
+    let kind = event.kind.integerValue
+    guard LookupOnlyEventKind.isAddressableVideoKind(kind),
+      let identifier = event.tags.first(where: { $0.id == "d" })?.otherInformation.first
+    else { return nil }
+    return Self(coordinate: "\(kind):\(event.publicKey):\(identifier)")
+  }
 
   /// A public page for the event. The app has no article reader, so this is
   /// where "Read article" goes.
