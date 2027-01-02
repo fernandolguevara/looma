@@ -19,7 +19,10 @@ The list is read together with the profile's details (kind 0): one request per
 relay, with one filter that names both kinds for relays outside the configured
 set and one filter per kind on a configured relay's open connection
 (`ProfileHeadLoader`). Details are saved as each relay answers and never wait
-for the list. Query configured relays during NIP-65 discovery, then include any
+for the list. Until every source ends, the store's newest list so far is shown
+like a cached one and its posts are requested, so one slow relay does not hold
+the pins back; a newer list replaces it. Only the finished read settles the
+list. Query configured relays during NIP-65 discovery, then include any
 additional permitted sources in the same list decision. An empty replacement
 clears the pins. Once the list is settled, show verified posts as they reach the store.
 Cancel redundant post lookups once every requested ID in a batch is stored.
@@ -51,7 +54,10 @@ posts. A pin can name another author's post. Keep each row once and leave
 history, pagination cursors and other filters unchanged.
 
 A single visible pin uses a normal card. Multiple visible pins share one
-horizontal, full-width pager above history. Each page sizes to its post.
+horizontal, full-width pager above history. Each page sizes to its post. The
+pager's height follows the swipe from one page's height to the next, so the
+history below moves with the finger instead of jumping. The page on screen
+stays when another pin arrives before it.
 The profile retains selection by post ID or article coordinate across cell
 reuse and reordering. If that page disappears, show the first visible pin.
 The page indicator supports VoiceOver adjustment without wrapping. Each side

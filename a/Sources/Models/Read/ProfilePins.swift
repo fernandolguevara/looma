@@ -286,6 +286,43 @@ final class ProfilePinsController: ObservableObject {
     snapshot.articles = rows
   }
 
+  /// One slow relay must not hold back the pins another already sent. The
+  /// store keeps only the newest list, so each one shown is newer than the
+  /// last. The complete read still decides which list stays.
+  private func showArrivingLists(
+    author: String, askedRelays: @escaping @MainActor () -> [URL], ticket: Int
+  ) async {
+    var lookup: Task<Void, Never>?
+    defer { lookup?.cancel() }
+    do {
+      let lists = store.observe(StoreFilter(authors: [author], kinds: [ProfilePins.kind], limit: 1))
+      for try await _ in lists {
+        guard request == ticket, !Task.isCancelled else { return }
+        let list = try await readStored(author: author)
+        guard request == ticket, !Task.isCancelled else { return }
+        guard list.references != snapshot.references else { continue }
+        lookup?.cancel()
+        snapshot = list
+        editions.merge(list.events.editions) { _, new in new }
+        let missing = missingIDs(in: list)
+        let relays = askedRelays()
+        guard !missing.isEmpty, !relays.isEmpty else { continue }
+        lookup = Task {
+          for start in stride(from: 0, to: missing.count, by: 100) where !Task.isCancelled {
+            await resolveBatch(
+              Array(missing[start...].prefix(100)), ids: list.ids, relays: relays, ticket: ticket)
+          }
+          // The answer can end before the store reports its last events.
+          await RelayEventIngester.shared.flushNow()
+          guard !Task.isCancelled else { return }
+          try? await publishEvents(ids: list.ids, ticket: ticket)
+        }
+      }
+    } catch {
+      // The complete read that follows shows the list.
+    }
+  }
+
   /// The list, its posts and its articles as the store has them now.
   private func readStored(author: String) async throws -> ProfilePins {
     var pins = try await ProfilePins.read(author: author, store: store)
@@ -305,9 +342,11 @@ final class ProfilePinsController: ObservableObject {
   /// `readsRelayHints` lets the relays named by the pins' own tags be asked.
   /// An approval for this profile's relays does not cover them. `readList`
   /// returns once the newest list any permitted relay has is stored
-  /// (`ProfileHeadLoader`).
+  /// (`ProfileHeadLoader`). Until then a list that replaces the stored one is
+  /// shown as it arrives, and `askedRelays` are asked for its posts.
   func load(
     _ scope: ProfileSectionScope, readsRelayHints: Bool = false,
+    askedRelays: @escaping @MainActor () -> [URL] = { [] },
     readList: (ProfileSectionScope) async -> ProfileHeadLoader.Coverage
   ) async {
     request += 1
@@ -327,7 +366,14 @@ final class ProfilePinsController: ObservableObject {
       snapshot = cached
       editions.merge(cached.events.editions) { _, new in new }
       guard scope.canUseNetwork else { return }
-      let coverage = await readList(scope)
+      let arriving = Task { await showArrivingLists(author: author, askedRelays: askedRelays, ticket: ticket) }
+      let coverage = await withTaskCancellationHandler {
+        await readList(scope)
+      } onCancel: {
+        arriving.cancel()
+      }
+      arriving.cancel()
+      await arriving.value
       let source = Source(runID: coverage.runID, readsRelayHints: readsRelayHints)
       let relays = coverage.relays
       guard current(), !relays.isEmpty, settledSource != source else { return }

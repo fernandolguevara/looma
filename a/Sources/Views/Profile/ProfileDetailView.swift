@@ -1377,7 +1377,9 @@ struct ProfileDetailView: View {
   }
 
   private func loadPins(_ task: PinTask) async {
-    await pins.load(task.scope, readsRelayHints: task.readsRelayHints) { scope in
+    await pins.load(
+      task.scope, readsRelayHints: task.readsRelayHints, askedRelays: { profileHead.askedRelays }
+    ) { scope in
       await profileHead.load(
         scope, source: nostrData.profileHeadSource(publicKey: publicKey), relayPlan: sectionRelays)
     }
@@ -2152,11 +2154,41 @@ final class ProfilePinSelection {
   }
 }
 
+/// What the pin pager measures. Only its height modifier reads the progress,
+/// so a swipe does not rebuild the cards.
+@Observable
+final class ProfilePinHeights {
+  var measured: [String: CGFloat] = [:]
+  /// The pager's position in pages: 0.5 is halfway from the first to the second.
+  var progress: CGFloat = 0
+
+  /// The height between the two pages on screen, in step with the finger.
+  func height(ids: [String], index: Int) -> CGFloat? {
+    guard let current = measured[ids[index]] else { return nil }
+    let position = min(max(progress, 0), CGFloat(ids.count - 1))
+    let leading = Int(position.rounded(.down))
+    let trailing = min(leading + 1, ids.count - 1)
+    let from = measured[ids[leading]] ?? current
+    let to = measured[ids[trailing]] ?? current
+    return from + (to - from) * (position - CGFloat(leading))
+  }
+}
+
+private struct ProfilePinPagerHeight: ViewModifier {
+  let heights: ProfilePinHeights
+  let ids: [String]
+  let index: Int
+
+  func body(content: Content) -> some View {
+    content.frame(height: heights.height(ids: ids, index: index), alignment: .top)
+  }
+}
+
 struct ProfilePinCarousel<Page: Identifiable, Content: View>: View where Page.ID == String {
   let pages: [Page]
   @Bindable var selection: ProfilePinSelection
   @ViewBuilder let content: (Page) -> Content
-  @State private var heights: [String: CGFloat] = [:]
+  @State private var heights = ProfilePinHeights()
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   var body: some View {
@@ -2181,7 +2213,7 @@ struct ProfilePinCarousel<Page: Identifiable, Content: View>: View where Page.ID
                 .containerRelativeFrame(.horizontal)
                 .fixedSize(horizontal: false, vertical: true)
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-                  heights[page.id] = height
+                  heights.measured[page.id] = height
                 }
                 .accessibilityHidden(page.id != ids[index])
             }
@@ -2191,15 +2223,22 @@ struct ProfilePinCarousel<Page: Identifiable, Content: View>: View where Page.ID
         .scrollIndicators(.hidden)
         .scrollTargetBehavior(.paging)
         .scrollPosition(id: $selection.id, anchor: .center)
-        .onChange(of: ids) { _, updated in
-          if let id = selection.id, !updated.contains(id) { selection.id = updated.first }
+        .onScrollGeometryChange(for: CGFloat.self) {
+          $0.containerSize.width > 0 ? $0.contentOffset.x / $0.containerSize.width : 0
+        } action: { _, progress in
+          heights.progress = progress
         }
         // A horizontal lazy stack sizes itself from its first child. Use the
-        // visible card's intrinsic height as media loads or text expands.
-        .frame(height: heights[ids[index]], alignment: .top)
+        // visible cards' intrinsic heights as media loads or text expands.
+        .modifier(ProfilePinPagerHeight(heights: heights, ids: ids, index: index))
       } else if let only = pages.first {
         content(only)
       }
+    }
+    // Pins can arrive one by one. Naming the page on screen keeps it there
+    // when another is added before it.
+    .onChange(of: ids, initial: true) { _, updated in
+      if selection.id.map(updated.contains) != true { selection.id = updated.first }
     }
   }
 

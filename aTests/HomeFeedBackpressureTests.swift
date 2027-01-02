@@ -683,6 +683,46 @@ final class HomeFeedBackpressureTests: XCTestCase {
   }
 
   @MainActor
+  func testProfilePinsShowEachArrivingListBeforeTheSlowestRelayFinishes() async throws {
+    let store = try makeStore()
+    let key = String(repeating: "1", count: 64)
+    let now = Date()
+    let first = try storedNote(by: key, content: "First", at: now)
+    let second = try storedNote(by: key, content: "Second", at: now)
+    func list(_ note: Event, secondsAgo: TimeInterval) throws -> Event {
+      try NostrEventFactory.signedEvent(privateKeyHex: key, kind: .custom(10001),
+        tags: [EventTag(id: "e", otherInformation: note.id)], content: "",
+        createdAt: Timestamp(date: now.addingTimeInterval(-secondsAgo)))
+    }
+    let old = try list(first, secondsAgo: 60)
+    let latest = try list(second, secondsAgo: 0)
+    let relay = URL(string: "wss://configured.example")!
+    let scope = ProfileSectionScope(author: first.publicKey, activeRelays: [relay],
+      allowsExternalRelayReads: false, canUseNetwork: true, dataEpoch: 0, viewer: nil)
+    let controller = ProfilePinsController(store: store) { filter, relays in
+      XCTAssertEqual(relays, [relay])
+      _ = try? await store.insert([first, second].filter { filter.contains($0.id) })
+      return Self.pinAnswer()
+    }
+    func waitForPins(_ expected: [String]) async {
+      for _ in 0..<400 where controller.items.map(\.eventId) != expected {
+        try? await Task.sleep(for: .milliseconds(5))
+      }
+      XCTAssertEqual(controller.items.map(\.eventId), expected)
+    }
+    await controller.load(scope, askedRelays: { [relay] }) { _ in
+      _ = try? await store.insert([old])
+      await waitForPins([first.id])
+      _ = try? await store.insert([latest])
+      await waitForPins([second.id])
+      // A slow relay that only has the old list changes nothing.
+      _ = try? await store.insert([old])
+      return Self.listRead(from: [relay])
+    }
+    XCTAssertEqual(controller.items.map(\.eventId), [second.id])
+  }
+
+  @MainActor
   func testProfileHeadReadsDetailsAndPinListInOneRequestPerRelayAndReusesIt() async throws {
     let key = String(repeating: "1", count: 64)
     func details(_ name: String, by key: String, at timestamp: Int) throws -> Event {
@@ -725,6 +765,7 @@ final class HomeFeedBackpressureTests: XCTestCase {
     XCTAssertEqual(first, opened)
     XCTAssertEqual(first.relays, [trusted, external])
     XCTAssertTrue(first.answered)
+    XCTAssertEqual(head.askedRelays, [trusted, external])
     XCTAssertEqual(Set(asked), [trusted, external])
     XCTAssertEqual(asked.count, 2)
     XCTAssertEqual(saved, [profile.id], "Only the profile's own details are saved")
@@ -4051,6 +4092,49 @@ final class FeedCollectionScrollingTests: XCTestCase {
     selection.move(by: 1, in: ids)
     selection.move(by: 1, in: ids)
     XCTAssertEqual(selection.id, "photo")
+  }
+
+  func testProfilePinPagerHeightFollowsTheSwipe() {
+    let heights = ProfilePinHeights()
+    let ids = ["short", "tall", "unmeasured"]
+    XCTAssertNil(heights.height(ids: ids, index: 0))
+    heights.measured = ["short": 100, "tall": 300]
+    let steps: [(progress: CGFloat, height: CGFloat)] = [
+      (-0.2, 100), (0, 100), (0.25, 150), (0.5, 200), (1, 300), (1.5, 300),
+    ]
+    for step in steps {
+      heights.progress = step.progress
+      XCTAssertEqual(
+        heights.height(ids: ids, index: step.progress < 0.5 ? 0 : 1) ?? 0, step.height, accuracy: 0.01)
+    }
+  }
+
+  func testProfilePinCarouselKeepsThePageOnScreenWhenPinsArriveBeforeIt() async throws {
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+    let window = UIWindow(windowScene: scene)
+    let selection = ProfilePinSelection()
+    let pages = Self.rows("pin", count: 3)
+    func carousel(_ rows: [Row]) -> some View {
+      ProfilePinCarousel(pages: rows, selection: selection) { Color.blue.frame(height: $0.height) }
+        .frame(width: 300)
+    }
+    let host = UIHostingController(rootView: carousel([pages[1]]))
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer { window.isHidden = true }
+    try await settle()
+    XCTAssertEqual(selection.id, pages[1].id)
+    host.rootView = carousel(pages)
+    try await settle()
+    let pager = try XCTUnwrap(host.view.firstFeedSubview(ofType: UIScrollView.self))
+    XCTAssertEqual(selection.id, pages[1].id)
+    XCTAssertEqual(pager.contentOffset.x, 300, accuracy: 1)
+    XCTAssertEqual(pager.bounds.height, pages[1].height, accuracy: 1)
+
+    // Halfway to the next page the height is halfway too, with no jump.
+    pager.contentOffset.x = 450
+    try await settle()
+    XCTAssertEqual(pager.bounds.height, (pages[1].height + pages[2].height) / 2, accuracy: 1)
   }
 
   func testProfilePinCarouselPagesAtFullWidthAndFitsEachPost() async throws {

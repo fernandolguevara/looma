@@ -40,6 +40,8 @@ final class ProfileHeadLoader: ObservableObject {
     var finished: (coverage: Coverage, date: Date)?
   }
 
+  /// The relays the current run asks, as far as they are known.
+  private(set) var askedRelays: [URL] = []
   private var run: Run?
   private var lastRunID = 0
   private let now: () -> Date
@@ -66,8 +68,11 @@ final class ProfileHeadLoader: ObservableObject {
     run?.task.cancel()
     lastRunID += 1
     let id = lastRunID
+    askedRelays = PublishedRelayListPolicy.uniqueURLs(scope.activeRelays)
     let task = Task { [weak self] in
-      let coverage = await Self.read(id: id, scope: scope, source: source, relayPlan: relayPlan)
+      let coverage = await Self.read(id: id, scope: scope, source: source, relayPlan: relayPlan) { relays in
+        if let self, self.run?.id == id { self.askedRelays = relays }
+      }
       // A run that was cut short proves nothing about the newest list.
       let result = Task.isCancelled ? Coverage(runID: id) : coverage
       if let self, self.run?.id == id { self.run?.finished = (result, self.now()) }
@@ -92,7 +97,7 @@ final class ProfileHeadLoader: ObservableObject {
   // Configured relays can answer while NIP-65 discovery is still running.
   private static func read(
     id: Int, scope: ProfileSectionScope, source: Source,
-    relayPlan: (ProfileSectionScope) async -> [URL]
+    relayPlan: (ProfileSectionScope) async -> [URL], onPlan: @escaping ([URL]) -> Void
   ) async -> Coverage {
     await source.showStored()
     let author = scope.author.lowercased()
@@ -120,6 +125,7 @@ final class ProfileHeadLoader: ObservableObject {
         let plan = RelayReadPlan.classify(
           trustedRelayURLs: coverage.relays, candidateRelayURLs: await relayPlan(scope))
         coverage.relays = plan.allRelayURLs
+        onPlan(coverage.relays)
         for relay in plan.externalRelayURLs {
           group.addTask { @MainActor in
             await gate.acquire()
