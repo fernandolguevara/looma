@@ -1919,7 +1919,7 @@ struct VoiceMessageEmbed: View {
   }
 
   #Preview("Unsupported event") {
-    UnsupportedEventCard(kind: 34236, action: "Copy ID")
+    UnsupportedEventCard(kind: 99999, action: "Copy ID")
       .embedCard()
       .padding()
   }

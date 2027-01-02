@@ -1,5 +1,6 @@
 // a
 
+import PhotosUI
 import SwiftData
 import SwiftUI
 
@@ -12,14 +13,22 @@ struct WelcomeView: View {
   let onFinish: () -> Void
 
   @Environment(\.dismiss) private var dismiss
+  @Environment(\.modelContext) private var modelContext
   @EnvironmentObject private var keyManager: KeyManager
   @EnvironmentObject private var nostrData: NostrData
+  @EnvironmentObject private var contentSafety: ContentSafetyStore
   @Query private var userProfiles: [RUserProfile]
   @State private var path: [WelcomeRoute] = []
   @State private var customRelay = ""
   @State private var selectedInterests = Set<String>()
   @State private var relayErrorMessage: String?
   @State private var identityMode: KeyCreationMode = .generate
+  @State private var displayName = ""
+  @State private var avatarPickerItem: PhotosPickerItem?
+  @State private var avatarAttachment: ComposerAttachment?
+  @State private var avatarPreview: UIImage?
+  @State private var isImportingAvatar = false
+  @State private var showsKeyDetails = false
   @State private var importKey = ""
   @State private var showsImportedKey = false
   @State private var identityErrorMessage: String?
@@ -33,10 +42,18 @@ struct WelcomeView: View {
   @State private var isDiscoveringIdentity = false
   @State private var isLoadingOfficialRecommendations = true
   @State private var isConfirmingRelays = false
+  @State private var relayConfirmStatus: String?
   @State private var foundPublishedRelayList = false
   @State private var discoveredRelayInterests: [String]
+  @State private var followCandidates: [FollowSuggestionItem] = []
+  @State private var selectedFollowPublicKeys = Set<String>()
+  @State private var didSeedFollowSelection = false
+  @State private var isPublishingFollows = false
+  @State private var followErrorMessage: String?
+  @State private var didScheduleProfilePublish = false
   @FocusState private var customRelayFieldIsFocused: Bool
   @FocusState private var importFieldIsFocused: Bool
+  @FocusState private var displayNameFieldIsFocused: Bool
 
   init(
     mode: WelcomeFlowMode,
@@ -127,8 +144,18 @@ struct WelcomeView: View {
     .onChange(of: relayInterestSuggestions) { _, suggestions in
       mergeRelayInterestSuggestions(suggestions)
     }
+    .onChange(of: avatarPickerItem) { _, item in
+      guard let item else { return }
+      Task { await importAvatar(item) }
+    }
+    .sheet(isPresented: $showsKeyDetails) {
+      keyDetailsSheet
+        .presentationDetents([.medium])
+        .presentationDragIndicator(.visible)
+    }
     .task {
       await loadOfficialRecommendedRelays()
+      await loadFollowSuggestions()
       if mode == .relayOnly {
         confirmedIdentityKey = keyManager.normalizedKey(keyManager.selectedKey)
         discoverImportedIdentity()
@@ -234,15 +261,19 @@ struct WelcomeView: View {
     .safeAreaInset(edge: .bottom) {
       bottomAction(
         title: isConfirmingRelays
-          ? "Publishing Relays…"
+          ? (relayConfirmStatus ?? "Connecting to relays…")
           : (foundPublishedRelayList ? "Use These Relays" : "Continue"),
-        isEnabled: hasRelaySelection && !isConfirmingRelays
+        isEnabled: hasRelaySelection && !isConfirmingRelays,
+        showsMulticolorShadow: true,
+        isShimmering: isConfirmingRelays
       ) {
         confirmSelectedRelays()
       }
       .padding(.horizontal)
       .padding(.vertical, 10)
-      .background(.bar)
+      .background {
+        WelcomeSheetSurface(showsTopGlow: false)
+      }
     }
     .onChange(of: customRelay) { _, _ in
       relayErrorMessage = nil
@@ -250,6 +281,8 @@ struct WelcomeView: View {
     .onChange(of: showsRelayOptions) { _, isExpanded in
       if !isExpanded {
         customRelayFieldIsFocused = false
+      } else {
+        RelayMetadataStore.shared.loadIfNeeded(addresses: displayedRelayCandidates.map(\.address))
       }
     }
   }
@@ -257,20 +290,15 @@ struct WelcomeView: View {
   @ViewBuilder
   private var relaySummaryRow: some View {
     if isLoadingOfficialRecommendations && !foundPublishedRelayList && relayCandidates.isEmpty {
-      HStack(spacing: 12) {
-        ProgressView()
-          .controlSize(.small)
-          .frame(width: 24)
-
-        VStack(alignment: .leading, spacing: 2) {
-          Text("Preparing Recommended Relays…")
-            .font(.body.weight(.semibold))
-            .foregroundStyle(.primary)
-          Text("Choosing default relays so you can get started right away.")
-            .font(.subheadline)
-            .foregroundStyle(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
-        }
+      VStack(alignment: .leading, spacing: 2) {
+        Text("Preparing recommended relays…")
+          .font(.body.weight(.semibold))
+          .foregroundStyle(.primary)
+          .skeletonShimmer()
+        Text("Choosing default relays so you can get started right away.")
+          .font(.subheadline)
+          .foregroundStyle(.secondary)
+          .fixedSize(horizontal: false, vertical: true)
       }
       .padding(.vertical, 4)
     } else {
@@ -350,21 +378,37 @@ struct WelcomeView: View {
   }
 
   private func relayRow(_ relay: WelcomeRelayCandidate) -> some View {
-    HStack(spacing: 12) {
-      Image(systemName: "antenna.radiowaves.left.and.right")
-        .foregroundStyle(.secondary)
-        .frame(width: 24)
+    let metadata = RelayMetadataStore.shared.snapshot(for: relay.address)
+    let displayName = metadata?.document?.trimmedName ?? relayDisplayName(relay.address)
+
+    return HStack(spacing: 12) {
+      RelayIconView(iconURL: metadata?.document?.iconURL, size: 32)
 
       VStack(alignment: .leading, spacing: 2) {
-        Text(relayDisplayName(relay.address))
+        Text(displayName)
           .foregroundStyle(.primary)
+          .lineLimit(1)
         Text(relay.address)
           .font(.caption)
           .foregroundStyle(.secondary)
           .lineLimit(1)
-        Text(foundPublishedRelayList ? relay.nip65RoleLabel : relay.purposeLabel)
-          .font(.caption2)
-          .foregroundStyle(.secondary)
+        HStack(spacing: 5) {
+          Text(foundPublishedRelayList ? relay.nip65RoleLabel : relay.purposeLabel)
+          if let ms = metadata?.latencyMilliseconds {
+            Text("·")
+            Circle()
+              .fill(ms < 800 ? Color.green : Color.orange)
+              .frame(width: 6, height: 6)
+            Text("\(ms) ms")
+              .monospacedDigit()
+          } else if RelayMetadataStore.shared.isLoading(relay.address) {
+            Text("·")
+            Text("Pinging…")
+              .skeletonShimmer()
+          }
+        }
+        .font(.caption2)
+        .foregroundStyle(.secondary)
       }
     }
   }
@@ -374,9 +418,9 @@ struct WelcomeView: View {
       Section {
         interestPills(WelcomeInterest.defaultTags)
       } header: {
-        Text("Suggested")
+        Text("Topics")
       } footer: {
-        Text("Choose a few topics to create your first My Verse watcher.")
+        Text("Choose a few topics to shape your feed.")
       }
 
       if !normalizedRelayInterests.isEmpty {
@@ -388,27 +432,104 @@ struct WelcomeView: View {
           Text("These topics come from recent posts received while you set up the app.")
         }
       }
-    }
-    .navigationTitle("Interests")
-    .navigationBarTitleDisplayMode(.inline)
-    .safeAreaInset(edge: .bottom) {
-      VStack(spacing: 6) {
-        bottomAction(title: "Continue", isEnabled: !selectedInterests.isEmpty) {
-          saveInterestsAndContinue()
-        }
 
+      if keyManager.selectedPrivateKeyHex != nil, !followCandidates.isEmpty {
+        Section {
+          ForEach(followCandidates) { account in
+            let isSelected = selectedFollowPublicKeys.contains(account.publicKey)
+            Button {
+              toggleFollowSelection(account.publicKey)
+            } label: {
+              HStack(spacing: 12) {
+                AvatarView(
+                  publicKey: account.publicKey,
+                  url: account.pictureURL,
+                  size: 40
+                )
+
+                VStack(alignment: .leading, spacing: 2) {
+                  Text(account.displayName)
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+
+                  if let subtitle = account.subtitle {
+                    Text(subtitle)
+                      .font(.caption)
+                      .foregroundStyle(.secondary)
+                      .lineLimit(1)
+                  }
+                }
+
+                Spacer(minLength: 8)
+
+                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                  .font(.title3)
+                  .foregroundStyle(isSelected ? Color.primary : Color(.tertiaryLabel))
+              }
+              .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(isSelected ? .isSelected : [])
+          }
+        } header: {
+          HStack {
+            Text("Suggested People")
+            Spacer()
+            Button(allFollowSuggestionsSelected ? "Unselect all" : "Select all") {
+              toggleAllFollowSuggestions()
+            }
+            .font(.subheadline.weight(.semibold))
+            .textCase(nil)
+            .foregroundStyle(.primary)
+          }
+        } footer: {
+          if let followErrorMessage {
+            Text(followErrorMessage)
+              .foregroundStyle(.secondary)
+          }
+        }
+      }
+    }
+    .disabled(isPublishingFollows)
+    .navigationTitle("Personalize")
+    .navigationBarTitleDisplayMode(.inline)
+    .toolbar {
+      ToolbarItem(placement: .topBarTrailing) {
         Button("Skip") {
           selectedInterests.removeAll()
+          selectedFollowPublicKeys.removeAll()
           onInterestsChange([])
           finishWelcome()
         }
-        .buttonStyle(.plain)
         .foregroundStyle(.secondary)
-        .frame(minHeight: 36)
+        .disabled(isPublishingFollows)
+      }
+    }
+    .safeAreaInset(edge: .bottom) {
+      VStack(spacing: 8) {
+        if followErrorMessage != nil, !isPublishingFollows {
+          Button("Continue Without Following", action: finishWelcome)
+            .buttonStyle(.inlineAction)
+        }
+        bottomAction(
+          title: isPublishingFollows ? "Updating follows…" : personalizeActionTitle,
+          isEnabled: !isPublishingFollows,
+          showsMulticolorShadow: true,
+          isShimmering: isPublishingFollows
+        ) {
+          followSelectedPeopleAndFinish()
+        }
       }
       .padding(.horizontal)
-      .padding(.top, 10)
-      .background(.bar)
+      .padding(.vertical, 10)
+      .background {
+        WelcomeSheetSurface(showsTopGlow: false)
+      }
+    }
+    .sensoryFeedback(.selection, trigger: selectedFollowPublicKeys)
+    .task(id: keyManager.selectedPublicKeyHex) {
+      await loadFollowSuggestions()
     }
   }
 
@@ -426,11 +547,14 @@ struct WelcomeView: View {
   }
 
   private func interestPills(_ tags: [String]) -> some View {
-    WrappingHStack(horizontalSpacing: 8, verticalSpacing: 8) {
-      ForEach(tags, id: \.self) { tag in
-        interestPill(tag)
+    GlassEffectContainer(spacing: 8) {
+      WrappingHStack(horizontalSpacing: 8, verticalSpacing: 8) {
+        ForEach(tags, id: \.self) { tag in
+          interestPill(tag)
+        }
       }
     }
+    .animation(.snappy(duration: 0.22), value: selectedInterests)
     .frame(maxWidth: .infinity, alignment: .leading)
     .padding(.vertical, 4)
   }
@@ -443,25 +567,23 @@ struct WelcomeView: View {
     } label: {
       HStack(spacing: 5) {
         Text("#\(tag)")
-          .font(.subheadline.weight(.medium))
+          .font(.subheadline.weight(.semibold))
 
         if isSelected {
           Image(systemName: "checkmark")
-            .font(.caption.weight(.semibold))
+            .font(.caption.weight(.bold))
         }
       }
-      .foregroundStyle(isSelected ? Color.white : Color.primary)
-      .padding(.horizontal, 12)
+      .foregroundStyle(isSelected ? Color(.systemBackground) : .primary)
+      .fixedSize()
+      .padding(.horizontal, 14)
+      .padding(.vertical, 6)
       .frame(minHeight: 36)
-      .background(isSelected ? Color.accentColor : Color.secondary.opacity(0.12))
-      .clipShape(Capsule())
-      .overlay {
-        Capsule()
-          .strokeBorder(
-            isSelected ? Color.clear : Color.secondary.opacity(0.22),
-            lineWidth: 0.5
-          )
-      }
+      .glassEffect(
+        isSelected ? .regular.tint(.primary).interactive() : .regular.interactive(),
+        in: .capsule
+      )
+      .contentShape(Capsule())
     }
     .buttonStyle(.plain)
     .accessibilityAddTraits(isSelected ? .isSelected : [])
@@ -470,80 +592,148 @@ struct WelcomeView: View {
   /// One stage for both modes: the avatar keeps its place in the view tree
   /// when the mode changes, so its 3D scene is not torn down and rebuilt.
   private var pendingIdentityView: some View {
-    VStack(spacing: 16) {
-      pendingIdentityAvatar
-        .frame(width: 84, height: 84)
-
-      if identityMode == .generate {
-        HStack(spacing: 8) {
-          Text(generatedPublicKey.accordionString(index: 12))
-            .font(.system(size: 18, weight: .semibold, design: .monospaced))
-            .foregroundStyle(.primary)
-            .lineLimit(1)
-            .minimumScaleFactor(0.7)
-
-          Button {
-            rotatePendingKey()
-          } label: {
-            Image(systemName: "arrow.clockwise")
-              .font(.body.weight(.semibold))
-              .foregroundStyle(.primary)
-          }
-          .buttonStyle(.plain)
-          .accessibilityLabel("Generate Another Key")
-        }
-      } else {
-        HStack(spacing: 8) {
-          Group {
-            if showsImportedKey {
-              TextField("npub1... or nsec1...", text: $importKey)
-            } else {
-              SecureField("npub1... or nsec1...", text: $importKey)
+    ScrollView {
+      VStack(spacing: 18) {
+        ZStack(alignment: .bottomTrailing) {
+          pendingIdentityAvatar
+            .frame(width: 60, height: 60)
+            .contentShape(Circle())
+            .onTapGesture {
+              guard identityMode == .generate else { return }
+              if let previous = avatarAttachment {
+                ComposerAttachmentFileStore.remove(previous.sourceURL)
+                avatarAttachment = nil
+                avatarPreview = nil
+              }
+              rotatePendingKey()
             }
-          }
-          .textInputAutocapitalization(.never)
-          .autocorrectionDisabled()
-          .focused($importFieldIsFocused)
+            .accessibilityAddTraits(identityMode == .generate ? .isButton : [])
+            .accessibilityLabel(identityMode == .generate ? "Generate Another Identity" : "Identity Avatar")
 
-          if !importKey.isEmpty {
-            Button {
-              importKey = ""
-            } label: {
-              Image(systemName: "xmark.circle.fill")
-                .foregroundStyle(.secondary)
+          if identityMode == .generate {
+            PhotosPicker(selection: $avatarPickerItem, matching: .images) {
+              Image(systemName: isImportingAvatar ? "ellipsis" : "camera.fill")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(Color(.systemBackground))
+                .frame(width: 22, height: 22)
+                .background(Color(.label), in: Circle())
+                .overlay {
+                  Circle()
+                    .strokeBorder(Color(.systemBackground), lineWidth: 1.5)
+                }
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Clear Key")
+            .accessibilityLabel("Choose Profile Photo")
           }
-
-          Button {
-            showsImportedKey.toggle()
-          } label: {
-            Image(systemName: showsImportedKey ? "eye.slash" : "eye")
-              .foregroundStyle(.primary)
-          }
-          .buttonStyle(.plain)
-          .accessibilityLabel(showsImportedKey ? "Hide Key" : "Show Key")
         }
-        .padding(.horizontal, 12)
-        .frame(minHeight: 50)
-        .background(
-          Color(.secondarySystemBackground),
-          in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-        )
+        .sensoryFeedback(.selection, trigger: generatedPublicKey)
 
-        Text("Use an nsec private key to interact. An npub public key creates a read-only identity.")
-          .font(.footnote)
+        VStack(spacing: 6) {
+          Text(identityMode == .generate ? "Create your profile" : "Sign in with your key")
+            .font(.title3.weight(.bold))
+            .foregroundStyle(.primary)
+
+          Text(
+            identityMode == .generate
+              ? "Add a name and photo, or jump straight in."
+              : "Paste your nsec to post, or npub to browse read-only."
+          )
+          .font(.subheadline)
           .foregroundStyle(.secondary)
           .multilineTextAlignment(.center)
-          .fixedSize(horizontal: false, vertical: true)
-      }
+        }
 
-      Spacer(minLength: 0)
+        if identityMode == .generate {
+          VStack(spacing: 12) {
+            HStack(spacing: 8) {
+              TextField("Display name (optional)", text: $displayName)
+                .textInputAutocapitalization(.words)
+                .submitLabel(.done)
+                .focused($displayNameFieldIsFocused)
+
+              if !displayName.isEmpty {
+                Button {
+                  displayName = ""
+                } label: {
+                  Image(systemName: "xmark.circle.fill")
+                    .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Clear Name")
+              }
+            }
+            .padding(.horizontal, 14)
+            .frame(minHeight: 48)
+            .background(
+              Color(.secondarySystemBackground),
+              in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+            )
+
+            Button {
+              showsKeyDetails = true
+            } label: {
+              HStack(spacing: 6) {
+                Image(systemName: "key")
+                  .font(.caption.weight(.semibold))
+                Text("Public ID · What is this?")
+                  .font(.footnote.weight(.medium))
+              }
+              .foregroundStyle(.secondary)
+              .padding(.horizontal, 12)
+              .padding(.vertical, 6)
+              .background(
+                Color(.secondarySystemFill).opacity(0.6),
+                in: Capsule()
+              )
+            }
+            .buttonStyle(.plain)
+          }
+        } else {
+          HStack(spacing: 8) {
+            Group {
+              if showsImportedKey {
+                TextField("npub1... or nsec1...", text: $importKey)
+              } else {
+                SecureField("npub1... or nsec1...", text: $importKey)
+              }
+            }
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .focused($importFieldIsFocused)
+
+            if !importKey.isEmpty {
+              Button {
+                importKey = ""
+              } label: {
+                Image(systemName: "xmark.circle.fill")
+                  .foregroundStyle(.secondary)
+              }
+              .buttonStyle(.plain)
+              .accessibilityLabel("Clear Key")
+            }
+
+            Button {
+              showsImportedKey.toggle()
+            } label: {
+              Image(systemName: showsImportedKey ? "eye.slash" : "eye")
+                .foregroundStyle(.primary)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(showsImportedKey ? "Hide Key" : "Show Key")
+          }
+          .padding(.horizontal, 14)
+          .frame(minHeight: 48)
+          .background(
+            Color(.secondarySystemBackground),
+            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+          )
+        }
+      }
+      .padding(.top, 20)
+      .padding(.horizontal)
+      .padding(.bottom, 16)
     }
-    .padding(.top, 36)
-    .padding(.horizontal)
-    .frame(maxWidth: .infinity, maxHeight: .infinity)
+    .scrollDismissesKeyboard(.interactively)
     .navigationTitle("Identity")
     .navigationBarTitleDisplayMode(.inline)
     .toolbar {
@@ -563,18 +753,17 @@ struct WelcomeView: View {
       }
     }
     .safeAreaInset(edge: .bottom) {
-      VStack(spacing: 12) {
+      VStack(spacing: 10) {
         if identityMode == .generate {
           Button {
             identityMode = .importExisting
           } label: {
             Text("Use Existing Key")
-              .font(.body.weight(.semibold))
-              .underline()
+              .font(.subheadline.weight(.semibold))
+              .foregroundStyle(.primary)
+              .frame(maxWidth: .infinity, minHeight: 40)
           }
           .buttonStyle(.plain)
-          .foregroundStyle(.primary)
-          .frame(minHeight: 44)
         }
 
         if let identityErrorMessage {
@@ -607,18 +796,64 @@ struct WelcomeView: View {
     .onChange(of: identityMode) { _, mode in
       identityErrorMessage = nil
       importFieldIsFocused = mode == .importExisting
+      if mode == .importExisting {
+        displayNameFieldIsFocused = false
+      }
     }
     .onChange(of: importKey) { _, _ in
       identityErrorMessage = nil
     }
   }
 
+  private var keyDetailsSheet: some View {
+    NavigationStack {
+      List {
+        Section {
+          VStack(alignment: .leading, spacing: 4) {
+            Text("Your Public ID")
+              .font(.subheadline.weight(.semibold))
+            Text(generatedPublicKey)
+              .font(.system(.caption, design: .monospaced))
+              .foregroundStyle(.secondary)
+              .textSelection(.enabled)
+          }
+          .padding(.vertical, 4)
+
+          Button {
+            UIPasteboard.general.string = generatedPublicKey
+          } label: {
+            Label("Copy Public ID", systemImage: "doc.on.doc")
+          }
+
+          Button {
+            rotatePendingKey()
+          } label: {
+            Label("Generate Another Identity", systemImage: "arrow.clockwise")
+          }
+        } footer: {
+          Text(
+            "Your Nostr identity is a cryptographic key pair stored in your device's Keychain. Your public ID (npub) lets people find you; your private key stays on your device and signs your posts."
+          )
+        }
+      }
+      .navigationTitle("Your Nostr Key")
+      .navigationBarTitleDisplayMode(.inline)
+      .toolbar {
+        ToolbarItem(placement: .topBarTrailing) {
+          Button("Done") {
+            showsKeyDetails = false
+          }
+          .fontWeight(.semibold)
+        }
+      }
+    }
+  }
+
   private var discoveringIdentityView: some View {
-    VStack(spacing: 18) {
-      ProgressView()
-        .controlSize(.large)
-      Text("Restoring Identity")
+    VStack(spacing: 12) {
+      Text("Restoring identity…")
         .font(.title3.weight(.semibold))
+        .skeletonShimmer()
       Text("Looking up this identity's profile and published relay list.")
         .font(.subheadline)
         .foregroundStyle(.secondary)
@@ -644,10 +879,16 @@ struct WelcomeView: View {
   /// switching modes only updates it.
   @ViewBuilder
   private var pendingIdentityAvatar: some View {
-    if identityMode == .importExisting,
+    if identityMode == .generate, let avatarPreview {
+      Image(uiImage: avatarPreview)
+        .resizable()
+        .scaledToFill()
+        .frame(width: 60, height: 60)
+        .clipShape(Circle())
+    } else if identityMode == .importExisting,
        let publicKey = selectedIdentityPublicKeyHex,
        let url = selectedIdentityProfile?.avatarUrl {
-      AvatarView(publicKey: publicKey, url: url, size: 84)
+      AvatarView(publicKey: publicKey, url: url, size: 60)
     } else {
       KeyIdentityAvatar3DView(
         identity: pending3DIdentity ?? "welcome-placeholder",
@@ -671,14 +912,19 @@ struct WelcomeView: View {
     title: String,
     isEnabled: Bool = true,
     showsMulticolorShadow: Bool = false,
+    isShimmering: Bool = false,
     action: @escaping () -> Void
   ) -> some View {
     Button(action: action) {
       Text(title)
         .frame(maxWidth: .infinity)
+        .skeletonShimmer(isActive: isShimmering)
     }
     .buttonStyle(
-      WelcomePrimaryButtonStyle(showsMulticolorShadow: showsMulticolorShadow)
+      WelcomePrimaryButtonStyle(
+        showsMulticolorShadow: showsMulticolorShadow,
+        isShimmering: isShimmering
+      )
     )
     .disabled(!isEnabled)
   }
@@ -742,15 +988,19 @@ struct WelcomeView: View {
 
     relayErrorMessage = nil
     isConfirmingRelays = true
+    relayConfirmStatus = foundPublishedRelayList ? "Connecting to your relays…" : "Saving relays…"
     Task { @MainActor in
       guard await onConfirmRelays(roles) else {
         relayErrorMessage = "Your relays were saved, but NIP-65 could not be published. Try again."
         isConfirmingRelays = false
+        relayConfirmStatus = nil
         return
       }
 
       isConfirmingRelays = false
+      relayConfirmStatus = nil
       didCompleteRelaySelection = true
+      publishProfileInBackgroundIfNeeded(to: activeURLs)
       if let publicKey = selectedIdentityPublicKeyHex?.lowercased() {
         await ProfileMetadataHydrator.shared.hydrate(
           publicKeys: [publicKey],
@@ -782,8 +1032,266 @@ struct WelcomeView: View {
     }
   }
 
-  private func saveInterestsAndContinue() {
-    finishWelcome()
+  private var allFollowSuggestionsSelected: Bool {
+    !followCandidates.isEmpty
+      && followCandidates.allSatisfy { selectedFollowPublicKeys.contains($0.publicKey) }
+  }
+
+  private var personalizeActionTitle: String {
+    let count = keyManager.selectedPrivateKeyHex == nil ? 0 : selectedFollowPublicKeys.count
+    if count == 0 { return "Start Exploring" }
+    if count == followCandidates.count, count > 1 { return "Follow all (\(count)) & Start" }
+    return "Follow (\(count)) & Start"
+  }
+
+  private func toggleFollowSelection(_ publicKey: String) {
+    if selectedFollowPublicKeys.contains(publicKey) {
+      selectedFollowPublicKeys.remove(publicKey)
+    } else {
+      selectedFollowPublicKeys.insert(publicKey)
+    }
+  }
+
+  private func toggleAllFollowSuggestions() {
+    if allFollowSuggestionsSelected {
+      selectedFollowPublicKeys.removeAll()
+    } else {
+      selectedFollowPublicKeys = Set(followCandidates.map(\.publicKey))
+    }
+  }
+
+  @MainActor
+  private func loadFollowSuggestions() async {
+    let activeKey = selectedIdentityPublicKeyHex?.lowercased()
+    var items: [FollowSuggestionItem] = []
+    var seen = Set<String>()
+
+    let profilesByKey = Dictionary(
+      uniqueKeysWithValues: userProfiles.map { ($0.publicKey.lowercased(), $0) }
+    )
+
+    for account in ProfileSearchController.recommendedAccounts {
+      let key = account.publicKey.lowercased()
+      guard key != activeKey, !contentSafety.isBlocked(key), seen.insert(key).inserted else { continue }
+      let stored = profilesByKey[key]
+      items.append(
+        FollowSuggestionItem(
+          publicKey: key,
+          displayName: stored?.name.isValidName() == true ? (stored?.name ?? account.fallbackName) : account.fallbackName,
+          subtitle: stored?.nip05.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            ?? stored?.about.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+          pictureURL: stored?.avatarUrl
+        )
+      )
+    }
+
+    let ranked = await ProfileSearchController.suggestedProfiles(
+      in: modelContext.container,
+      activePublicKey: activeKey
+    )
+    guard !Task.isCancelled, activeKey == selectedIdentityPublicKeyHex?.lowercased() else { return }
+    for result in ranked where items.count < 12 {
+      let key = result.publicKey.lowercased()
+      guard key != activeKey, !contentSafety.isBlocked(key), seen.insert(key).inserted else { continue }
+      let profile = result.profile
+      items.append(
+        FollowSuggestionItem(
+          publicKey: key,
+          displayName: profile?.name.isValidName() == true
+            ? (profile?.name ?? (bech32_pubkey(key) ?? key).accordionString(index: 10))
+            : (bech32_pubkey(key) ?? key).accordionString(index: 10),
+          subtitle: profile?.nip05.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            ?? profile?.about.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+          pictureURL: profile?.picture.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            .flatMap(URL.init(string:))
+        )
+      )
+    }
+
+    followCandidates = items
+    if !didSeedFollowSelection {
+      // Pre-select curated recommended accounts; leave extra discovered profiles unchecked.
+      let recommendedKeys = Set(
+        ProfileSearchController.recommendedAccounts.map { $0.publicKey.lowercased() }
+      )
+      selectedFollowPublicKeys = Set(
+        items.map(\.publicKey).filter { recommendedKeys.contains($0) }
+      )
+      didSeedFollowSelection = true
+    }
+
+    let keysToHydrate = items.map(\.publicKey)
+    guard !keysToHydrate.isEmpty else { return }
+    ProfileMetadataHydrator.shared.requestMissingProfiles(
+      publicKeys: keysToHydrate,
+      nostrData: nostrData,
+      allowsExternalRelayReads: !keyManager.requiresAuthenticationForExternalRelayReads
+    )
+  }
+
+  private func followSelectedPeopleAndFinish() {
+    guard !isPublishingFollows else { return }
+    followErrorMessage = nil
+    let targets = selectedFollowPublicKeys
+    guard !targets.isEmpty, keyManager.selectedPrivateKeyHex != nil else {
+      finishWelcome()
+      return
+    }
+    guard let ownerPublicKey = selectedIdentityPublicKeyHex?.lowercased(),
+      keyManager.selectedPublicKeyHex == ownerPublicKey
+    else {
+      followErrorMessage = "The selected account changed. Return to your account and try again."
+      return
+    }
+    let relayURLs = nostrData.storedRelays.activeRelayAddresses.compactMap(URL.init(string:))
+    guard !relayURLs.isEmpty else {
+      followErrorMessage = FollowListMutationError.noRelays.localizedDescription
+      return
+    }
+
+    isPublishingFollows = true
+    Task { @MainActor in
+      defer { isPublishingFollows = false }
+      guard let privateKeyHex = await keyManager.authorizedPrivateKey(for: .follow),
+        keyManager.selectedPublicKeyHex == ownerPublicKey,
+        privkey_to_pubkey(privkey: privateKeyHex) == ownerPublicKey
+      else {
+        followErrorMessage = "Couldn’t authorize these follows. Try again or continue without following."
+        return
+      }
+      var failures: [String: String] = [:]
+      await withTaskGroup(of: (String, String?).self) { group in
+        for target in targets where target != ownerPublicKey {
+          group.addTask {
+            do {
+              _ = try await NIP02FollowListCoordinator.shared.mutate(
+                ownerPublicKey: ownerPublicKey,
+                targetPublicKey: target,
+                shouldFollow: true,
+                privateKeyHex: privateKeyHex,
+                relayURLs: relayURLs,
+                acceptsIncompleteRead: false,
+                modelContainer: nostrData.modelContainer,
+                contentSafety: contentSafety
+              )
+              return (target, nil)
+            } catch {
+              return (target, error.localizedDescription)
+            }
+          }
+        }
+        for await (target, error) in group {
+          failures[target] = error
+        }
+      }
+      guard keyManager.selectedPublicKeyHex == ownerPublicKey else {
+        followErrorMessage = "The selected account changed. Return to your account and try again."
+        return
+      }
+      guard failures.isEmpty else {
+        selectedFollowPublicKeys = Set(failures.keys)
+        let messages = Set(failures.values)
+        followErrorMessage = messages.count == 1 ? messages.first : "Some follows couldn’t be saved. Try again."
+        return
+      }
+      finishWelcome()
+    }
+  }
+
+  @MainActor
+  private func importAvatar(_ item: PhotosPickerItem) async {
+    isImportingAvatar = true
+    defer {
+      isImportingAvatar = false
+      avatarPickerItem = nil
+    }
+
+    do {
+      guard let transferredFile = try await item.loadTransferable(type: ComposerTransferredFile.self)
+      else { return }
+      let suggestedType = item.supportedContentTypes.first { $0.conforms(to: .image) }
+      let result = try await Task.detached(priority: .userInitiated) {
+        let attachment = try ComposerAttachment(
+          sourceURL: transferredFile.url,
+          suggestedContentType: suggestedType
+        )
+        let preview = ProfileImageSlot.photo.previewPixelSize.flatMap {
+          ProfileImagePreview.decode(contentsOf: transferredFile.url, maximumPixelSize: $0)
+        }
+        return (attachment, preview)
+      }.value
+
+      guard result.0.kind == .image else {
+        ComposerAttachmentFileStore.remove(result.0.sourceURL)
+        return
+      }
+      if let previous = avatarAttachment {
+        ComposerAttachmentFileStore.remove(previous.sourceURL)
+      }
+      avatarAttachment = result.0
+      avatarPreview = result.1
+    } catch {
+      // Keep onboarding non-blocking if photo import fails.
+    }
+  }
+
+  private func publishProfileInBackgroundIfNeeded(to relayURLs: [URL]) {
+    guard !didScheduleProfilePublish, identityMode == .generate else { return }
+    let trimmedName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmedName.isEmpty || avatarAttachment != nil else { return }
+    guard !relayURLs.isEmpty else { return }
+
+    didScheduleProfilePublish = true
+    let attachment = avatarAttachment
+    let keyManager = keyManager
+    let contentSafety = contentSafety
+
+    Task { @MainActor in
+      guard let privateKeyHex = await keyManager.authorizedPrivateKey(for: .editProfile) else { return }
+
+      var pictureURLString = ""
+      if let attachment, let provider = FileCloudProviderStore.shared.selectedProvider,
+        MediaUploadPolicy.supports(.image, provider: provider)
+      {
+        if let prepared = try? await ComposerAttachmentProcessor.prepare(
+          attachment,
+          fullQuality: false,
+          maximumByteCount: ProfileImageSlot.photo.maximumByteCount,
+          optimizedImageLongEdge: ProfileImageSlot.photo.optimizedLongEdge
+        ) {
+          defer {
+            if let disposableURL = prepared.disposableURL {
+              ComposerAttachmentFileStore.remove(disposableURL)
+            }
+          }
+          if let uploaded = try? await FileCloudUploader.upload(
+            prepared.uploadFile,
+            using: provider,
+            privateKeyHex: privateKeyHex
+          ) {
+            pictureURLString = uploaded.url.absoluteString
+          }
+        }
+      }
+
+      guard !trimmedName.isEmpty || !pictureURLString.isEmpty else { return }
+      let draft = NIP01.profileMetadata(
+        name: trimmedName,
+        about: "",
+        picture: pictureURLString,
+        banner: "",
+        nip05: "",
+        lud06: "",
+        lud16: ""
+      )
+      guard let profileEvent = try? PostEventContent(privateKeyHex: privateKeyHex, draft: draft)
+      else { return }
+
+      await OwnedIdentityEventStore.shared.enqueue(profileEvent.event)
+      for relayURL in relayURLs {
+        profileEvent.sendToNostr(relayUrl: relayURL, contentSafety: contentSafety) { _ in }
+      }
+    }
   }
 
   private func rotatePendingKey() {
@@ -949,6 +1457,9 @@ struct WelcomeView: View {
       identityErrorMessage = "This key could not be saved."
       return
     }
+    publishProfileInBackgroundIfNeeded(
+      to: nostrData.storedRelays.activeRelayAddresses.compactMap(URL.init(string:))
+    )
     onFinish()
     dismiss()
   }
@@ -1028,6 +1539,18 @@ struct WelcomeRelayCandidate: Identifiable, Hashable {
   }
 }
 
+private struct FollowSuggestionItem: Identifiable, Hashable {
+  var id: String { publicKey }
+  let publicKey: String
+  let displayName: String
+  let subtitle: String?
+  let pictureURL: URL?
+}
+
+private extension String {
+  var nilIfEmpty: String? { isEmpty ? nil : self }
+}
+
 private enum WelcomeRoute: Hashable {
   case interests
   case pendingIdentity
@@ -1084,14 +1607,18 @@ struct WelcomeSheetSurface: View {
 
 private struct WelcomePrimaryButtonStyle: ButtonStyle {
   let showsMulticolorShadow: Bool
+  var isShimmering = false
 
   @Environment(\.isEnabled) private var isEnabled
 
   func makeBody(configuration: Configuration) -> some View {
+    let isActiveAppearance = isEnabled || isShimmering
     configuration.label
       .font(.body.weight(.semibold))
       .foregroundStyle(
-        isEnabled ? Color(uiColor: .systemBackground) : Color(uiColor: .secondaryLabel)
+        isShimmering
+          ? Color(uiColor: .label)
+          : (isActiveAppearance ? Color(uiColor: .systemBackground) : Color(uiColor: .secondaryLabel))
       )
       .frame(maxWidth: .infinity, minHeight: 50)
       .padding(.horizontal, 4)
@@ -1111,9 +1638,9 @@ private struct WelcomePrimaryButtonStyle: ButtonStyle {
 
           Capsule()
             .fill(
-              isEnabled
-                ? Color(uiColor: .label)
-                : Color(uiColor: .secondarySystemFill)
+              isShimmering
+                ? Color(uiColor: .secondarySystemFill)
+                : (isEnabled ? Color(uiColor: .label) : Color(uiColor: .secondarySystemFill))
             )
         }
       }
@@ -1571,6 +2098,8 @@ struct WelcomeView_Previews: PreviewProvider {
           onFinish: {}
         )
         .environmentObject(KeyManager())
+        .environmentObject(NostrData.shared)
+        .environmentObject(ContentSafetyStore())
       }
       .previewDisplayName("Welcome")
     }

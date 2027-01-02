@@ -34,6 +34,15 @@ Parsing is pure and testable. A renderer may use a narrowly
 isolated platform bridge only when SwiftUI has no equivalent, such as WKWebView
 for a user-initiated YouTube player.
 
+A link preview that resolves in the feed collection expands from the
+placeholder height to its measured height. The SwiftUI layout reports that
+same height to the hosting feed row at each step, so the rest of the post
+moves with the preview. The collection uses that layout directly during the
+transition and keeps its reading anchor. While a preview grows, its hosted
+row draws only within its current native bounds. Images retain their aspect
+ratio and are revealed within the growing preview. Memory-cached previews
+start at their full size.
+
 ## Current guarantees
 
 - Feed and thread cards prefetch long ordinary notes and comments (over

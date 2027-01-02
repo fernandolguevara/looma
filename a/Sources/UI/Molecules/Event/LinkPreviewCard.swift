@@ -528,25 +528,44 @@ struct LinkPreviewCard: View {
   let descriptor: LinkPreviewDescriptor
 
   @Environment(\.openURL) private var openURL
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.feedLinkPreviewResize) private var feedResize
   @State private var preview: ResolvedLinkPreview?
   @State private var didFail = false
+  @State private var previewID: String
+  private let resolve: @MainActor (LinkPreviewDescriptor) async throws -> ResolvedLinkPreview
 
-  init(descriptor: LinkPreviewDescriptor) {
+  init(
+    descriptor: LinkPreviewDescriptor,
+    resolve: (@MainActor (LinkPreviewDescriptor) async throws -> ResolvedLinkPreview)? = nil
+  ) {
     self.descriptor = descriptor
-    _preview = State(initialValue: LinkPreviewMetadataRepository.shared.cachedMetadata(for: descriptor))
+    self.resolve = resolve ?? { try await LinkPreviewMetadataRepository.shared.metadata(for: $0) }
+    _previewID = State(initialValue: descriptor.id)
+    _preview = State(initialValue: resolve == nil
+      ? LinkPreviewMetadataRepository.shared.cachedMetadata(for: descriptor) : nil)
   }
 
   var body: some View {
+    let displayedPreview = previewID == descriptor.id ? preview : nil
     // A page that can't be read gets no card: its address is already in the text.
     Group {
-      if let preview {
-        framed(resolvedCard(preview))
-      } else if !didFail {
-        framed(loadingCard)
+      if previewID != descriptor.id || !didFail {
+        framed(
+          LinkPreviewRevealLayout(progress: displayedPreview == nil ? 0 : 1) {
+            loadingCard(isLoading: displayedPreview == nil)
+              .opacity(displayedPreview == nil ? 1 : 0)
+              .accessibilityHidden(displayedPreview != nil)
+            if let preview = displayedPreview {
+              resolvedCard(preview)
+                .transition(.identity)
+            }
+          }
+        )
       }
     }
-    .animation(.contentArrival, value: preview?.destinationURL)
-    .animation(.contentArrival, value: didFail)
+    .fixedSize(horizontal: false, vertical: true)
+    .transaction(value: didFail) { $0.animation = nil }
     .task(id: descriptor.id) {
       await loadMetadata()
     }
@@ -556,6 +575,7 @@ struct LinkPreviewCard: View {
     content
       .frame(maxWidth: .infinity, alignment: .leading)
       .clipShape(RoundedRectangle(cornerRadius: EmbedCardChrome.cornerRadius, style: .continuous))
+      .contentShape(RoundedRectangle(cornerRadius: EmbedCardChrome.cornerRadius, style: .continuous))
       .mediaBorder(cornerRadius: EmbedCardChrome.cornerRadius)
       .frame(maxWidth: EventMediaLayout.maximumLandscapeWidth, alignment: .leading)
   }
@@ -605,7 +625,7 @@ struct LinkPreviewCard: View {
     .accessibilityLabel("Open \(preview.title)")
   }
 
-  private var loadingCard: some View {
+  private func loadingCard(isLoading: Bool) -> some View {
     VStack(alignment: .leading, spacing: 8) {
       Capsule()
         .fill(SkeletonTone.soft)
@@ -615,30 +635,71 @@ struct LinkPreviewCard: View {
         .frame(width: 220, height: 12)
     }
     .padding(12)
-    .skeletonShimmer()
+    .skeletonShimmer(isActive: isLoading)
     .accessibilityLabel("Loading link preview")
   }
 
   private func loadMetadata() async {
-    let repository = LinkPreviewMetadataRepository.shared
-    if let cached = repository.cachedMetadata(for: descriptor) {
-      preview = cached
-      didFail = false
-      return
+    if previewID != descriptor.id {
+      previewID = descriptor.id
+      preview = nil
     }
-
-    preview = nil
+    guard preview == nil else { return }
     didFail = false
 
     do {
-      let resolvedMetadata = try await repository.metadata(for: descriptor)
+      let resolvedMetadata = try await resolve(descriptor)
       guard !Task.isCancelled else { return }
-      preview = resolvedMetadata
+      if let feedResize, !reduceMotion {
+        let finishResize = feedResize.begin()
+        withAnimation(.contentArrival, completionCriteria: .removed) {
+          preview = resolvedMetadata
+        } completion: {
+          finishResize()
+        }
+      } else {
+        preview = resolvedMetadata
+      }
     } catch is CancellationError {
       return
     } catch {
       guard !Task.isCancelled else { return }
       didFail = true
     }
+  }
+}
+
+/// Uses the same interpolated height to lay out the post and reveal the card.
+/// The resolved artwork keeps its aspect ratio throughout the transition.
+private struct LinkPreviewRevealLayout: Layout {
+  var progress: CGFloat
+
+  var animatableData: CGFloat {
+    get { progress }
+    set { progress = newValue }
+  }
+
+  func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+    let widthProposal = ProposedViewSize(width: proposal.width, height: nil)
+    let loading = subviews[0].sizeThatFits(widthProposal)
+    guard subviews.count == 2 else { return loading }
+    let resolved = subviews[1].sizeThatFits(widthProposal)
+    let fraction = min(1, max(0, progress))
+    return CGSize(
+      width: resolved.width,
+      height: loading.height + (resolved.height - loading.height) * fraction
+    )
+  }
+
+  func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+    let widthProposal = ProposedViewSize(width: bounds.width, height: nil)
+    subviews[0].place(at: bounds.origin, anchor: .topLeading, proposal: widthProposal)
+    guard subviews.count == 2 else { return }
+    let coveredHeight = subviews[0].sizeThatFits(widthProposal).height * (1 - min(1, max(0, progress)))
+    subviews[1].place(
+      at: CGPoint(x: bounds.minX, y: bounds.minY + coveredHeight),
+      anchor: .topLeading,
+      proposal: widthProposal
+    )
   }
 }

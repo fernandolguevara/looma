@@ -489,6 +489,9 @@ protection is enabled.
 - Refreshing or inserting events must preserve the visible reading position.
   Hard-coded offsets, delayed corrections and repeated layout settling are not
   accepted substitutes for an explicit anchor.
+  A visible post whose attachment resolves grows below its text. Height
+  changes in rows entirely above the reading point compensate the offset,
+  as does collapsing a post past the point the reader was viewing.
 - Home remembers the first visible post and its offset in each section for
   five minutes after leaving it. The live list and the swipe preview reopen
   at that position. A new account, an expired position, or a missing post

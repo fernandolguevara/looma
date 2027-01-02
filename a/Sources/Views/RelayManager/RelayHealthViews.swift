@@ -1,5 +1,6 @@
 // a
 
+import Kingfisher
 import SwiftUI
 import UIKit
 
@@ -14,44 +15,58 @@ extension RelayHealthStatus {
   }
 }
 
-/// A saved relay in the Relay Manager list: its address, the checks of the
-/// last seven days and what the last one found.
+/// A saved relay in the Relay Manager list: its icon, address, latency,
+/// checks of the last seven days and what the last one found.
 struct RelayHealthRow: View {
   let address: String
   /// False for a relay saved without connecting, which is never checked.
   let isActive: Bool
   let roles: String
   @ObservedObject private var health = RelayHealthStore.shared
+  private var metadata: RelayMetadataSnapshot? {
+    RelayMetadataStore.shared.snapshot(for: address)
+  }
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 3) {
-      HStack(spacing: 8) {
-        Text(address)
-          .lineLimit(1)
-        Spacer(minLength: 8)
-        if isActive {
-          RelayCheckCounts(counts: health.log.counts(address, now: .now))
-        }
-      }
+    HStack(spacing: 12) {
+      RelayIconView(iconURL: metadata?.document?.iconURL, size: 32)
 
-      HStack(spacing: 6) {
-        if isActive {
-          if health.isChecking(address) {
-            ProgressView()
-              .controlSize(.mini)
-          } else if let status = health.log.relay(address)?.lastCheck?.status {
-            Circle()
-              .fill(status.color)
-              .frame(width: 8, height: 8)
-              .accessibilityHidden(true)
+      VStack(alignment: .leading, spacing: 3) {
+        HStack(spacing: 8) {
+          Text(address)
+            .lineLimit(1)
+          Spacer(minLength: 8)
+          if isActive {
+            RelayCheckCounts(counts: health.log.counts(address, now: .now))
           }
         }
-        Text(summary)
+
+        HStack(spacing: 6) {
+          if isActive {
+            if health.isChecking(address) {
+              ProgressView()
+                .controlSize(.mini)
+            } else if let status = health.log.relay(address)?.lastCheck?.status {
+              Circle()
+                .fill(status.color)
+                .frame(width: 8, height: 8)
+                .accessibilityHidden(true)
+            }
+          }
+          Text(summary)
+          if let ms = metadata?.latencyMilliseconds {
+            Text("· \(ms) ms")
+              .monospacedDigit()
+          }
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
       }
-      .font(.caption)
-      .foregroundStyle(.secondary)
     }
     .accessibilityElement(children: .combine)
+    .task(id: address) {
+      RelayMetadataStore.shared.loadIfNeeded(addresses: [address])
+    }
   }
 
   private var summary: String {
@@ -60,6 +75,37 @@ struct RelayHealthRow: View {
       health.isChecking(address)
       ? "Checking…" : health.log.relay(address)?.lastCheck?.status.title ?? "Not checked"
     return roles.isEmpty ? state : "\(state) · \(roles)"
+  }
+}
+
+/// A relay's NIP-11 icon when available, or a clean system antenna symbol.
+struct RelayIconView: View {
+  let iconURL: URL?
+  var size: CGFloat = 32
+
+  var body: some View {
+    let cornerRadius = size * 0.28
+    Group {
+      if let iconURL {
+        KFImage(iconURL)
+          .placeholder { fallback }
+          .onFailureImage(nil)
+          .resizable()
+          .scaledToFill()
+      } else {
+        fallback
+      }
+    }
+    .frame(width: size, height: size)
+    .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+    .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+  }
+
+  private var fallback: some View {
+    Image(systemName: "antenna.radiowaves.left.and.right")
+      .font(.system(size: size * 0.44, weight: .medium))
+      .foregroundStyle(.secondary)
+      .frame(width: size, height: size)
   }
 }
 

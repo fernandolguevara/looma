@@ -346,3 +346,159 @@ final class RelayHealthStore: ObservableObject {
     }
   }
 }
+
+/// NIP-11 relay information document returned over HTTP with `Accept: application/nostr+json`.
+struct NIP11RelayDocument: Codable, Equatable, Sendable {
+  struct Limitation: Codable, Equatable, Sendable {
+    let paymentRequired: Bool?
+    let authRequired: Bool?
+
+    enum CodingKeys: String, CodingKey {
+      case paymentRequired = "payment_required"
+      case authRequired = "auth_required"
+    }
+  }
+
+  let name: String?
+  let description: String?
+  let icon: String?
+  let pubkey: String?
+  let supportedNips: [Int]?
+  let limitation: Limitation?
+  let software: String?
+
+  enum CodingKeys: String, CodingKey {
+    case name
+    case description
+    case icon
+    case pubkey
+    case supportedNips = "supported_nips"
+    case limitation
+    case software
+  }
+
+  var iconURL: URL? {
+    guard let raw = icon?.trimmingCharacters(in: .whitespacesAndNewlines),
+      let url = URL(string: raw),
+      let scheme = url.scheme?.lowercased(),
+      scheme == "https" || scheme == "http"
+    else { return nil }
+    return url
+  }
+
+  var trimmedName: String? {
+    guard let raw = name?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+      return nil
+    }
+    return raw
+  }
+
+  var trimmedDescription: String? {
+    guard let raw = description?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+      return nil
+    }
+    return raw
+  }
+}
+
+struct RelayMetadataSnapshot: Equatable, Sendable {
+  let address: String
+  let document: NIP11RelayDocument?
+  let latencyMilliseconds: Int?
+  let isReachable: Bool
+}
+
+/// Fetches and caches NIP-11 relay info (icon, name, description, limits) and
+/// HTTP round-trip latency for onboarding and Relay Manager.
+@MainActor
+@Observable
+final class RelayMetadataStore {
+  static let shared = RelayMetadataStore()
+
+  private(set) var snapshots: [String: RelayMetadataSnapshot] = [:]
+  private(set) var loadingAddresses = Set<String>()
+  @ObservationIgnored private var inFlightTasks: [String: Task<Void, Never>] = [:]
+
+  func snapshot(for address: String) -> RelayMetadataSnapshot? {
+    snapshots[RelayHealthLog.key(address)]
+  }
+
+  func isLoading(_ address: String) -> Bool {
+    loadingAddresses.contains(RelayHealthLog.key(address))
+  }
+
+  func loadIfNeeded(addresses: [String]) {
+    let missing = addresses.filter { address in
+      let key = RelayHealthLog.key(address)
+      return snapshots[key] == nil && inFlightTasks[key] == nil
+    }
+    guard !missing.isEmpty else { return }
+    for address in missing {
+      refresh(address: address)
+    }
+  }
+
+  func refresh(address: String) {
+    let key = RelayHealthLog.key(address)
+    guard !key.isEmpty, inFlightTasks[key] == nil else { return }
+
+    loadingAddresses.insert(key)
+    let task = Task { @MainActor in
+      defer {
+        loadingAddresses.remove(key)
+        inFlightTasks[key] = nil
+      }
+      let result = await Self.fetch(address: address)
+      snapshots[key] = result
+    }
+    inFlightTasks[key] = task
+  }
+
+  static func httpInfoURL(for relayAddress: String) -> URL? {
+    guard var components = URLComponents(string: relayAddress.trimmingCharacters(in: .whitespacesAndNewlines))
+    else { return nil }
+    switch components.scheme?.lowercased() {
+    case "wss": components.scheme = "https"
+    case "ws": components.scheme = "http"
+    case "https", "http": break
+    default: return nil
+    }
+    return components.url
+  }
+
+  private static func fetch(address: String) async -> RelayMetadataSnapshot {
+    guard let url = httpInfoURL(for: address) else {
+      return RelayMetadataSnapshot(
+        address: address, document: nil, latencyMilliseconds: nil, isReachable: false
+      )
+    }
+
+    var request = URLRequest(url: url)
+    request.timeoutInterval = 4
+    request.cachePolicy = .reloadIgnoringLocalCacheData
+    request.setValue("application/nostr+json", forHTTPHeaderField: "Accept")
+
+    let start = ContinuousClock.now
+    do {
+      let (data, response) = try await URLSession.shared.data(for: request)
+      let elapsed = ContinuousClock.now - start
+      let ms = max(1, Int(elapsed.components.seconds) * 1000 + Int(elapsed.components.attoseconds / 1_000_000_000_000_000))
+      let httpStatus = (response as? HTTPURLResponse)?.statusCode ?? 0
+      let isReachable = (200..<500).contains(httpStatus)
+      let document = try? JSONDecoder().decode(NIP11RelayDocument.self, from: data)
+      return RelayMetadataSnapshot(
+        address: address,
+        document: document,
+        latencyMilliseconds: isReachable ? ms : nil,
+        isReachable: isReachable
+      )
+    } catch {
+      return RelayMetadataSnapshot(
+        address: address,
+        document: nil,
+        latencyMilliseconds: nil,
+        isReachable: false
+      )
+    }
+  }
+}

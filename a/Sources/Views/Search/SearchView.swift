@@ -761,7 +761,8 @@ struct SearchView: View {
     guard !Task.isCancelled, suggestionRequest == request else { return }
     suggestions = Array(
       ranked.lazy.filter {
-        !Self.recommendedPublicKeys.contains($0.publicKey) && !contentSafety.isBlocked($0.publicKey)
+        !ProfileSearchController.recommendedPublicKeys.contains($0.publicKey)
+          && !contentSafety.isBlocked($0.publicKey)
       }
         .prefix(18)
     )
@@ -769,7 +770,7 @@ struct SearchView: View {
 
   private var visibleRecommendedAccounts: [RecommendedAccount] {
     let following = viewerFollowing?.ownerPublicKey == activePublicKey ? viewerFollowing : nil
-    return Self.recommendedAccounts.filter { account in
+    return ProfileSearchController.recommendedAccounts.filter { account in
       account.publicKey != activePublicKey
         && following?.follows(account.publicKey) != true
         && !contentSafety.isBlocked(account.publicKey)
@@ -819,25 +820,6 @@ struct SearchView: View {
   private func profile(for publicKey: String) -> ProfileSearchProfile? {
     peopleSearch.profile(for: publicKey, in: modelContext)
   }
-
-  private static let recommendedAccounts = [
-    RecommendedAccount(
-      publicKey: "4c27eda72e9371c065c3d69568152c87607e4f0862f749eefd58776b06163730",
-      fallbackName: "Fer"
-    ),
-    RecommendedAccount(
-      publicKey: "ac44a2bad2e5308a18f38170fa5e0d9a4604a5ad1e37184c0284e4e6ce8f0df5",
-      fallbackName: "a social media"
-    ),
-  ]
-
-  private static let recommendedPublicKeys = Set(recommendedAccounts.map(\.publicKey))
-}
-
-private struct RecommendedAccount: Identifiable {
-  var id: String { publicKey }
-  let publicKey: String
-  let fallbackName: String
 }
 
 private struct SearchProfileRow: View {

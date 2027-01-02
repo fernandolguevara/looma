@@ -892,6 +892,52 @@ struct RelayDetailView: View {
   var body: some View {
     Form {
       if let item {
+        let metadata = RelayMetadataStore.shared.snapshot(for: item.address)
+
+        Section {
+          HStack(spacing: 12) {
+            RelayIconView(iconURL: metadata?.document?.iconURL, size: 44)
+
+            VStack(alignment: .leading, spacing: 3) {
+              Text(metadata?.document?.trimmedName ?? item.address)
+                .font(.headline)
+                .lineLimit(1)
+
+              if let description = metadata?.document?.trimmedDescription {
+                Text(description)
+                  .font(.caption)
+                  .foregroundStyle(.secondary)
+                  .lineLimit(3)
+              } else {
+                Text(item.address)
+                  .font(.caption)
+                  .foregroundStyle(.secondary)
+                  .lineLimit(1)
+              }
+            }
+          }
+          .padding(.vertical, 2)
+
+          if let ms = metadata?.latencyMilliseconds {
+            LabeledContent("Ping") {
+              Text("\(ms) ms")
+                .monospacedDigit()
+            }
+          }
+
+          if let limitation = metadata?.document?.limitation {
+            if limitation.authRequired == true {
+              LabeledContent("Authentication", value: "Required")
+            }
+            if limitation.paymentRequired == true {
+              LabeledContent("Access", value: "Paid")
+            }
+          }
+        }
+        .task(id: item.address) {
+          RelayMetadataStore.shared.loadIfNeeded(addresses: [item.address])
+        }
+
         Section {
           Toggle("Connect on This Device", isOn: Binding(
             get: { storedRelays.isActive(item) },

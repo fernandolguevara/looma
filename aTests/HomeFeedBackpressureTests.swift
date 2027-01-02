@@ -3305,6 +3305,7 @@ final class FeedCollectionScrollingTests: XCTestCase {
 
     // Update the hosted content itself, without changing the feed row or
     // reconfiguring its cell, as an asynchronous attachment does.
+    let initialReadingY = try readingY(of: "reading", in: list, model: model)
     for height: CGFloat in [1500, 900, 1800, 900] {
       contentHeight.height = height
       try await settle()
@@ -3312,11 +3313,113 @@ final class FeedCollectionScrollingTests: XCTestCase {
       XCTAssertEqual(resizedFrame.height, height, accuracy: 1)
       let followingFrame = try XCTUnwrap(list.layoutAttributesForItem(at: IndexPath(item: 2, section: 0))).frame
       XCTAssertGreaterThanOrEqual(followingFrame.minY, resizedFrame.maxY, "Hydrated content must push subsequent rows down instead of overlapping them.")
+      XCTAssertEqual(try readingY(of: "reading", in: list, model: model), initialReadingY, accuracy: 1)
       let viewportTop = list.contentOffset.y + list.adjustedContentInset.top
       let viewportBottom = list.contentOffset.y + list.bounds.height - list.adjustedContentInset.bottom
       XCTAssertGreaterThan(resizedFrame.maxY, viewportTop, "Hydration must retain the post being read.")
       XCTAssertLessThan(resizedFrame.minY, viewportBottom)
     }
+  }
+
+  func testLinkPreviewExpandsWithItsHostedPost() async throws {
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+    let window = UIWindow(windowScene: scene)
+    let url = try XCTUnwrap(URL(string: "https://preview.example/article"))
+    let descriptor = try XCTUnwrap(LinkPreviewDescriptor.detect(url: url))
+    let response = AsyncStream.makeStream(of: ResolvedLinkPreview.self)
+    let rows = [Row(id: "before", height: 150), Row(id: "preview", height: 0)] + Self.rows("after", count: 14)
+    var previewHeight: CGFloat = 0
+    var actionsBottom: CGFloat = 0
+    let host = UIHostingController(rootView: FeedCollectionView(
+      rows: rows,
+      footer: FeedOlderPageState.available,
+      scrollToTopRequest: 0,
+      rowSpacing: 12,
+      contentInsets: .zero,
+      rowContent: { row in
+        if row.id == "preview" {
+          VStack(spacing: 8) {
+            Color.blue.frame(height: 80)
+            LinkPreviewCard(descriptor: descriptor) { _ in
+              var iterator = response.stream.makeAsyncIterator()
+              guard let preview = await iterator.next() else { throw CancellationError() }
+              return preview
+            }
+            .frame(width: 280)
+            .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { previewHeight = $0 }
+            Color.blue.frame(height: 28)
+              .onGeometryChange(for: CGFloat.self, of: { $0.frame(in: .named("preview test post")).maxY }) {
+                actionsBottom = $0
+              }
+          }
+          .coordinateSpace(name: "preview test post")
+        } else {
+          Color.blue.frame(height: row.height)
+        }
+      },
+      footerContent: { _ in Color.clear.frame(height: 44) },
+      onNearEnd: {}
+    ))
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer {
+      response.continuation.finish()
+      window.isHidden = true
+    }
+    try await settle()
+    let list = try XCTUnwrap(host.view.firstFeedSubview(ofType: UICollectionView.self))
+    let previewIndex = IndexPath(item: 1, section: 0)
+    let followingIndex = IndexPath(item: 2, section: 0)
+    let initialCell = try XCTUnwrap(list.cellForItem(at: previewIndex))
+    let initial = initialCell.frame
+    let originalClipping = initialCell.clipsToBounds
+    let initialPreviewHeight = previewHeight
+    XCTAssertGreaterThan(initialPreviewHeight, 0)
+    list.setContentOffset(CGPoint(x: 0, y: initial.minY + 40 - list.adjustedContentInset.top), animated: false)
+    try await settle()
+    let readingY = initial.minY - list.contentOffset.y
+
+    let artwork = UIGraphicsImageRenderer(size: CGSize(width: 160, height: 90)).image { context in
+      UIColor.systemOrange.setFill()
+      context.fill(CGRect(x: 0, y: 0, width: 160, height: 90))
+    }
+    response.continuation.yield(ResolvedLinkPreview(
+      title: "Preview with a picture", displayURL: url.absoluteString, destinationURL: url, artwork: artwork, icon: nil
+    ))
+
+    var sampledHeights = Set<Int>()
+    var sampledPreviewHeights = Set<Int>()
+    for _ in 0..<28 {
+      try await Task.sleep(for: .milliseconds(16))
+      let cell = try XCTUnwrap(list.cellForItem(at: previewIndex))
+      let following = try XCTUnwrap(list.cellForItem(at: followingIndex))
+      let visibleLayer = cell.layer.presentation()
+      let visibleFrame = visibleLayer?.frame ?? cell.frame
+      let followingFrame = following.layer.presentation()?.frame ?? following.frame
+      sampledHeights.insert(Int(visibleFrame.height.rounded()))
+      sampledPreviewHeights.insert(Int(previewHeight.rounded()))
+      XCTAssertLessThanOrEqual(visibleFrame.maxY, followingFrame.minY + 1)
+      if actionsBottom > visibleFrame.height + 2 {
+        XCTAssertTrue(visibleLayer?.masksToBounds ?? cell.clipsToBounds, "The row must contain its actions during the resize.")
+      }
+      XCTAssertEqual(cell.frame.minY - list.contentOffset.y, readingY, accuracy: 2)
+    }
+    // The spring can still be installed after it looks settled. The host
+    // releases its temporary drawing boundary when SwiftUI removes it.
+    for _ in 0..<20 {
+      if list.cellForItem(at: previewIndex)?.clipsToBounds == originalClipping { break }
+      try await Task.sleep(for: .milliseconds(25))
+    }
+    let finalCell = try XCTUnwrap(list.cellForItem(at: previewIndex))
+    let final = finalCell.frame
+    XCTAssertEqual(finalCell.clipsToBounds, originalClipping)
+    XCTAssertLessThanOrEqual(actionsBottom, final.height + 1)
+    XCTAssertGreaterThan(final.height, initial.height + 120)
+    XCTAssertTrue(sampledHeights.contains { CGFloat($0) > initial.height + 5 && CGFloat($0) < final.height - 5 })
+    let finalPreviewHeight = previewHeight
+    XCTAssertTrue(sampledPreviewHeights.contains {
+      CGFloat($0) > initialPreviewHeight + 5 && CGFloat($0) < finalPreviewHeight - 5
+    })
   }
 
   private struct Row: Identifiable, Equatable {

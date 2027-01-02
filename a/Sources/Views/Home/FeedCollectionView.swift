@@ -10,6 +10,41 @@ private extension EnvironmentValues {
   @Entry var feedUsesSharedTopEdge = false
 }
 
+extension EnvironmentValues {
+  @Entry var feedLinkPreviewResize: FeedLinkPreviewResize?
+}
+
+/// A link card is already animating its measured height in SwiftUI. The
+/// hosting collection lays out those heights without starting a second resize
+/// animation or changing how other rows size outside that transition.
+@MainActor
+final class FeedLinkPreviewResize {
+  private var active = Set<UUID>()
+  private let onActivityChange: (Bool) -> Void
+  var isActive: Bool { !active.isEmpty }
+
+  init(onActivityChange: @escaping (Bool) -> Void) {
+    self.onActivityChange = onActivityChange
+  }
+
+  func begin() -> @MainActor () -> Void {
+    let token = UUID()
+    if active.isEmpty { onActivityChange(true) }
+    active.insert(token)
+    return {
+      if self.active.remove(token) != nil, self.active.isEmpty {
+        self.onActivityChange(false)
+      }
+    }
+  }
+
+  func reset() {
+    guard isActive else { return }
+    active.removeAll()
+    onActivityChange(false)
+  }
+}
+
 /// The first row intersecting the reading area and its position relative to
 /// the viewport, independent of estimated heights of the rows above it.
 struct FeedReadingPosition: Equatable {
@@ -305,6 +340,8 @@ struct FeedCollectionView<
 
       let rowRegistration = UICollectionView.CellRegistration<FeedCell, Row?> {
         [unowned self] cell, _, row in
+        cell.representedRowID = row?.id
+        let linkPreviewResize = cell.linkPreviewResize
         // Cells are reused across posts; the identity keeps per-post state
         // (expansion, blur, pending reactions) from leaking into the next row.
         cell.contentConfiguration = UIHostingConfiguration {
@@ -313,6 +350,7 @@ struct FeedCollectionView<
             // the default, its content would drift while the cell catches up.
             parent.rowContent(row).id(row.id)
               .frame(maxHeight: .infinity, alignment: .top)
+              .environment(\.feedLinkPreviewResize, linkPreviewResize)
           }
         }
         .margins(.all, 0)
@@ -671,6 +709,7 @@ struct FeedCollectionView<
         parent.onScrollDirectionChange(direction)
       }
       let canRunSynchronously = !isApplyingUpdate && !isUpdatingUIView
+        && (scrollView as? FeedHostingCollectionView)?.isLayingOut != true
         && scrollView.window != nil
         && (scrollView.isDragging || scrollView.isDecelerating)
       if canRunSynchronously {
@@ -1362,7 +1401,28 @@ extension View {
 /// own height and shrinks again once it moves. Restoring a reading position then
 /// never settles.
 private final class FeedCell: UICollectionViewCell {
+  var representedRowID: String?
   override var safeAreaInsets: UIEdgeInsets { .zero }
+
+  private var originalClipping: Bool?
+  lazy var linkPreviewResize = FeedLinkPreviewResize { [weak self] isActive in
+    guard let self else { return }
+    if isActive {
+      // A self-sizing measurement can arrive one frame after SwiftUI has
+      // moved the controls. Keep that frame inside this post's native bounds.
+      originalClipping = clipsToBounds
+      clipsToBounds = true
+    } else if let originalClipping {
+      clipsToBounds = originalClipping
+      self.originalClipping = nil
+    }
+  }
+
+  override func prepareForReuse() {
+    super.prepareForReuse()
+    linkPreviewResize.reset()
+    representedRowID = nil
+  }
 }
 
 /// Bridges a UIKit `UICollectionView` hosted inside SwiftUI back to its
@@ -1370,6 +1430,7 @@ private final class FeedCell: UICollectionViewCell {
 /// host the UIKit list at different levels; both bars need its scroll view.
 private final class FeedHostingCollectionView: UICollectionView {
   var onLayout: (() -> Void)?
+  private(set) var isLayingOut = false
   var registersAsContentScrollView = true {
     didSet {
       guard oldValue != registersAsContentScrollView else { return }
@@ -1386,7 +1447,50 @@ private final class FeedHostingCollectionView: UICollectionView {
   }
 
   override func layoutSubviews() {
-    super.layoutSubviews()
+    guard !isLayingOut else {
+      super.layoutSubviews()
+      return
+    }
+    isLayingOut = true
+    defer { isLayingOut = false }
+
+    // Compositional layout can move the offset by the full change in height
+    // when the top of a self-sizing row is offscreen. Keep the same point
+    // within the visible post if that point still exists after the resize.
+    let readingPoint = contentOffset.y + adjustedContentInset.top
+    let displayedCells = visibleCells
+    let anchorCell = displayedCells.first {
+      $0.frame.minY < readingPoint && $0.frame.maxY > readingPoint
+    } as? FeedCell
+    let anchorID = anchorCell?.representedRowID
+    let oldFrame = anchorCell?.frame
+
+    if displayedCells.contains(where: { ($0 as? FeedCell)?.linkPreviewResize.isActive == true }) {
+      UIView.performWithoutAnimation { super.layoutSubviews() }
+    } else {
+      super.layoutSubviews()
+    }
+
+    if let anchorCell, let anchorID, let oldFrame,
+      anchorCell.representedRowID == anchorID, indexPath(for: anchorCell) != nil,
+      oldFrame.width == anchorCell.frame.width, oldFrame.height != anchorCell.frame.height,
+      let layout = collectionViewLayout as? ReadingPositionListLayout, !layout.isHoldingOffset()
+    {
+      let depth = readingPoint - oldFrame.minY
+      if depth < anchorCell.frame.height {
+        let top = -adjustedContentInset.top
+        let bottom = max(top, contentSize.height - bounds.height + adjustedContentInset.bottom)
+        let anchorOffset = min(bottom, max(top, anchorCell.frame.minY + depth - adjustedContentInset.top))
+        if abs(anchorOffset - contentOffset.y) > 0.5 {
+          if isDragging || isDecelerating {
+            contentOffset.y = anchorOffset
+          } else {
+            // Cancel any viewport bounce UIKit started during the resize.
+            setContentOffset(CGPoint(x: contentOffset.x, y: anchorOffset), animated: false)
+          }
+        }
+      }
+    }
     if registersAsContentScrollView { syncContentScrollViewRegistration() }
     onLayout?()
   }

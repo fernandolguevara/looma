@@ -728,6 +728,7 @@ struct HomeView: View {
 
   private func relayEmptyStateView(hasSavedRelays: Bool, minHeight: Int) -> some View {
     PlaceholderStatusView(
+      emoji: "🔌",
       message: Text(
         hasSavedRelays
           ? "Turn on at least one relay to load posts."
@@ -1774,6 +1775,7 @@ struct PlaceholderAction {
 /// The empty, loading and failure state of a list: a short message and, when
 /// there is something to do, one inline action.
 struct PlaceholderStatusView: View {
+  var emoji: String? = nil
   let message: Text
   var isShimmering = false
   var minHeight: CGFloat = 0
@@ -1781,6 +1783,14 @@ struct PlaceholderStatusView: View {
 
   var body: some View {
     VStack(spacing: 4) {
+      if let emoji {
+        Text(emoji)
+          .font(.system(size: 56))
+          .grayscale(1.0)
+          .padding(.bottom, 6)
+          .accessibilityHidden(true)
+      }
+
       message
         .font(.subheadline)
         .foregroundStyle(.secondary)

@@ -665,11 +665,13 @@ final class EmbeddedEventTests: XCTestCase {
   // MARK: Lookup-only events
 
   func testTypedPostKindsSupportedByReferenceLookup() {
-    XCTAssertEqual(LookupOnlyEventKind.all, [1068, 1222, 1244, 20, 21, 22, 1063, 9802])
+    XCTAssertEqual(LookupOnlyEventKind.all, [1068, 1222, 1244, 20, 21, 22, 34235, 34236, 1063, 9802])
     XCTAssertTrue(LookupOnlyEventKind.contains(1068))
     XCTAssertTrue(LookupOnlyEventKind.contains(20))
     XCTAssertTrue(LookupOnlyEventKind.contains(21))
     XCTAssertTrue(LookupOnlyEventKind.contains(22))
+    XCTAssertTrue(LookupOnlyEventKind.contains(34235))
+    XCTAssertTrue(LookupOnlyEventKind.contains(34236))
     XCTAssertTrue(LookupOnlyEventKind.contains(1063))
     XCTAssertTrue(LookupOnlyEventKind.contains(9802))
     XCTAssertFalse(LookupOnlyEventKind.contains(1))
@@ -679,7 +681,7 @@ final class EmbeddedEventTests: XCTestCase {
   func testLookupOnlyFilterSelectsOneIDOfTheseKinds() throws {
     let filter = try jsonObject(try XCTUnwrap(LookupOnlyEventKind.filterJSON(id: pollID)))
     XCTAssertEqual(filter["ids"] as? [String], [pollID])
-    XCTAssertEqual(filter["kinds"] as? [Int], [1068, 1222, 1244, 20, 21, 22, 1063, 9802])
+    XCTAssertEqual(filter["kinds"] as? [Int], [1068, 1222, 1244, 20, 21, 22, 34235, 34236, 1063, 9802])
     XCTAssertEqual(filter["limit"] as? Int, 1)
   }
 
@@ -2895,5 +2897,31 @@ final class QuoteExcerptTests: XCTestCase {
     }
     XCTAssertEqual(limit("One\nTwo\n\nThree"), 2)
     XCTAssertEqual(limit("One\n\nTwo\nThree"), 3)
+  }
+
+  func testAddressableShortVideoKind34236ParsesAndPreservesEventKind() throws {
+    let videoEvent = try NostrEventFactory.signedEvent(
+      privateKeyHex: String(repeating: "1", count: 64),
+      kind: .custom(34236),
+      tags: [
+        EventTag(id: "d", otherInformation: "short-1"),
+        EventTag(id: "title", otherInformation: "Short clip"),
+        EventTag(
+          id: "imeta",
+          otherInformation: "url https://cdn.example.com/clip.mp4",
+          "m video/mp4"
+        ),
+      ],
+      content: "Clip caption",
+      createdAt: .init(timestamp: 1_735_000_000)
+    )
+    let parsed = try XCTUnwrap(LookupOnlyEvent.parseContent(videoEvent))
+    XCTAssertEqual(parsed.eventKind, 34236)
+    guard case .video(let video) = parsed else {
+      return XCTFail("Expected .video content for kind 34236")
+    }
+    XCTAssertTrue(video.isShort)
+    XCTAssertTrue(video.isAddressable)
+    XCTAssertEqual(video.url.absoluteString, "https://cdn.example.com/clip.mp4")
   }
 }

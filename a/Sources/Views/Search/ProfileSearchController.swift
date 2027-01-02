@@ -4,6 +4,13 @@ import NostrKit
 import SwiftData
 import SwiftUI
 
+/// A curated account suggested to new or exploring readers.
+struct RecommendedAccount: Identifiable, Sendable {
+  var id: String { publicKey }
+  let publicKey: String
+  let fallbackName: String
+}
+
 /// A profile found by typed people search, with the first reason it ranked.
 struct ProfileSearchResult: Identifiable, Sendable {
   var id: String { publicKey }
@@ -23,6 +30,19 @@ struct ProfileSearchResult: Identifiable, Sendable {
 @MainActor
 @Observable
 final class ProfileSearchController {
+  static let recommendedAccounts = [
+    RecommendedAccount(
+      publicKey: "4c27eda72e9371c065c3d69568152c87607e4f0862f749eefd58776b06163730",
+      fallbackName: "Fer"
+    ),
+    RecommendedAccount(
+      publicKey: "ac44a2bad2e5308a18f38170fa5e0d9a4604a5ad1e37184c0284e4e6ce8f0df5",
+      fallbackName: "a social media"
+    ),
+  ]
+
+  static let recommendedPublicKeys = Set(recommendedAccounts.map(\.publicKey))
+
   struct Context {
     let modelContext: ModelContext
     let nostrData: NostrData

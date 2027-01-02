@@ -18,17 +18,30 @@ enum LookupOnlyEventKind {
   static let video = 21
   /// NIP-71 short/vertical video post.
   static let shortVideo = 22
+  /// NIP-71 addressable normal/horizontal video post.
+  static let addressableVideo = 34235
+  /// NIP-71 addressable short/vertical video post.
+  static let addressableShortVideo = 34236
   /// NIP-94 file metadata event.
   static let fileMetadata = 1063
   /// NIP-84 highlight event.
   static let highlight = 9802
 
   static let all: [Int] = [
-    poll, voiceMessage, voiceReply, picture, video, shortVideo, fileMetadata, highlight,
+    poll, voiceMessage, voiceReply, picture, video, shortVideo, addressableVideo,
+    addressableShortVideo, fileMetadata, highlight,
   ]
 
   static func contains(_ kind: Int) -> Bool {
     all.contains(kind)
+  }
+
+  static func isVideoKind(_ kind: Int) -> Bool {
+    kind == video || kind == shortVideo || kind == addressableVideo || kind == addressableShortVideo
+  }
+
+  static func isShortVideoKind(_ kind: Int) -> Bool {
+    kind == shortVideo || kind == addressableShortVideo
   }
 
   /// One relay filter object that selects the event with this id.
@@ -57,7 +70,7 @@ struct LookupOnlyEvent: Hashable, Sendable, Identifiable {
         return voice.isReply ? LookupOnlyEventKind.voiceReply : LookupOnlyEventKind.voiceMessage
       case .picture: return LookupOnlyEventKind.picture
       case .video(let video):
-        return video.isShort ? LookupOnlyEventKind.shortVideo : LookupOnlyEventKind.video
+        return video.eventKind
       case .fileMetadata: return LookupOnlyEventKind.fileMetadata
       case .highlight: return LookupOnlyEventKind.highlight
       }
@@ -158,7 +171,10 @@ struct LookupOnlyEvent: Hashable, Sendable, Identifiable {
       return NostrVoiceMessage(event: event).map(Content.voiceMessage)
     case LookupOnlyEventKind.picture:
       return NostrPicturePost(event: event).map(Content.picture)
-    case LookupOnlyEventKind.video, LookupOnlyEventKind.shortVideo:
+    case LookupOnlyEventKind.video,
+      LookupOnlyEventKind.shortVideo,
+      LookupOnlyEventKind.addressableVideo,
+      LookupOnlyEventKind.addressableShortVideo:
       return NostrVideoPost(event: event).map(Content.video)
     case LookupOnlyEventKind.fileMetadata:
       return NostrFileMetadata(event: event).map(Content.fileMetadata)
@@ -550,6 +566,16 @@ struct NostrVideoPost: Hashable, Sendable {
   let height: Int?
   let duration: TimeInterval?
   let isShort: Bool
+  let isAddressable: Bool
+
+  var eventKind: Int {
+    switch (isShort, isAddressable) {
+    case (true, true): return LookupOnlyEventKind.addressableShortVideo
+    case (true, false): return LookupOnlyEventKind.shortVideo
+    case (false, true): return LookupOnlyEventKind.addressableVideo
+    case (false, false): return LookupOnlyEventKind.video
+    }
+  }
 
   /// The YouTube video this post is, nil when `url` is a file.
   var youTube: YouTubeEmbed? { YouTubeEmbed(url: url) }
@@ -563,7 +589,8 @@ struct NostrVideoPost: Hashable, Sendable {
     width: Int? = nil,
     height: Int? = nil,
     duration: TimeInterval? = nil,
-    isShort: Bool = false
+    isShort: Bool = false,
+    isAddressable: Bool = false
   ) {
     self.url = url
     self.title = title
@@ -574,11 +601,12 @@ struct NostrVideoPost: Hashable, Sendable {
     self.height = height
     self.duration = duration.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
     self.isShort = isShort
+    self.isAddressable = isAddressable
   }
 
   init?(event: Event) {
     let kind = event.kind.integerValue
-    guard kind == LookupOnlyEventKind.video || kind == LookupOnlyEventKind.shortVideo else {
+    guard LookupOnlyEventKind.isVideoKind(kind) else {
       return nil
     }
     let tags = event.tags.map(NostrTag.init(eventTag:))
@@ -628,7 +656,9 @@ struct NostrVideoPost: Hashable, Sendable {
       width: dimensions?.width,
       height: dimensions?.height,
       duration: duration,
-      isShort: kind == LookupOnlyEventKind.shortVideo
+      isShort: LookupOnlyEventKind.isShortVideoKind(kind),
+      isAddressable: kind == LookupOnlyEventKind.addressableVideo
+        || kind == LookupOnlyEventKind.addressableShortVideo
     )
   }
 
