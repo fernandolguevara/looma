@@ -56,8 +56,9 @@ history, pagination cursors and other filters unchanged.
 A single visible pin uses a normal card. Multiple visible pins share one
 horizontal, full-width pager above history. Each page sizes to its post. The
 pager's height follows the swipe from one page's height to the next, so the
-history below moves with the finger instead of jumping. The page on screen
-stays when another pin arrives before it.
+history below moves with the finger instead of jumping. While it moves, the list
+resizes the row without an animation of its own, and row content stays aligned
+to the cell's top. The page on screen stays when another pin arrives before it.
 The profile retains selection by post ID or article coordinate across cell
 reuse and reordering. If that page disappears, show the first visible pin.
 The page indicator supports VoiceOver adjustment without wrapping. Each side

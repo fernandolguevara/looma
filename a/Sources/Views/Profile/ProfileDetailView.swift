@@ -2189,6 +2189,8 @@ struct ProfilePinCarousel<Page: Identifiable, Content: View>: View where Page.ID
   @Bindable var selection: ProfilePinSelection
   @ViewBuilder let content: (Page) -> Content
   @State private var heights = ProfilePinHeights()
+  @State private var endResize: (@MainActor () -> Void)?
+  @Environment(\.feedLinkPreviewResize) private var feedResize
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   var body: some View {
@@ -2228,6 +2230,16 @@ struct ProfilePinCarousel<Page: Identifiable, Content: View>: View where Page.ID
         } action: { _, progress in
           heights.progress = progress
         }
+        // The height already follows the swipe. The list must not animate each
+        // step again, or the posts below trail behind the pager.
+        .onScrollPhaseChange { _, phase in
+          if phase == .idle {
+            finishResize()
+          } else if endResize == nil {
+            endResize = feedResize?.begin()
+          }
+        }
+        .onDisappear(perform: finishResize)
         // A horizontal lazy stack sizes itself from its first child. Use the
         // visible cards' intrinsic heights as media loads or text expands.
         .modifier(ProfilePinPagerHeight(heights: heights, ids: ids, index: index))
@@ -2240,6 +2252,11 @@ struct ProfilePinCarousel<Page: Identifiable, Content: View>: View where Page.ID
     .onChange(of: ids, initial: true) { _, updated in
       if selection.id.map(updated.contains) != true { selection.id = updated.first }
     }
+  }
+
+  private func finishResize() {
+    endResize?()
+    endResize = nil
   }
 
   /// Tapping either side moves one page, as the system page control does, so

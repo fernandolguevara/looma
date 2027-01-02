@@ -14,8 +14,8 @@ extension EnvironmentValues {
   @Entry var feedLinkPreviewResize: FeedLinkPreviewResize?
 }
 
-/// A link card is already animating its measured height in SwiftUI. The
-/// hosting collection lays out those heights without starting a second resize
+/// A link card or the profile's pin pager is already moving its height in
+/// SwiftUI. The hosting collection lays out those heights without starting a second resize
 /// animation or changing how other rows size outside that transition.
 @MainActor
 final class FeedLinkPreviewResize {
@@ -348,8 +348,9 @@ struct FeedCollectionView<
           if let row {
             // A row changing height grows or shrinks at the bottom; centred,
             // the default, its content would drift while the cell catches up.
+            // The zero minimum lets it accept a cell that is still too short.
             parent.rowContent(row).id(row.id)
-              .frame(maxHeight: .infinity, alignment: .top)
+              .frame(minHeight: 0, maxHeight: .infinity, alignment: .top)
               .environment(\.feedLinkPreviewResize, linkPreviewResize)
           }
         }

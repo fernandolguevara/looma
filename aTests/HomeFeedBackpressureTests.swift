@@ -3720,6 +3720,97 @@ final class FeedCollectionScrollingTests: XCTestCase {
     XCTAssertLessThan(collapsed.minY, viewportBottom)
   }
 
+  func testRowContentStaysAtTheTopWhileItsCellIsStillTooShort() async throws {
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+    let window = UIWindow(windowScene: scene)
+    let contentHeight = ContentHeight(200)
+    var tops: [CGFloat] = []
+    let host = UIHostingController(rootView: FeedCollectionView(
+      rows: [Row(id: "growing", height: 0)], footer: 0, rowSpacing: 20, contentInsets: .zero,
+      registersAsContentScrollView: false,
+      rowContent: { _ in
+        ResizingContent(model: contentHeight)
+          .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { tops.append($0) }
+      },
+      footerContent: { _ in Color.clear.frame(height: 44) },
+      onNearEnd: {}
+    ))
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer { window.isHidden = true }
+    try await settle()
+    let list = try XCTUnwrap(host.view.firstFeedSubview(ofType: UICollectionView.self))
+    let cell = try XCTUnwrap(list.cellForItem(at: IndexPath(item: 0, section: 0)))
+    XCTAssertEqual(cell.bounds.height, 200, accuracy: 1)
+    let top = try XCTUnwrap(tops.last)
+    tops = []
+    // The state between the content's growth and the cell's.
+    cell.bounds.size.height = 120
+    cell.layoutIfNeeded()
+    try await Task.sleep(for: .milliseconds(20))
+    for height in stride(from: CGFloat(230), through: 500, by: 30) {
+      contentHeight.height = height
+      try await Task.sleep(for: .milliseconds(16))
+    }
+    try await settle()
+    XCTAssertEqual(cell.bounds.height, 500, accuracy: 1)
+    for value in tops { XCTAssertGreaterThanOrEqual(value, top - 1) }
+  }
+
+  private struct PinPage: Identifiable {
+    let id: String
+    let height: CGFloat
+  }
+
+  private final class FrameSampler: NSObject {
+    private let sample: () -> Void
+    init(_ sample: @escaping () -> Void) { self.sample = sample }
+    @objc func tick() { sample() }
+  }
+
+  func testPostBelowThePinsFollowsTheSwipeWithoutTrailing() async throws {
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+    let window = UIWindow(windowScene: scene)
+    let pages = [PinPage(id: "short", height: 100), PinPage(id: "tall", height: 400)]
+    let selection = ProfilePinSelection()
+    let host = UIHostingController(rootView: FeedCollectionView(
+      rows: [Row(id: "pins", height: 0), Row(id: "next", height: 200)], footer: 0, rowSpacing: 20,
+      contentInsets: .zero, registersAsContentScrollView: false,
+      rowContent: { row in
+        if row.id == "pins" {
+          ProfilePinCarousel(pages: pages, selection: selection) { Color.blue.frame(height: $0.height) }
+        } else {
+          Color.red.frame(height: row.height)
+        }
+      },
+      footerContent: { _ in Color.clear.frame(height: 44) },
+      onNearEnd: {}
+    ))
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer { window.isHidden = true }
+    try await settle()
+    let list = try XCTUnwrap(host.view.firstFeedSubview(ofType: UICollectionView.self))
+    let next = try XCTUnwrap(list.cellForItem(at: IndexPath(item: 1, section: 0)))
+    let start = next.frame.minY
+    var moving = 0
+    var animatedByTheList = 0
+    let sampler = FrameSampler {
+      if next.frame.minY > start + 20, next.frame.minY < start + 280 {
+        moving += 1
+        if next.layer.animationKeys()?.isEmpty == false { animatedByTheList += 1 }
+      }
+    }
+    let link = CADisplayLink(target: sampler, selector: #selector(FrameSampler.tick))
+    link.add(to: .main, forMode: .common)
+    defer { link.invalidate() }
+    withAnimation(.linear(duration: 0.6)) { selection.move(by: 1, in: pages.map(\.id)) }
+    for _ in 0..<4 { try await settle() }
+    XCTAssertEqual(next.frame.minY, start + 300, accuracy: 2)
+    XCTAssertGreaterThan(moving, 3)
+    XCTAssertEqual(animatedByTheList, 0)
+  }
+
   func testHydratedPostResizesWithoutOverlappingFollowingRows() async throws {
     let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
     let window = UIWindow(windowScene: scene)
