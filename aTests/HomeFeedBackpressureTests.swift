@@ -628,6 +628,265 @@ final class HomeFeedBackpressureTests: XCTestCase {
   }
 
   @MainActor
+  func testProfilePinsOverlapDiscoveryAndStopAfterResolvingTheWinningList() async throws {
+    let store = try makeStore()
+    let key = String(repeating: "1", count: 64)
+    let now = Date()
+    let note = try storedNote(by: key, content: "Pinned", at: now)
+    let trusted = URL(string: "wss://trusted.example")!
+    let external = URL(string: "wss://external.example")!
+    let scope = ProfileSectionScope(author: note.publicKey, activeRelays: [trusted],
+      allowsExternalRelayReads: true, canUseNetwork: true, dataEpoch: 0, viewer: nil)
+    let old = try NostrEventFactory.signedEvent(privateKeyHex: key, kind: .custom(10001),
+      tags: [], content: "", createdAt: Timestamp(date: now.addingTimeInterval(-60)))
+    let latest = try NostrEventFactory.signedEvent(privateKeyHex: key, kind: .custom(10001),
+      tags: [EventTag(id: "e", otherInformation: note.id)], content: "", createdAt: Timestamp(date: now))
+    let configuredRead = expectation(description: "Configured relay queried during discovery")
+    let controller = ProfilePinsController(store: store) { filter, relays in
+      do {
+        if filter.contains(note.id) {
+          XCTAssertEqual(relays, [trusted, external])
+          try await store.insert([note])
+          // A redundant source never sends EOSE. The verified ID is sufficient.
+          try await Task.sleep(for: .seconds(2))
+          XCTFail("Waited for a redundant relay after resolving every ID")
+        } else if relays == [trusted] {
+          try await store.insert([old])
+          configuredRead.fulfill()
+        } else {
+          XCTAssertEqual(relays, [external])
+          try await store.insert([latest])
+        }
+      } catch is CancellationError {
+        // Expected when the store has every requested ID.
+      } catch { XCTFail(String(describing: error)) }
+      return Self.pinAnswer()
+    }
+    await controller.load(scope) { _ in
+      await self.fulfillment(of: [configuredRead], timeout: 2)
+      return [trusted, external]
+    }
+    XCTAssertEqual(controller.items.map(\.eventId), [note.id])
+  }
+
+  @MainActor
+  func testProfilePinsRefreshArticleEditionsAndPreserveMixedOrder() async throws {
+    let store = try makeStore()
+    let key = String(repeating: "1", count: 64)
+    let note = try storedNote(by: key, content: "A note", at: Date())
+    let author = note.publicKey
+    let first = "30023:\(author):Article:One"
+    let second = "30023:\(author):Second"
+    let list = try NostrEventFactory.signedEvent(privateKeyHex: key, kind: .custom(10001),
+      tags: [EventTag(id: "a", otherInformation: first, ""),
+             EventTag(id: "e", otherInformation: note.id),
+             EventTag(id: "a", otherInformation: second),
+             EventTag(id: "a", otherInformation: first),
+             EventTag(id: "a", otherInformation: "30000:\(author):set")],
+      content: "", createdAt: Timestamp(date: Date()))
+    let old = try profileArticle(by: key, coordinate: "Article:One", title: "Old", timestamp: 100)
+    let latest = try profileArticle(by: key, coordinate: "Article:One", title: "Latest", timestamp: 101)
+    let other = try profileArticle(by: key, coordinate: "Second", title: "Second", timestamp: 102)
+    try await store.insert([old, note])
+    let relay = URL(string: "wss://configured.example")!
+    let scope = ProfileSectionScope(author: author, activeRelays: [relay],
+      allowsExternalRelayReads: false, canUseNetwork: true, dataEpoch: 0, viewer: nil)
+    let controller = ProfilePinsController(store: store) { filter, relays in
+      XCTAssertEqual(relays, [relay])
+      if filter.contains("10001") {
+        _ = try? await store.insert([list])
+      } else {
+        XCTAssertTrue(filter.contains("#d") && filter.contains("Article:One") && filter.contains("Second"))
+        _ = try? await store.insert([latest, other])
+      }
+      return Self.pinAnswer()
+    }
+    await controller.load(scope) { _ in XCTFail("Unexpected external discovery"); return [] }
+    XCTAssertEqual(controller.snapshot.references.map(\.id), [first, note.id, second, "30000:\(author):set"])
+    XCTAssertEqual(controller.snapshot.articles.map { $0.article.reference.id }, [latest.id, other.id])
+    XCTAssertEqual(controller.items.map(\.eventId), [note.id])
+  }
+
+  private static func pinAnswer(
+    _ events: [Event] = [], _ outcome: SourceOutcome = .answered
+  ) -> EmbeddedEventLookup.QueryResult {
+    EmbeddedEventLookup.QueryResult(events: events, sourceOutcomes: [outcome])
+  }
+
+  @MainActor
+  func testProfilePinsReadRelaysOncePerScopeAndStayVisibleWhenItChanges() async throws {
+    let store = try makeStore()
+    let key = String(repeating: "1", count: 64)
+    let note = try storedNote(by: key, content: "Pinned", at: Date())
+    let list = try NostrEventFactory.signedEvent(privateKeyHex: key, kind: .custom(10001),
+      tags: [EventTag(id: "e", otherInformation: note.id)], content: "", createdAt: Timestamp(date: Date()))
+    try await store.insert([note, list])
+    func scope(online: Bool, author: String? = nil) -> ProfileSectionScope {
+      ProfileSectionScope(author: author ?? note.publicKey,
+        activeRelays: [URL(string: "wss://configured.example")!],
+        allowsExternalRelayReads: false, canUseNetwork: online, dataEpoch: 0, viewer: nil)
+    }
+    var queries = 0
+    var outcome = SourceOutcome.timedOut
+    let controller = ProfilePinsController(store: store) { _, _ in
+      queries += 1
+      return Self.pinAnswer([], outcome)
+    }
+    await controller.load(scope(online: true)) { _ in [] }
+    XCTAssertEqual(queries, 1)
+    outcome = .answered
+    await controller.load(scope(online: true)) { _ in [] }
+    XCTAssertEqual(queries, 2, "No relay answered the first time, so the next visit asks again")
+
+    var published: [[String]] = []
+    let observation = controller.$snapshot.sink { published.append($0.items.map(\.eventId)) }
+    defer { observation.cancel() }
+    await controller.load(scope(online: true)) { _ in [] }
+    await controller.load(scope(online: false)) { _ in [] }
+    await controller.load(scope(online: true)) { _ in [] }
+    XCTAssertEqual(queries, 2)
+    XCTAssertTrue(published.allSatisfy { $0 == [note.id] }, "Pins must not blink when the scope changes")
+    await controller.load(scope(online: true), refresh: true) { _ in [] }
+    XCTAssertEqual(queries, 3)
+
+    await controller.load(scope(online: false, author: String(repeating: "a", count: 64))) { _ in [] }
+    XCTAssertTrue(controller.items.isEmpty)
+  }
+
+  @MainActor
+  func testProfilePinsAskHintedRelaysOnlyForTheirOwnMissingPostsWhenAllowed() async throws {
+    let store = try makeStore()
+    let key = String(repeating: "1", count: 64)
+    let other = String(repeating: "2", count: 64)
+    let note = try storedNote(by: key, content: "Found", at: Date())
+    let hinted = try storedNote(by: other, content: "Hinted", at: Date())
+    let article = try profileArticle(by: other, coordinate: "essay", title: "Essay", timestamp: 100)
+    let list = try NostrEventFactory.signedEvent(privateKeyHex: key, kind: .custom(10001),
+      tags: [EventTag(id: "e", otherInformation: note.id, "wss://unused.example"),
+             EventTag(id: "e", otherInformation: hinted.id, "wss://hint.example"),
+             EventTag(id: "a", otherInformation: "30023:\(article.publicKey):essay", "wss://articles.example")],
+      content: "", createdAt: Timestamp(date: Date()))
+    try await store.insert([list])
+    let relay = URL(string: "wss://configured.example")!
+    let scope = ProfileSectionScope(author: note.publicKey, activeRelays: [relay],
+      allowsExternalRelayReads: true, canUseNetwork: true, dataEpoch: 0, viewer: nil)
+    var asked: [(filter: String, relays: [String])] = []
+    let controller = ProfilePinsController(store: store) { filter, relays in
+      asked.append((filter, relays.map(\.absoluteString)))
+      let hosts = relays.compactMap(\.host)
+      if filter.contains(note.id), hosts.contains("configured.example") { _ = try? await store.insert([note]) }
+      if hosts.contains("hint.example") { _ = try? await store.insert([hinted]) }
+      if hosts.contains("articles.example") { _ = try? await store.insert([article]) }
+      return Self.pinAnswer()
+    }
+    await controller.load(scope) { _ in [relay] }
+    XCTAssertEqual(Set(asked.flatMap(\.relays)), [relay.absoluteString])
+    XCTAssertEqual(controller.items.map(\.eventId), [note.id])
+
+    asked = []
+    await controller.load(scope, readsRelayHints: true) { _ in [relay] }
+    XCTAssertEqual(controller.items.map(\.eventId), [note.id, hinted.id])
+    XCTAssertEqual(controller.snapshot.articles.map { $0.article.reference.id }, [article.id])
+    let hintQueries = asked.filter { $0.relays == ["wss://hint.example"] }
+    XCTAssertEqual(hintQueries.count, 1)
+    XCTAssertFalse(try XCTUnwrap(hintQueries.first).filter.contains(note.id))
+    XCTAssertFalse(asked.contains { $0.relays.contains("wss://unused.example") })
+  }
+
+  @MainActor
+  func testProfilePinOfAReplacedArticleEditionShowsTheCurrentArticle() async throws {
+    let store = try makeStore()
+    let key = String(repeating: "1", count: 64)
+    let old = try profileArticle(by: key, coordinate: "essay", title: "Old", timestamp: 100)
+    let latest = try profileArticle(by: key, coordinate: "essay", title: "Latest", timestamp: 101)
+    let list = try NostrEventFactory.signedEvent(privateKeyHex: key, kind: .custom(10001),
+      tags: [EventTag(id: "e", otherInformation: old.id)], content: "", createdAt: Timestamp(date: Date()))
+    try await store.insert([latest, list])
+    let scope = ProfileSectionScope(author: old.publicKey, activeRelays: [URL(string: "wss://configured.example")!],
+      allowsExternalRelayReads: false, canUseNetwork: true, dataEpoch: 0, viewer: nil)
+    let controller = ProfilePinsController(store: store) { filter, _ in
+      Self.pinAnswer(filter.contains(old.id) ? [old] : [])
+    }
+    for _ in 0..<2 {
+      await controller.load(scope) { _ in [] }
+      XCTAssertEqual(controller.snapshot.currentEditions.mapValues { $0.article.reference.id }, [old.id: latest.id])
+    }
+    let deletion = try NostrEventFactory.signedEvent(privateKeyHex: key, kind: .custom(5),
+      tags: [EventTag(id: "e", otherInformation: old.id)], content: "", createdAt: Timestamp(date: Date()))
+    try await store.insert([deletion])
+    await controller.load(scope) { _ in [] }
+    XCTAssertTrue(controller.snapshot.currentEditions.isEmpty)
+  }
+
+  func testProfilePinsPreserveKindsFromSampledLists() async throws {
+    let store = try makeStore()
+    let key = String(repeating: "1", count: 64)
+    let now = Date()
+    let note = try storedNote(by: key, content: "Original", at: now)
+    let author = note.publicKey
+    func event(_ kind: Int, _ tags: [EventTag], _ body: String = "") throws -> Event {
+      try NostrEventFactory.signedEvent(privateKeyHex: key, kind: .custom(kind),
+        tags: tags, content: body, createdAt: Timestamp(date: now))
+    }
+    let repost = try event(6, [EventTag(id: "e", otherInformation: note.id),
+                               EventTag(id: "p", otherInformation: author)])
+    let comment = try event(1111, [
+      EventTag(id: "E", otherInformation: note.id), EventTag(id: "K", otherInformation: "1"),
+      EventTag(id: "P", otherInformation: author), EventTag(id: "e", otherInformation: note.id),
+      EventTag(id: "k", otherInformation: "1"), EventTag(id: "p", otherInformation: author)
+    ], "Comment")
+    let article = try profileArticle(by: key, coordinate: "edition", title: "Pinned", timestamp: 100)
+    let other = try [30000, 33863, 37516].map { try event($0, [EventTag(id: "d", otherInformation: "sample")]) }
+    let targets = [repost, comment, article] + other
+    let coordinates = [34236, 34235, 30040, 30818, 39701].map { "\($0):\(author):id" }
+    let list = try event(10001, targets.map { EventTag(id: "e", otherInformation: $0.id) }
+      + coordinates.map { EventTag(id: "a", otherInformation: $0, "wss://hint.example") }
+      + [EventTag(id: "a", otherInformation: "1:\(author):invalid")])
+    try await store.insert([list, note] + targets)
+    let pins = try await ProfilePins.read(author: author, store: store)
+    XCTAssertEqual(pins.references.map(\.id), targets.map(\.id) + coordinates)
+    XCTAssertEqual(pins.items.map(\.id), [repost.id, comment.id])
+    XCTAssertEqual(pins.items.last?.kind, 1111)
+    XCTAssertEqual(pins.events.previews.compactMap(\.kind), [30023, 30000, 33863, 37516])
+    XCTAssertEqual(pins.otherAddresses.map(\.coordinate), coordinates)
+    XCTAssertEqual(pins.otherAddresses.first?.relayHints, ["wss://hint.example"])
+    XCTAssertTrue(pins.articleBatches.isEmpty)
+  }
+
+  func testProfilePins() async throws {
+    let store = try makeStore()
+    let key = String(repeating: "1", count: 64)
+    let other = String(repeating: "2", count: 64)
+    let now = Date()
+    let note = try storedNote(by: key, content: "Quoted note", at: now)
+    let photo = try NostrEventFactory.signedEvent(
+      privateKeyHex: other, kind: .custom(20),
+      tags: [EventTag(id: "imeta", otherInformation: "url https://example.com/photo.jpg", "m image/jpeg")],
+      content: "Picture", createdAt: Timestamp(date: now.addingTimeInterval(-60)))
+    func list(_ ids: [String], at offset: TimeInterval, by signer: String) throws -> Event {
+      try NostrEventFactory.signedEvent(
+        privateKeyHex: signer, kind: .custom(10001),
+        tags: [EventTag(id: "alt", otherInformation: "Pinned Notes")]
+          + ids.map { EventTag(id: "e", otherInformation: $0) },
+        content: "", createdAt: Timestamp(date: now.addingTimeInterval(offset)))
+    }
+    let missing = String(repeating: "f", count: 64)
+    let current = try list([photo.id, "bad", missing, note.id, photo.id], at: -2, by: key)
+    try await store.insert([note, photo, current, try list([], at: -3, by: key),
+                            try list([], at: -1, by: other)])
+    let pins = try await ProfilePins.read(author: note.publicKey, store: store)
+    XCTAssertEqual(pins.ids, [photo.id, missing, note.id])
+    XCTAssertEqual(pins.items.map(\.kind), [20, 1])
+    XCTAssertEqual(ProfilePins.promoting(pins.items, in: pins.items.reversed()).map(\.eventId),
+                   [photo.id, note.id])
+
+    try await store.insert([try list([], at: 0, by: key)])
+    let cleared = try await ProfilePins.read(author: note.publicKey, store: store)
+    XCTAssertTrue(cleared.items.isEmpty)
+    XCTAssertTrue(cleared.ids.isEmpty)
+  }
+
+  @MainActor
   func testProfileArticlesReadNewestEditionForTheViewedAuthorFromStore() async throws {
     let authorKey = String(repeating: "1", count: 64)
     let anotherKey = String(repeating: "2", count: 64)
@@ -3642,6 +3901,59 @@ final class FeedCollectionScrollingTests: XCTestCase {
     host.rootView = HeaderHarness(rows: newer + Self.rows("older", count: 1), request: request)
     try await settle()
     XCTAssertGreaterThan(offset(), 1_000)
+  }
+
+  func testProfilePinSelectionTracksIdentityAndStopsAtBothEnds() {
+    let selection = ProfilePinSelection()
+    let ids = ["note", "article", "photo"]
+    selection.move(by: -1, in: ids)
+    XCTAssertEqual(selection.index(in: ids), 0)
+    selection.move(by: 1, in: ids)
+    XCTAssertEqual(selection.id, "article")
+    XCTAssertEqual(selection.index(in: ["photo", "note", "article"]), 2)
+    XCTAssertEqual(selection.index(in: ["photo", "note"]), 0)
+    selection.move(by: 1, in: ids)
+    selection.move(by: 1, in: ids)
+    XCTAssertEqual(selection.id, "photo")
+  }
+
+  func testProfilePinCarouselPagesAtFullWidthAndFitsEachPost() async throws {
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+    let window = UIWindow(windowScene: scene)
+    let selection = ProfilePinSelection()
+    let pages = Self.rows("pin", count: 2)
+    func carousel(_ rows: [Row]) -> some View {
+      ProfilePinCarousel(pages: rows, selection: selection) { page in
+        Color.blue.frame(height: page.height)
+      }
+      .frame(width: 300)
+    }
+    let host = UIHostingController(rootView: carousel(pages))
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer { window.isHidden = true }
+    try await settle()
+    let pager = try XCTUnwrap(host.view.firstFeedSubview(ofType: UIScrollView.self))
+    XCTAssertEqual(pager.bounds.width, 300, accuracy: 1)
+    XCTAssertEqual(pager.contentSize.width, 600, accuracy: 1)
+    XCTAssertEqual(pager.bounds.height, pages[0].height, accuracy: 1)
+    selection.move(by: 1, in: pages.map(\.id))
+    try await settle()
+    XCTAssertEqual(pager.contentOffset.x, 300, accuracy: 1)
+    XCTAssertEqual(pager.bounds.height, pages[1].height, accuracy: 1)
+    selection.move(by: -1, in: pages.map(\.id))
+    try await settle()
+    XCTAssertEqual(pager.contentOffset.x, 0, accuracy: 1)
+    XCTAssertEqual(selection.index(in: pages.map(\.id)), 0)
+    XCTAssertEqual(pager.bounds.height, pages[0].height, accuracy: 1)
+    host.rootView = carousel(Array(pages.reversed()))
+    try await settle()
+    XCTAssertEqual(selection.id, pages[0].id)
+    XCTAssertEqual(pager.contentOffset.x, 300, accuracy: 1)
+    XCTAssertEqual(pager.bounds.height, pages[0].height, accuracy: 1)
+    host.rootView = carousel([pages[0]])
+    try await settle()
+    XCTAssertNil(host.view.firstFeedSubview(ofType: UIScrollView.self))
   }
 
   func testProfileSectionsFloatOnlyWhileScrollingBackPastTheHeaderTabs() {

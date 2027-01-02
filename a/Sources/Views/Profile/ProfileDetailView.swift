@@ -65,6 +65,8 @@ struct ProfileDetailView: View {
   @ObservedObject private var network = NetworkPathMonitor.shared
   @State private var articlePageTask: Task<Void, Never>?
   @State private var givenPageTask: Task<Void, Never>?
+  @StateObject private var pins = ProfilePinsController()
+  @State private var pinSelection = ProfilePinSelection()
   @StateObject private var supplementStore = FeedEventSupplementStore()
   @StateObject private var eventPresenter = FeedEventPresenter()
   @StateObject private var pullRefresh = FeedPullRefresh()
@@ -177,6 +179,29 @@ struct ProfileDetailView: View {
       dataEpoch: nostrData.localDataEpoch, viewer: currentUserPublicKey)
   }
 
+  private var pinScope: ProfileSectionScope? {
+    !isProfileBlocked && (selectedFeedFilter == .all || selectedFeedFilter == .posts)
+      ? sectionScope : nil
+  }
+
+  /// Relays named by the pins' own tags need the account's general permission.
+  /// Approving this profile covers only the relays listed on its card.
+  private struct PinTask: Hashable {
+    let scope: ProfileSectionScope
+    let readsRelayHints: Bool
+  }
+
+  private var pinTask: PinTask? {
+    pinScope.map {
+      PinTask(scope: $0, readsRelayHints: !keyManager.requiresAuthenticationForExternalRelayReads)
+    }
+  }
+
+  private var visiblePins: [FeedItem] {
+    guard pinScope != nil else { return [] }
+    return pins.items.filter { selectedFeedFilter.matches($0) && !contentSafety.shouldHide(feedItem: $0) }
+  }
+
   private var articleTaskScope: ProfileSectionScope? {
     selectedFeedFilter == .articles && !isProfileBlocked ? sectionScope : nil
   }
@@ -219,7 +244,7 @@ struct ProfileDetailView: View {
   }
 
   private var profileFeedItemIDs: [String] {
-    profileFeedController.visibleItems.map(\.id)
+    visiblePins.map(\.id) + profileFeedController.visibleItems.map(\.id)
   }
 
   private var isProfileBlocked: Bool {
@@ -283,6 +308,10 @@ struct ProfileDetailView: View {
         await profileFeedController.bootstrapLatestPage()
         refreshFeedSupplements()
       }
+    }
+    .task(id: pinTask) {
+      guard let pinTask else { return }
+      await pins.load(pinTask.scope, readsRelayHints: pinTask.readsRelayHints, relayPlan: sectionRelays)
     }
     .task(id: articleTaskScope) {
       guard let scope = articleTaskScope else { return }
@@ -599,9 +628,38 @@ struct ProfileDetailView: View {
         .filter { !contentSafety.isBlocked($0.item.personPublicKey) }
         .map { .given($0, owner: owner) }
     }
-    return textNotes.map {
-      .note(ProfileFeedRow(item: $0, supplement: supplementStore.supplement(for: $0)))
+    let pinned = visiblePins
+    var pages: [String: ProfilePinPage] = [:]
+    for item in pinned {
+      pages[item.id] = .note(ProfileFeedRow(item: item, supplement: supplementStore.supplement(for: item)))
     }
+    if selectedFeedFilter == .all, pinScope != nil {
+      for ref in pins.snapshot.events.previews {
+        guard let author = ref.publicKey,
+          !contentSafety.shouldHide(eventID: ref.id, authorPublicKey: author) else { continue }
+        pages[ref.id] = .event(ref)
+      }
+      for address in pins.snapshot.otherAddresses where !contentSafety.isBlocked(address.publicKey) {
+        pages[address.id] = .address(address)
+      }
+      for row in pins.snapshot.articles where !NIP40.hasExpired(row.article.expiresAt)
+        && !contentSafety.shouldHide(eventID: row.article.reference.id, authorPublicKey: row.address.publicKey) {
+        pages[row.id] = .article(row)
+      }
+      for (id, row) in pins.snapshot.currentEditions where !NIP40.hasExpired(row.article.expiresAt)
+        && !contentSafety.shouldHide(eventID: row.article.reference.id, authorPublicKey: row.address.publicKey) {
+        pages[id] = .article(row)
+      }
+    }
+    // A replaced edition and its address can both name the same article.
+    var pageIDs = Set<String>()
+    let ordered = pins.snapshot.references.compactMap { pages[$0.id] }
+      .filter { pageIDs.insert($0.id).inserted }
+    var rows: [ProfileActivityRow] = ordered.isEmpty ? [] : [.pins(ordered)]
+    for item in textNotes where pages[item.id] == nil {
+      rows.append(.note(ProfileFeedRow(item: item, supplement: supplementStore.supplement(for: item))))
+    }
+    return rows
   }
 
   private var profileFeedList: some View {
@@ -648,6 +706,22 @@ struct ProfileDetailView: View {
         VStack(spacing: EventCardLayoutMetrics.dividerSpacing) {
           Group {
             switch row {
+            case .pins(let pages):
+              ProfilePinCarousel(pages: pages, selection: pinSelection) { page in
+                switch page {
+                case .note(let note):
+                  FeedEventView(feedItem: note.item, supplement: note.supplement).equatable()
+                case .article(let article):
+                  profileArticleCard(article)
+                case .address(let address):
+                  AddressableReferencePreview(reference: address)
+                case .event(let reference):
+                  EventReferencePreview(
+                    reference: reference, sourceEventID: "", missingTitle: "Pinned event not found.",
+                    unloadableTitle: "Couldn’t load pinned event.", unavailableTitle: "Pinned event unavailable.",
+                    loadingTitle: "Loading pinned event", accessibilityNoun: "pinned event")
+                }
+              }
             case .note(let note):
               FeedEventView(feedItem: note.item, supplement: note.supplement).equatable()
             case .article(let article):
@@ -726,7 +800,7 @@ struct ProfileDetailView: View {
 
   private func loadGiven(_ scope: ProfileSectionScope, refresh: Bool = false) async {
     await selectedGiven?.load(
-      scope, refresh: refresh, makeReader: givenReader, relayPlan: givenRelays)
+      scope, refresh: refresh, makeReader: givenReader, relayPlan: sectionRelays)
   }
 
   private func loadOlderGiven() {
@@ -759,10 +833,10 @@ struct ProfileDetailView: View {
         nostrData.givenActivityReader(
           publicKey: publicKey.lowercased(), kinds: [.zap], zapDirection: direction)
       },
-      relayPlan: givenRelays)
+      relayPlan: sectionRelays)
   }
 
-  private func givenRelays(for scope: ProfileSectionScope) async -> [URL] {
+  private func sectionRelays(for scope: ProfileSectionScope) async -> [URL] {
     let plan = await AuthorOutboxLookup.relayReadPlan(
       authorPublicKey: scope.allowsExternalRelayReads ? scope.author : nil,
       hintRelayURLs: [], trustedRelayURLs: scope.activeRelays,
@@ -881,6 +955,11 @@ struct ProfileDetailView: View {
       // The count goes on by itself, so the pull ends with the list.
       if selectedFeedFilter == .zaps { zapTotalsRefreshes += 1 }
       await loadGiven(sectionScope, refresh: true)
+    } else if let pinTask {
+      async let history = profileFeedController.refreshProfilePosts()
+      await pins.load(
+        pinTask.scope, readsRelayHints: pinTask.readsRelayHints, refresh: true, relayPlan: sectionRelays)
+      _ = await history
     } else {
       await profileFeedController.refreshProfilePosts()
     }
@@ -964,9 +1043,11 @@ struct ProfileDetailView: View {
       return historyEnd(for: filter, isEmpty: isEmpty)
     }
 
-    switch profileFeedController.footerPageState(isEmpty: isEmpty) {
+    // Pins are not history: with only pins on screen, posts are still loading.
+    let hasNoHistory = textNotes.isEmpty
+    switch profileFeedController.footerPageState(isEmpty: hasNoHistory) {
     case .loading:
-      return .loading(isEmpty ? filter.initialLoadingAccessibilityLabel : "Loading older posts")
+      return .loading(hasNoHistory ? filter.initialLoadingAccessibilityLabel : "Loading older posts")
     case .available, .continueManually:
       return .action(.searchPosts, heading: heading)
     case .retry:
@@ -1060,7 +1141,7 @@ struct ProfileDetailView: View {
 
   private func refreshFeedSupplements() {
     supplementStore.update(
-      items: profileFeedController.visibleItems,
+      items: ProfilePins.promoting(visiblePins, in: profileFeedController.visibleItems),
       selectedPublicKeyHex: currentUserPublicKey,
       allowsExternalRelayReads: !keyManager.requiresAuthenticationForExternalRelayReads
     )
@@ -2048,9 +2129,142 @@ private struct ProfileFeedRow: Identifiable, Equatable {
   var id: String { item.id }
 }
 
+private enum ProfilePinPage: Identifiable, Equatable {
+  case event(NostrEventReference)
+  case address(NostrAddressReference)
+  case note(ProfileFeedRow)
+  case article(ProfileArticleRow)
+
+  var id: String {
+    switch self {
+    case .event(let reference): reference.id
+    case .address(let address): address.id
+    case .note(let note): note.id
+    case .article(let article): article.id
+    }
+  }
+}
+
+/// The profile owns the selection so recycling the collection cell keeps the page.
+@Observable
+final class ProfilePinSelection {
+  var id: String?
+
+  func index(in ids: [String]) -> Int {
+    id.flatMap { ids.firstIndex(of: $0) } ?? 0
+  }
+
+  func move(by offset: Int, in ids: [String]) {
+    let next = index(in: ids) + offset
+    if ids.indices.contains(next) { id = ids[next] }
+  }
+}
+
+struct ProfilePinCarousel<Page: Identifiable, Content: View>: View where Page.ID == String {
+  let pages: [Page]
+  @Bindable var selection: ProfilePinSelection
+  @ViewBuilder let content: (Page) -> Content
+  @State private var heights: [String: CGFloat] = [:]
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+  var body: some View {
+    let ids = pages.map(\.id)
+    let index = selection.index(in: ids)
+    VStack(alignment: .leading, spacing: 8) {
+      HStack {
+        Label("Pinned", systemImage: "pin.fill")
+          .layoutPriority(1)
+          .font(.subheadline.weight(.semibold))
+          .foregroundStyle(.secondary)
+        if pages.count > 1 {
+          Spacer()
+          indicator(ids: ids, index: index)
+        }
+      }
+      if pages.count > 1 {
+        ScrollView(.horizontal) {
+          LazyHStack(alignment: .top, spacing: 0) {
+            ForEach(pages) { page in
+              content(page)
+                .containerRelativeFrame(.horizontal)
+                .fixedSize(horizontal: false, vertical: true)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                  heights[page.id] = height
+                }
+                .accessibilityHidden(page.id != ids[index])
+            }
+          }
+          .scrollTargetLayout()
+        }
+        .scrollIndicators(.hidden)
+        .scrollTargetBehavior(.paging)
+        .scrollPosition(id: $selection.id, anchor: .center)
+        .onChange(of: ids) { _, updated in
+          if let id = selection.id, !updated.contains(id) { selection.id = updated.first }
+        }
+        // A horizontal lazy stack sizes itself from its first child. Use the
+        // visible card's intrinsic height as media loads or text expands.
+        .frame(height: heights[ids[index]], alignment: .top)
+      } else if let only = pages.first {
+        content(only)
+      }
+    }
+  }
+
+  /// Tapping either side moves one page, as the system page control does, so
+  /// the targets stay 44 points however close the dots are.
+  private func indicator(ids: [String], index: Int) -> some View {
+    Group {
+      if ids.count <= 7 {
+        HStack(spacing: 9) {
+          ForEach(ids.indices, id: \.self) { position in
+            Circle()
+              .fill(position == index ? Color.primary : Color.secondary.opacity(0.35))
+              .frame(width: 7, height: 7)
+          }
+        }
+      } else {
+        Text("\(index + 1) / \(ids.count)")
+          .monospacedDigit()
+          .font(.subheadline)
+          .foregroundStyle(.secondary)
+      }
+    }
+    .frame(minWidth: 88, minHeight: 44, alignment: .trailing)
+    .overlay {
+      HStack(spacing: 0) {
+        stepButton(by: -1, ids: ids)
+        stepButton(by: 1, ids: ids)
+      }
+    }
+    // Keeps the header row compact around the taller tap area.
+    .padding(.vertical, -6)
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel("Pinned posts")
+    .accessibilityValue("Page \(index + 1) of \(ids.count)")
+    .accessibilityAdjustableAction { direction in
+      switch direction {
+      case .increment: selection.move(by: 1, in: ids)
+      case .decrement: selection.move(by: -1, in: ids)
+      @unknown default: break
+      }
+    }
+  }
+
+  private func stepButton(by offset: Int, ids: [String]) -> some View {
+    Button {
+      withAnimation(reduceMotion ? nil : .snappy) { selection.move(by: offset, in: ids) }
+    } label: {
+      Color.clear.contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+  }
+}
+
 private enum ProfileActivityRow: Identifiable, Equatable {
   case note(ProfileFeedRow)
   case article(ProfileArticleRow)
+  case pins([ProfilePinPage])
   case given(ProfileGivenRow, owner: ProfileGivenActor)
   case zapTotals(received: ProfileZapTotal, sent: ProfileZapTotal, selection: ActivityDirection)
 
@@ -2064,6 +2278,7 @@ private enum ProfileActivityRow: Identifiable, Equatable {
     switch self {
     case .note(let row): row.id
     case .article(let row): row.id
+    case .pins: "profile-pins"
     case .given(let row, _): row.id
     case .zapTotals: "zap-totals"
     }
