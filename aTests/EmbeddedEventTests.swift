@@ -1781,6 +1781,55 @@ final class EmbeddedEventTests: XCTestCase {
     XCTAssertNil(NostrData.shared.cachedQuote(for: noteOnlyReference))
   }
 
+  /// A comment without `K` used to be dropped after a relay returned it, so
+  /// its quotes and both kinds of repost never loaded.
+  @MainActor
+  func testCommentWithoutRootKindResolvesAsAQuoteAndInReposts() async throws {
+    let store = try NostrEventStore(writer: DatabaseQueue())
+    let comment = try NostrEventFactory.signedEvent(
+      privateKeyHex: String(repeating: "1", count: 64), kind: .custom(1111), tags: [
+        EventTag(id: "E", otherInformation: String(repeating: "7", count: 64), "wss://relay.example"),
+        EventTag(id: "P", otherInformation: bob),
+        EventTag(id: "e", otherInformation: String(repeating: "8", count: 64), "", alice),
+        EventTag(id: "k", otherInformation: "1111"),
+        EventTag(id: "p", otherInformation: alice),
+      ], content: "A comment that names no root kind", createdAt: Timestamp(timestamp: 1_700_000_000)
+    )
+    try await store.insert([comment])
+
+    func resolve(_ reference: NostrEventReference, repostedBy repostID: String? = nil) async -> FeedItem? {
+      let result = await JobRunner().run(EventReferenceLookupJob(
+        reference: reference, allowsExternalRelayReads: false, nostrData: .shared,
+        repostEventID: repostID, store: store
+      ))
+      guard case .note(let item) = result else { return nil }
+      return item
+    }
+
+    let quote = await resolve(NostrEventReference(id: comment.id, publicKey: comment.publicKey))
+    XCTAssertEqual(quote?.content, comment.content)
+    XCTAssertEqual(quote?.kind, 1111)
+
+    for (kind, kindTags) in [(6, []), (16, [EventTag(id: "k", otherInformation: "1111")])] {
+      let wrapper = try NostrEventFactory.signedEvent(
+        privateKeyHex: String(repeating: "2", count: 64), kind: .custom(kind),
+        tags: [
+          EventTag(id: "e", otherInformation: comment.id, "wss://relay.example"),
+          EventTag(id: "p", otherInformation: comment.publicKey),
+        ] + kindTags,
+        content: "", createdAt: Timestamp(timestamp: 1_700_000_001)
+      )
+      let row = try XCTUnwrap(FeedItem(networkEvent: wrapper, includeReplies: true))
+      let reference = try XCTUnwrap(row.unresolvedRepostReference)
+      let found = await resolve(reference, repostedBy: wrapper.id)
+      let original = try XCTUnwrap(found, "kind \(kind)")
+      let resolved = try XCTUnwrap(row.resolvingRepost(with: original), "kind \(kind)")
+      XCTAssertEqual(resolved.content, comment.content)
+      XCTAssertEqual(resolved.kind, 1111)
+      XCTAssertEqual(resolved.repost?.eventId, wrapper.id)
+    }
+  }
+
   @MainActor
   func testPastedNEventAndNestedNIP22CommentDecodeForPublicCacheLookup() throws {
     let outerToken = "nevent1qqsps5497q4yy57cn9evlutwvjnjru4vtzvzp2u3dy2adv2r0fvn0zszyruct5cfr97gqhshr8rnrpd4wn7raeq86lqmv9taa6vudt8ztxdmkqcyqqqqqqg8re55y"

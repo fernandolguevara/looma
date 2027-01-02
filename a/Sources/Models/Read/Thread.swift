@@ -8,9 +8,11 @@ enum CommentProtocolKind: String, Codable, Hashable, Sendable {
 }
 
 enum ThreadReference: Hashable, Sendable {
+  /// `kind` is nil when the tags that name the event do not say it. It is
+  /// never guessed: a reply cannot publish it until the event is found.
   case event(
     id: String,
-    kind: Int,
+    kind: Int?,
     publicKey: String?,
     relayHints: [String]
   )
@@ -48,7 +50,8 @@ enum ThreadReference: Hashable, Sendable {
 
   var nostrKind: Int? {
     switch self {
-    case .event(_, let kind, _, _), .address(_, _, let kind, _, _): return kind
+    case .event(_, let kind, _, _): return kind
+    case .address(_, _, let kind, _, _): return kind
     case .external: return nil
     }
   }
@@ -100,6 +103,29 @@ enum ThreadReference: Hashable, Sendable {
     }
   }
 
+  /// This reference with what the loaded event itself says: its kind, and the
+  /// author and edition when the tags left them out.
+  func enriched(with item: ThreadItem) -> ThreadReference {
+    switch self {
+    case .event(let id, _, let publicKey, let relayHints):
+      return .event(
+        id: id,
+        kind: item.kind,
+        publicKey: publicKey ?? item.publicKey,
+        relayHints: relayHints
+      )
+    case .address(let coordinate, let eventID, let kind, let publicKey, let relayHints):
+      return .address(
+        coordinate: coordinate,
+        eventID: eventID ?? item.id,
+        kind: kind,
+        publicKey: publicKey ?? item.publicKey,
+        relayHints: relayHints
+      )
+    case .external:
+      return self
+    }
+  }
 }
 
 extension NostrEventReference {
@@ -138,6 +164,17 @@ struct ThreadTarget: Hashable, Sendable, Identifiable {
     self.parent = parent
     self.commentProtocol = commentProtocol ?? focused.commentProtocol
     self.participantPublicKeys = participantPublicKeys
+  }
+
+  /// This target with its root read from the root event itself.
+  func withRoot(_ item: ThreadItem) -> ThreadTarget {
+    ThreadTarget(
+      focused: focused,
+      root: root.enriched(with: item),
+      parent: parent,
+      commentProtocol: commentProtocol,
+      participantPublicKeys: participantPublicKeys
+    )
   }
 
   init(item: ThreadItem) {
@@ -487,7 +524,8 @@ enum ThreadProtocolValidationError: LocalizedError {
     case .unsupportedTarget: return "This event cannot be replied to."
     case .malformedNIP10: return "The NIP-10 thread reference is invalid."
     case .malformedNIP22: return "The NIP-22 comment reference is invalid."
-    case .missingRootKind: return "The comment root kind is missing."
+    case .missingRootKind:
+      return "The post that started this conversation couldn't be found, so the reply can't be sent yet. Try again."
     case .missingParentKind: return "The comment parent kind is missing."
     }
   }
@@ -790,9 +828,8 @@ struct NIP22ThreadStrategy: ThreadProtocolStrategy {
     guard kind == 1111 || typedContent != nil else { return nil }
 
     let tags = event.tags.map(NostrTag.init(eventTag:))
-    guard let rootKind = tags.first(where: { $0.id == "K" })?.values.first,
-      let parentKind = tags.first(where: { $0.id == "k" })?.values.first,
-      let root = rootReference(in: tags, kind: rootKind),
+    guard let parentKind = tags.first(where: { $0.id == "k" })?.values.first,
+      let root = rootReference(in: tags, parentKind: parentKind),
       let parent = parentReference(in: tags, kind: parentKind)
     else {
       return nil
@@ -876,18 +913,32 @@ struct NIP22ThreadStrategy: ThreadProtocolStrategy {
     )
   }
 
-  private func rootReference(in tags: [NostrTag], kind: String) -> ThreadReference? {
+  /// Some clients leave out the `K` tag NIP-22 requires. The comment is still
+  /// readable: its kind comes from the address, or from `k` when the root is
+  /// also the parent. Otherwise an event root keeps an unknown kind.
+  private func rootReference(in tags: [NostrTag], parentKind: String) -> ThreadReference? {
     let rootPublicKey = tags.first(where: { $0.id == "P" })?.values.first
+    let taggedKind = tags.first(where: { $0.id == "K" })?.values.first
+    func kind(ifParentIs parentTagID: String, _ rootTag: NostrTag) -> String? {
+      if let taggedKind { return taggedKind }
+      let parentTag = tags.first { $0.id == parentTagID }
+      return parentTag?.values.first == rootTag.values.first ? parentKind : nil
+    }
 
     if let addressTag = tags.first(where: { $0.id == "A" }) {
+      let coordinateKind = addressTag.values.first?.split(separator: ":").first.map(String.init)
+      guard let kind = taggedKind ?? coordinateKind else { return nil }
       return addressReference(from: addressTag, eventID: nil, kind: kind, publicKey: rootPublicKey)
     }
 
     if let eventTag = tags.first(where: { $0.id == "E" }) {
-      return eventReference(from: eventTag, kind: kind, fallbackPublicKey: rootPublicKey)
+      return eventReference(
+        from: eventTag, kind: kind(ifParentIs: "e", eventTag), fallbackPublicKey: rootPublicKey
+      )
     }
 
     if let externalTag = tags.first(where: { $0.id == "I" }) {
+      guard let kind = kind(ifParentIs: "i", externalTag) else { return nil }
       return externalReference(from: externalTag, kind: kind)
     }
 
@@ -920,15 +971,13 @@ struct NIP22ThreadStrategy: ThreadProtocolStrategy {
 
   private func eventReference(
     from tag: NostrTag,
-    kind: String,
+    kind: String?,
     fallbackPublicKey: String?
   ) -> ThreadReference? {
-    guard let eventID = tag.values.first,
-      let eventKind = Int(kind),
-      !eventID.isEmpty
-    else {
-      return nil
-    }
+    guard let eventID = tag.values.first, !eventID.isEmpty else { return nil }
+    let eventKind = kind.flatMap { Int($0) }
+    // A kind that is present must be a number; only a missing one is unknown.
+    guard kind == nil || eventKind != nil else { return nil }
 
     let relayHint = tag.values.count > 1 ? tag.values[1] : ""
     let taggedPublicKey = tag.values.count > 2 ? tag.values[2] : nil
@@ -1192,6 +1241,24 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
       directRequest.cancel()
       fallbackTask?.cancel()
     }
+  }
+
+  /// The target a reply is published with. A root whose kind its comments
+  /// leave out is looked up by id, on the device first, so the reply can name
+  /// it. A root that is not found stays unknown and the draft is refused.
+  @MainActor
+  func resolvingRootKind(of target: ThreadTarget) async -> ThreadTarget {
+    guard target.commentProtocol == .nip22, target.root.nostrKind == nil,
+      target.root.eventID != nil
+    else { return target }
+    let rootTarget = ThreadTarget(focused: target.root)
+    var root = cachedFocusedItem(for: rootTarget)
+    if root == nil {
+      root = await withCheckedContinuation { continuation in
+        fetchFocusedItem(for: rootTarget) { continuation.resume(returning: try? $0.get()) }
+      }
+    }
+    return root.map(target.withRoot) ?? target
   }
 
   @MainActor
@@ -1949,7 +2016,7 @@ final class ThreadController: ObservableObject {
       return target != previousTarget
     }
 
-    let focused = enriched(reference: target.focused, with: item)
+    let focused = target.focused.enriched(with: item)
     let root = target.root.canonicalKey == target.focused.canonicalKey
       ? focused
       : target.root
@@ -1960,28 +2027,6 @@ final class ThreadController: ObservableObject {
       participantPublicKeys: target.participantPublicKeys.union(item.participantPublicKeys)
     )
     return target != previousTarget
-  }
-
-  private func enriched(reference: ThreadReference, with item: ThreadItem) -> ThreadReference {
-    switch reference {
-    case .event(let id, _, let publicKey, let relayHints):
-      return .event(
-        id: id,
-        kind: item.kind,
-        publicKey: publicKey ?? item.publicKey,
-        relayHints: relayHints
-      )
-    case .address(let coordinate, let eventID, let kind, let publicKey, let relayHints):
-      return .address(
-        coordinate: coordinate,
-        eventID: eventID ?? item.id,
-        kind: kind,
-        publicKey: publicKey ?? item.publicKey,
-        relayHints: relayHints
-      )
-    case .external:
-      return reference
-    }
   }
 }
 

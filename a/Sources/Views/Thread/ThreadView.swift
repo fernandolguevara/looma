@@ -615,10 +615,12 @@ struct ThreadView: View {
       )
       let content = composedReplyContent(with: uploadedAttachments)
       let mediaMetadata = uploadedAttachments.map(\.metadataTags)
-      let strategy = ThreadProtocolStrategies.strategy(for: controller.target)
+      let target = await repository.resolvingRootKind(of: controller.target)
+      try Task.checkCancellation()
+      let strategy = ThreadProtocolStrategies.strategy(for: target)
       let baseDraft = try strategy.makeReplyDraft(
         content: content,
-        target: controller.target,
+        target: target,
         parseProfileMentions: true
       )
       let draft = addingMediaMetadata(mediaMetadata, to: baseDraft)
@@ -628,7 +630,7 @@ struct ThreadView: View {
       if draft.nips.contains(.nip27) {
         let fallbackBaseDraft = try strategy.makeReplyDraft(
           content: content,
-          target: controller.target,
+          target: target,
           parseProfileMentions: false
         )
         let fallbackDraft = addingMediaMetadata(mediaMetadata, to: fallbackBaseDraft)
@@ -637,7 +639,7 @@ struct ThreadView: View {
         fallbackEvent = nil
       }
 
-      guard let optimisticItem = ThreadItem(event: event.event, context: controller.target) else {
+      guard let optimisticItem = ThreadItem(event: event.event, context: target) else {
         throw ThreadProtocolValidationError.unsupportedTarget
       }
 

@@ -1781,6 +1781,7 @@ enum NIP22 {
   private static func rootTags(for reference: ThreadReference) throws -> [EventTag] {
     switch reference {
     case .event(let id, let kind, let publicKey, let relayHints):
+      guard let kind else { throw ThreadProtocolValidationError.missingRootKind }
       let relayHint = relayHints.first ?? ""
       var tags = [
         EventTag(id: "E", otherInformation: id, relayHint, publicKey),
@@ -1817,6 +1818,7 @@ enum NIP22 {
   private static func parentTags(for reference: ThreadReference) throws -> [EventTag] {
     switch reference {
     case .event(let id, let kind, let publicKey, let relayHints):
+      guard let kind else { throw ThreadProtocolValidationError.missingParentKind }
       let relayHint = relayHints.first ?? ""
       var tags = [
         EventTag(id: "e", otherInformation: id, relayHint, publicKey),

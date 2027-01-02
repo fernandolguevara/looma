@@ -661,6 +661,65 @@ final class ThreadProtocolTests: XCTestCase {
     XCTAssertEqual(page.directItems.map(\.id), [legacyToStandard.id])
   }
 
+  func testCommentWithoutRootKindIsReadAndRepliesOnlyOnceTheRootIsKnown() throws {
+    func comment(_ tags: [EventTag]) throws -> Event {
+      try NostrEventFactory.signedEvent(
+        privateKeyHex: String(repeating: "2", count: 64), kind: .custom(1111), tags: tags,
+        content: "No K tag", createdAt: Timestamp(timestamp: 100))
+    }
+    let parentID = String(repeating: "e", count: 64)
+    let nested = try XCTUnwrap(ThreadItem(event: comment([
+      EventTag(id: "E", otherInformation: rootID, "wss://root.example"),
+      EventTag(id: "e", otherInformation: parentID),
+      EventTag(id: "k", otherInformation: "1111"),
+    ])))
+    XCTAssertEqual(nested.root.eventID, rootID)
+    XCTAssertNil(nested.root.nostrKind)
+    XCTAssertEqual(nested.parent?.nostrKind, 1111)
+    XCTAssertEqual(nested.target.commentProtocol, .nip22)
+
+    let strategy = NIP22ThreadStrategy()
+    XCTAssertThrowsError(
+      try strategy.makeReplyDraft(content: "Reply", target: nested.target, parseProfileMentions: false)
+    ) {
+      guard case ThreadProtocolValidationError.missingRootKind = $0 else {
+        return XCTFail("Unexpected error \($0)")
+      }
+    }
+
+    let rootEvent = try NostrEventFactory.signedEvent(
+      privateKeyHex: String(repeating: "1", count: 64), kind: .textNote, tags: [],
+      content: "Root", createdAt: Timestamp(timestamp: 50))
+    let target = nested.target.withRoot(try XCTUnwrap(ThreadItem(event: rootEvent)))
+    let draft = try strategy.makeReplyDraft(content: "Reply", target: target, parseProfileMentions: false)
+    XCTAssertEqual(tagValue("E", in: draft), rootID)
+    XCTAssertEqual(tagValue("K", in: draft), "1")
+    XCTAssertEqual(tagValue("P", in: draft), rootEvent.publicKey)
+    XCTAssertEqual(tagValue("e", in: draft), nested.id)
+    XCTAssertEqual(tagValue("k", in: draft), "1111")
+
+    let direct = try XCTUnwrap(ThreadItem(event: comment([
+      EventTag(id: "E", otherInformation: rootID), EventTag(id: "e", otherInformation: rootID),
+      EventTag(id: "k", otherInformation: "1068"),
+    ])))
+    XCTAssertEqual(direct.root.nostrKind, 1068)
+
+    let coordinate = "30023:\(rootAuthor):article"
+    let onArticle = try XCTUnwrap(ThreadItem(event: comment([
+      EventTag(id: "A", otherInformation: coordinate), EventTag(id: "e", otherInformation: parentID),
+      EventTag(id: "k", otherInformation: "1111"),
+    ])))
+    XCTAssertEqual(onArticle.root.nostrKind, 30023)
+
+    XCTAssertNil(ThreadItem(event: try comment([
+      EventTag(id: "E", otherInformation: rootID), EventTag(id: "K", otherInformation: "note"),
+      EventTag(id: "e", otherInformation: parentID), EventTag(id: "k", otherInformation: "1111"),
+    ])))
+    XCTAssertNil(ThreadItem(event: try comment([
+      EventTag(id: "E", otherInformation: rootID), EventTag(id: "e", otherInformation: parentID),
+    ])))
+  }
+
   func testReopeningLegacyReplyPreservesItsTypedParentUnderAPoll() throws {
     let root = ThreadReference.event(id: rootID, kind: 1068, publicKey: rootAuthor, relayHints: [])
     let poll = ThreadTarget(focused: root)

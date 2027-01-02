@@ -145,6 +145,7 @@ legacy kind `1` note uses NIP-10 with the existing root and immediate parent IDs
 - The immediate parent uses lowercase `e`, `a`, or `i`, plus mandatory `k` and parent author `p` when available.
 - A direct comment on a root repeats that semantic target as both root scope and parent.
 - A reply to a `kind:1111` comment preserves the original uppercase root scope and points its lowercase parent tags to the immediate `kind:1111` comment.
+- Some clients omit the mandatory `K`. Such a comment is still read, quoted and reposted: the root kind comes from the `A` coordinate, or from `k` when the root is also the parent. Otherwise an event root has an unknown kind (`nil`), never a guessed one. Before a reply is published, the root is looked up by ID and supplies `K`. If it is not found, the reply is refused. A comment without `k`, or with a `K` that is not a kind, is malformed.
 - NIP-22 comments are never published as NIP-10 replies, and the client never dual-publishes two representations of one comment.
 
 The app publishes replies to a kind `1` note as NIP-10. For reading, a

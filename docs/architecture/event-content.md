@@ -302,7 +302,8 @@ unmarked one of the same name.
   may carry multiple `p` tags for conversation participants. Prefer the
   target `e` tag's author when it agrees with those tags, otherwise use a
   sole distinct `p` author. Ambiguous references are looked up by ID, and
-  the verified original establishes its actual author. A comment can appear
+  the verified original establishes its actual author. A comment whose client
+  left out the `K` tag still resolves, with an unknown root kind. A comment can appear
   inside a repost while retaining its NIP-22 target and stays out of the feed
   as a standalone event. Unresolved reposts bypass the original event's
   presentation cache, so a placeholder cannot hide resolved text or media.
