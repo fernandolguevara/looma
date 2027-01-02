@@ -239,6 +239,18 @@ enum EventDateFormatting {
     return formatter
   }()
 
+  /// The time and the whole date a post's own screen shows, in the device's
+  /// formats: "8:32 PM · Dec 31, 2026", or "8:32 p. m. · 31 dic 2026".
+  static func detailLabel(
+    for date: Date, locale: Locale = .autoupdatingCurrent, timeZone: TimeZone = .autoupdatingCurrent
+  ) -> String {
+    let time = Date.FormatStyle(
+      date: .omitted, time: .shortened, locale: locale, timeZone: timeZone)
+    let day = Date.FormatStyle(
+      date: .abbreviated, time: .omitted, locale: locale, timeZone: timeZone)
+    return "\(date.formatted(time)) · \(date.formatted(day))"
+  }
+
   /// "Mar 4" in the current year, or "Mar 4, 2025" in any other year.
   static func calendarDate(
     for date: Date,

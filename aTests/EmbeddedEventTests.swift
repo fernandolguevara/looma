@@ -2828,6 +2828,39 @@ final class HighlightPassageTests: XCTestCase {
 
 final class QuoteExcerptTests: XCTestCase {
   @MainActor
+  func testAnOpenPostComesBackOpenAfterItsRowIsRecycled() throws {
+    func event(_ content: String) -> EventViewModel {
+      EventViewModel(
+        id: UUID().uuidString, pubkey: String(repeating: "1", count: 64), createdAt: Date(),
+        content: content, tags: [], isSensitiveContent: false, sensitiveContentReason: ""
+      )
+    }
+    let screen = FeedEventPresenter().expandedPosts
+    let short = event("short")
+    let long = event(String(repeating: "Some words in a long note. ", count: 1_000))
+    XCTAssertTrue(long.usesPagedText)
+
+    screen.setExpanded(true, for: short.id)
+    var pages = PostTextPages(event: long)
+    screen.setPages(pages, for: long.id)
+    XCTAssertNil(screen.pages(for: long.id))
+    pages.expand()
+    pages.append(try XCTUnwrap(pages.pages.first), for: long.id)
+    screen.setPages(pages, for: long.id)
+
+    XCTAssertTrue(screen.isExpanded(short.id))
+    XCTAssertFalse(screen.isExpanded(long.id))
+    XCTAssertEqual(screen.pages(for: long.id)?.pages.count, 2)
+    XCTAssertEqual(screen.pages(for: long.id)?.isExpanded, true)
+
+    screen.setExpanded(false, for: short.id)
+    pages.collapse()
+    screen.setPages(pages, for: long.id)
+    XCTAssertFalse(screen.isExpanded(short.id))
+    XCTAssertNil(screen.pages(for: long.id))
+  }
+
+  @MainActor
   func testReadMoreProbeOnlyDetectsOverflowBeyondEightLines() {
     let proposal = CGSize(width: 320, height: 2000)
     func size(_ lineCount: Int) -> CGSize {

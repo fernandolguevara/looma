@@ -993,7 +993,9 @@ struct NostrReaction: Hashable, Sendable {
     self.createdAt = Date(timeIntervalSince1970: Double(event.createdAt.timestamp))
   }
 
-  var isLike: Bool {
-    content == "+" || content == "\u{2764}" || content == "\u{2764}\u{FE0F}"
+  var isLike: Bool { Self.isLike(content) }
+
+  static func isLike(_ content: String) -> Bool {
+    content.isEmpty || content == "+" || content == "\u{2764}" || content == "\u{2764}\u{FE0F}"
   }
 }

@@ -1418,13 +1418,16 @@ private struct HighlightPassageText: View {
   /// Set by compact previews, which truncate and offer no expansion.
   let lineLimit: Int?
 
-  /// Keyed by event, so a reused row does not inherit another one's expansion.
-  @State private var expandedEventID: String?
+  @Environment(ExpandedPosts.self) private var screenExpansion: ExpandedPosts?
+  @State private var ownExpansion = ExpandedPosts()
   @State private var fullHeight: CGFloat = 0
   @State private var limitHeight: CGFloat = 0
   @State private var leadHeight: CGFloat = 0
 
-  private var isExpanded: Bool { expandedEventID == sourceEventID }
+  private var expansion: ExpandedPosts { screenExpansion ?? ownExpansion }
+  /// Apart from the post's own text, which has its own Read More.
+  private var expansionID: String { "highlight-\(sourceEventID)" }
+  private var isExpanded: Bool { expansion.isExpanded(expansionID) }
   private var visibleLineLimit: Int { lineLimit ?? Self.collapsedLineLimit }
 
   private var hidesLeadingContext: Bool {
@@ -1452,7 +1455,7 @@ private struct HighlightPassageText: View {
       if canToggleExpansion {
         Button {
           withAnimation(.easeOut(duration: 0.16)) {
-            expandedEventID = isExpanded ? nil : sourceEventID
+            expansion.setExpanded(!isExpanded, for: expansionID)
           }
         } label: {
           Text(isExpanded ? "Show Less" : "Read More")

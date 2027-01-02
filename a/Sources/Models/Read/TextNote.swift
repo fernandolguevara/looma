@@ -834,6 +834,20 @@ struct NostrTag: Hashable, Sendable {
   }
 }
 
+/// The app an event says it was published from (NIP-89's `client` tag).
+enum NIP89 {
+  static let maximumClientNameLength = 40
+
+  /// The name in the first `client` tag, on one line. Nil without one, or when
+  /// the tag only holds the address of a handler event, which names nothing.
+  static func clientName(in tags: [NostrTag]) -> String? {
+    guard let value = tags.first(where: { $0.id == "client" })?.values.first else { return nil }
+    let name = value.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    guard !name.isEmpty, !name.hasPrefix("31990:") else { return nil }
+    return String(name.prefix(maximumClientNameLength))
+  }
+}
+
 struct FeedItem: Identifiable, Hashable, Sendable {
   let id: String
   let eventId: String

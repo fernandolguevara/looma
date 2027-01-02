@@ -50,10 +50,7 @@ struct ProfileGivenRow: Identifiable, Equatable {
       attribution.reaction = .symbol(PostAttribution.likeSymbol)
     } else {
       attribution.action = "reacted"
-      attribution.reaction = detail == "-"
-        ? .symbol(PostAttribution.dislikeSymbol)
-        // Custom emoji arrive as text of any length.
-        : .emoji(String(detail.prefix(24)))
+      attribution.reaction = PostAttribution.Mark(reaction: detail)
     }
     return attribution
   }

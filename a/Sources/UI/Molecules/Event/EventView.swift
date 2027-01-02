@@ -54,6 +54,8 @@ struct EventViewModel: Identifiable, Hashable {
     repost?.originalReference ?? unresolvedRepostReference ?? eventReference
   }
 
+  var clientName: String? { NIP89.clientName(in: tags) }
+
   var expiresAt: Date? {
     let expiration = NIP40.expiration(in: tags)
     if let repostExpiration = repost?.expiresAt { return min(expiration ?? repostExpiration, repostExpiration) }
@@ -665,6 +667,18 @@ struct PostAttribution: Equatable {
   enum Mark: Equatable {
     case symbol(String)
     case emoji(String)
+
+    /// The mark of a NIP-25 reaction's content.
+    init(reaction content: String) {
+      if NostrReaction.isLike(content) {
+        self = .symbol(PostAttribution.likeSymbol)
+      } else if content == "-" {
+        self = .symbol(PostAttribution.dislikeSymbol)
+      } else {
+        // Custom emoji arrive as text of any length.
+        self = .emoji(String(content.prefix(24)))
+      }
+    }
   }
 
   /// Leads the line, before the avatar.
@@ -801,6 +815,8 @@ private struct EventCardSurface<HeaderAccessory: View, ActionsMenu: View, Conten
   let reposterAvatarURL: URL?
   let isReposterNIP05Verified: Bool
   let updatesTimestampPeriodically: Bool
+  /// Off where the post shows its whole date below the text instead.
+  var showsHeaderTime = true
   let navigateToProfile: () -> Void
   let navigateToReposterProfile: (() -> Void)?
   var appliesVerticalPadding = true
@@ -958,10 +974,12 @@ private struct EventCardSurface<HeaderAccessory: View, ActionsMenu: View, Conten
               .accessibilityLabel("Verified NIP-05")
           }
 
-          EventPublicationTimeView(
-            date: event.createdAt,
-            updatesPeriodically: updatesTimestampPeriodically
-          )
+          if showsHeaderTime {
+            EventPublicationTimeView(
+              date: event.createdAt,
+              updatesPeriodically: updatesTimestampPeriodically
+            )
+          }
         }
         .contentShape(Rectangle())
       }
@@ -1323,7 +1341,11 @@ struct FeedEventView: View, Equatable {
   var onInteractionRequiresKey: (() -> Void)?
   private let onResolvedRepost: ((FeedItem) -> Void)?
   private let initialPresentation: EventPresentationModel
-  @State private var pages: PostTextPages
+  private let initialPages: PostTextPages
+  @Environment(ExpandedPosts.self) private var screenExpansion: ExpandedPosts?
+  @State private var ownExpansion = ExpandedPosts()
+  private var expansion: ExpandedPosts { screenExpansion ?? ownExpansion }
+  private var pages: PostTextPages { expansion.pages(for: event.id) ?? initialPages }
   private var presentation: EventPresentationModel {
     pages.presentation(for: event.id) ?? initialPresentation
   }
@@ -1370,7 +1392,7 @@ struct FeedEventView: View, Equatable {
     self.onInteractionRequiresKey = onInteractionRequiresKey
     self.onResolvedRepost = onResolvedRepost
     let preparedPages = PostTextPages(event: event)
-    self._pages = State(initialValue: preparedPages)
+    self.initialPages = preparedPages
     self.initialPresentation = preparedPages.presentation(for: event.id)
       ?? EventRenderCache.shared.rendered(for: event)
   }
@@ -1740,7 +1762,7 @@ struct FeedEventView: View, Equatable {
           PostBodyText(
             event: event,
             content: event.usesPagedText ? nil : presentation.contentWithoutImageLinks ?? presentation.contentFormatted,
-            names: supplement?.mentionProfileNames ?? [:], pages: $pages
+            names: supplement?.mentionProfileNames ?? [:], initialPages: initialPages, expansion: expansion
           )
         }
 
@@ -2743,6 +2765,8 @@ final class FeedEventPresenter: ObservableObject {
     case quote(QuoteComposerContext)
     case keyGenerator
     case zappers(eventID: String, senders: [ZapSenderSummary])
+    case participants(
+      EventParticipantKind, eventID: String, model: StoredEngagementModel)
 
     var id: String {
       switch self {
@@ -2754,6 +2778,8 @@ final class FeedEventPresenter: ObservableObject {
         "key-generator"
       case .zappers(let eventID, _):
         "zaps-\(eventID)"
+      case .participants(let kind, let eventID, _):
+        "\(kind)-\(eventID)"
       }
     }
   }
@@ -2765,6 +2791,7 @@ final class FeedEventPresenter: ObservableObject {
   /// Accounts whose follow change is being published, so every button for one
   /// shows it, however the publish started (a tap or a confirmation).
   @Published var publishingFollowTargets: Set<String> = []
+  let expandedPosts = ExpandedPosts()
 }
 
 /// A follow or unfollow to confirm because only some relays returned the
@@ -2854,6 +2881,7 @@ private struct FeedEventPresentations: ViewModifier {
   func body(content: Content) -> some View {
     content
       .environmentObject(presenter)
+      .environment(presenter.expandedPosts)
       .alert(
         presenter.followConfirmation?.title ?? "",
         isPresented: Binding(
@@ -2913,6 +2941,13 @@ private struct FeedEventPresentations: ViewModifier {
             presenter.sheet = nil
             navigation.push(.profile(publicKey: publicKey))
           }
+        case .participants(let kind, _, let model):
+          EventParticipantsSheet(kind: kind, model: model) { publicKey in
+            presenter.sheet = nil
+            navigation.push(.profile(publicKey: publicKey))
+          }
+          .environmentObject(nostrData)
+          .environmentObject(keyManager)
         }
       }
   }
@@ -3005,7 +3040,11 @@ struct EventView: View {
   private let showsActionsMenu: Bool
   private let showsReplyConversation: Bool
   private let initialPresentation: EventPresentationModel
-  @State private var pages: PostTextPages
+  private let initialPages: PostTextPages
+  @Environment(ExpandedPosts.self) private var screenExpansion: ExpandedPosts?
+  @State private var ownExpansion = ExpandedPosts()
+  private var expansion: ExpandedPosts { screenExpansion ?? ownExpansion }
+  private var pages: PostTextPages { expansion.pages(for: event.id) ?? initialPages }
   private var presentation: EventPresentationModel {
     pages.presentation(for: event.id) ?? initialPresentation
   }
@@ -3075,7 +3114,7 @@ struct EventView: View {
     self.showsActionsMenu = showsActionsMenu
     self.showsReplyConversation = showsReplyConversation
     let preparedPages = PostTextPages(event: event)
-    self._pages = State(initialValue: preparedPages)
+    self.initialPages = preparedPages
     self.initialPresentation = preparedPages.presentation(for: event.id)
       ?? EventRenderCache.shared.rendered(for: event)
 
@@ -3117,6 +3156,8 @@ struct EventView: View {
       reposterAvatarURL: reposterProfiles.first?.avatarUrl,
       isReposterNIP05Verified: isReposterNIP05Verified,
       updatesTimestampPeriodically: true,
+      // A hidden post has no action bar, which is where its date would be.
+      showsHeaderTime: layout != .threadFocus || contentPresentationDecision != .display,
       navigateToProfile: navigateToProfile,
       navigateToReposterProfile: nil,
       appliesVerticalPadding: appliesVerticalPadding,
@@ -3189,7 +3230,7 @@ struct EventView: View {
         PostBodyText(
           event: event,
           content: event.usesPagedText ? nil : presentation.contentWithoutImageLinks ?? presentation.contentFormatted,
-          names: mentionProfileNames, pages: $pages
+          names: mentionProfileNames, initialPages: initialPages, expansion: expansion
         )
       }
 
@@ -3214,6 +3255,7 @@ struct EventView: View {
         event: event,
         authorDisplayName: displayName,
         authorAvatarURL: profileAvatarURL,
+        showsParticipants: layout == .threadFocus,
         onComment: onComment,
         onInteractionRequiresKey: onInteractionRequiresKey
       )
@@ -3859,6 +3901,9 @@ struct EventActionBar: View {
   /// For the share sheet and the quote composer.
   private let authorDisplayName: String
   private let authorAvatarURL: URL?
+  /// Whether it says how many people reacted and reposted, each opening the
+  /// list of them, with its date and the app it came from: on the note's own screen, not on the cards of a list.
+  private let showsParticipants: Bool
   /// What the comment button does instead of opening the note's thread.
   private let onComment: (() -> Void)?
   private let onInteractionRequiresKey: (() -> Void)?
@@ -3879,12 +3924,14 @@ struct EventActionBar: View {
     event: EventViewModel,
     authorDisplayName: String,
     authorAvatarURL: URL?,
+    showsParticipants: Bool = false,
     onComment: (() -> Void)? = nil,
     onInteractionRequiresKey: (() -> Void)? = nil
   ) {
     self.event = event
     self.authorDisplayName = authorDisplayName
     self.authorAvatarURL = authorAvatarURL
+    self.showsParticipants = showsParticipants
     self.onComment = onComment
     self.onInteractionRequiresKey = onInteractionRequiresKey
 
@@ -3905,6 +3952,12 @@ struct EventActionBar: View {
         isPublishingReaction = false
         storedEngagement.track(event.id)
         nostrData.requestZapReceipts(forEventID: event.id)
+      }
+      .task(id: event.id) {
+        guard showsParticipants else { return }
+        let relays = nostrData.isNetworkEnabled
+          ? nostrData.storedRelays.activeRelayAddresses.compactMap(URL.init(string:)) : []
+        await storedEngagement.loadParticipants(for: event.id, relays: relays)
       }
       .task(id: zapSenderProfileHydrationKey) {
         hydrateMissingZapSenderProfilesIfNeeded()
@@ -4067,7 +4120,8 @@ struct EventActionBar: View {
       }
       // The row is taller than its icons so it is easy to tap. As the last
       // line of a card, that slack must not add to the space below it.
-      .padding(.bottom, zapSenders.isEmpty ? -EventActionMetrics.rowSlack : 0)
+      .padding(
+        .bottom, zapSenders.isEmpty && !showsParticipants ? -EventActionMetrics.rowSlack : 0)
 
       if !zapSenders.isEmpty {
         Button(action: openZappersSheet) {
@@ -4075,6 +4129,17 @@ struct EventActionBar: View {
         }
         .buttonStyle(.plain)
         .accessibilityHint("Shows everyone who zapped this post")
+      }
+
+      if showsParticipants {
+        EventDetails(
+          date: event.createdAt,
+          eventID: event.id,
+          model: storedEngagement,
+          clientName: event.clientName
+        ) { kind in
+          eventPresenter.sheet = .participants(kind, eventID: event.id, model: storedEngagement)
+        }
       }
     }
   }
@@ -4506,6 +4571,111 @@ private struct ZapSenderStack: View {
   }
 }
 
+/// The two lists of people a note's own screen opens besides its zappers.
+extension EventParticipantKind {
+  var title: String {
+    switch self {
+    case .reactions: "Reactions"
+    case .reposts: "Reposts"
+    }
+  }
+
+  func countLabel(_ count: Int, status: ParticipantStatus) -> String {
+    if count == 0 && status != .complete { return title }
+    let noun = count == 1 ? String(title.dropLast()) : title
+    let suffix = status == .complete ? "" : "+"
+    return "\(count.compactFormatted)\(suffix) \(noun)"
+  }
+
+  var emptyTitle: String { "No \(title) Yet" }
+
+  var emptyMessage: String {
+    switch self {
+    case .reactions: "People who react to this post will appear here."
+    case .reposts: "People who repost this post will appear here."
+    }
+  }
+
+  var systemImage: String {
+    switch self {
+    case .reactions: "heart"
+    case .reposts: "arrow.2.squarepath"
+    }
+  }
+
+  var hint: String {
+    switch self {
+    case .reactions: "Shows everyone who reacted to this post"
+    case .reposts: "Shows everyone who reposted this post"
+    }
+  }
+}
+
+/// The note's whole date, then "12 Reactions", "3 Reposts" and "via Amethyst",
+/// below the zappers. Only completed requests can show a definitive zero.
+private struct EventDetails: View {
+  let date: Date
+  let eventID: String
+  @ObservedObject var model: StoredEngagementModel
+  let clientName: String?
+  let onOpen: (EventParticipantKind) -> Void
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 2) {
+      Text(EventDateFormatting.detailLabel(for: date))
+        .font(.footnote)
+        .foregroundStyle(.secondary)
+        .monospacedDigit()
+        .accessibilityLabel("Posted \(EventDateFormatting.fullDateFormatter.string(from: date))")
+
+      ViewThatFits(in: .horizontal) {
+        HStack(spacing: 16) { stats }
+        VStack(alignment: .leading, spacing: 0) { stats }
+      }
+    }
+  }
+
+  @ViewBuilder
+  private var stats: some View {
+    countButton(.reactions, count: model.engagement.reactors[eventID]?.count ?? 0)
+    countButton(.reposts, count: model.engagement.reposters[eventID]?.count ?? 0)
+    if let clientName {
+      Text("via \(clientName)")
+        .font(.footnote)
+        .foregroundStyle(.secondary)
+        .lineLimit(1)
+        .frame(minHeight: 32)
+        .accessibilityLabel("Posted from \(clientName)")
+    }
+  }
+
+  private func countButton(_ kind: EventParticipantKind, count: Int) -> some View {
+    let status = model.status(for: kind)
+    return Button {
+      onOpen(kind)
+    } label: {
+      HStack(spacing: 4) {
+        Text(kind.countLabel(count, status: status))
+        switch status {
+        case .loading: ProgressView().controlSize(.mini)
+        case .unavailable, .limited: Image(systemName: "exclamationmark.circle")
+        case .complete: EmptyView()
+        }
+      }
+      .font(.footnote.weight(.semibold))
+      .foregroundStyle(.secondary)
+      .monospacedDigit()
+      .lineLimit(1)
+      .frame(minHeight: 32)
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .accessibilityLabel(kind.countLabel(count, status: status))
+    .accessibilityValue(status.description)
+    .accessibilityHint(kind.hint)
+  }
+}
+
 /// The ids of a note in the forms people paste: `nevent1` for other clients
 /// (it carries relay hints and the author), the bare `note1`, and the hex id.
 private struct CopyEventIdentifierMenu: View {
@@ -4545,6 +4715,201 @@ private struct CopyEventIdentifierMenu: View {
   }
 }
 
+/// One person in the lists a note opens: who zapped, reacted or reposted.
+private struct EventPersonRow: View {
+  let publicKey: String
+  let avatarURL: URL?
+  let name: String
+  let detail: String
+  var mark: PostAttribution.Mark? = nil
+  var opensProfile = true
+
+  var body: some View {
+    HStack(spacing: 12) {
+      AvatarView(
+        publicKey: publicKey,
+        url: avatarURL,
+        size: 40,
+        animatesFallbackEyes: false
+      )
+
+      VStack(alignment: .leading, spacing: 2) {
+        Text(name)
+          .font(.subheadline.weight(.semibold))
+          .foregroundStyle(.primary)
+          .lineLimit(1)
+
+        Text(detail)
+          .font(.caption)
+          .foregroundStyle(.secondary)
+      }
+
+      Spacer(minLength: 8)
+
+      if let mark {
+        markView(mark)
+      }
+
+      if opensProfile {
+        Image(systemName: "chevron.right")
+          .font(.caption.weight(.semibold))
+          .foregroundStyle(.tertiary)
+      }
+    }
+    .contentShape(Rectangle())
+  }
+
+  @ViewBuilder
+  private func markView(_ mark: PostAttribution.Mark) -> some View {
+    switch mark {
+    case .symbol(let name):
+      Image(systemName: name)
+        .font(.subheadline)
+        .foregroundStyle(
+          name == PostAttribution.likeSymbol ? AnyShapeStyle(.red) : AnyShapeStyle(.secondary))
+    case .emoji(let emoji):
+      Text(emoji)
+        .font(.subheadline)
+        .foregroundStyle(.secondary)
+        .lineLimit(1)
+    }
+  }
+}
+
+private extension ParticipantStatus {
+  var description: String {
+    switch self {
+    case .loading: "Loading…"
+    case .complete: ""
+    case .limited: "Showing partial results"
+    case .unavailable: "Couldn’t load all results"
+    }
+  }
+}
+
+/// The post and its sheet observe the same reads, including deletions.
+private struct EventParticipantsSheet: View {
+  let kind: EventParticipantKind
+  @ObservedObject var model: StoredEngagementModel
+  let onOpenProfile: (String) -> Void
+
+  @Environment(\.dismiss) private var dismiss
+
+  var body: some View {
+    let people = model.people(for: kind)
+    let status = model.status(for: kind)
+    NavigationStack {
+      Group {
+        if people.isEmpty {
+          switch status {
+          case .loading:
+            ProgressView("Loading \(kind.title)…")
+          case .complete:
+            ContentUnavailableView(
+              kind.emptyTitle, systemImage: kind.systemImage, description: Text(kind.emptyMessage))
+          case .limited, .unavailable:
+            ContentUnavailableView(status.description, systemImage: "exclamationmark.circle")
+          }
+        } else {
+          VStack(spacing: 0) {
+            if status != .complete {
+              Text(status.description)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .padding(.vertical, 8)
+            }
+            EventParticipantsList(people: people, onOpenProfile: onOpenProfile)
+          }
+        }
+      }
+      .navigationTitle(kind.title)
+      .navigationBarTitleDisplayMode(.inline)
+      .toolbar {
+        ToolbarItem(placement: .cancellationAction) {
+          Button("Done") {
+            dismiss()
+          }
+        }
+      }
+    }
+  }
+}
+
+/// One row per person, newest first. Names and pictures come from the cached
+/// profiles, and fill in as the missing ones arrive.
+private struct EventParticipantsList: View {
+  let people: [EventEngagementReader.Participant]
+  let onOpenProfile: (String) -> Void
+
+  @EnvironmentObject private var nostrData: NostrData
+  @EnvironmentObject private var keyManager: KeyManager
+  @Query private var profiles: [RUserProfile]
+
+  init(
+    people: [EventEngagementReader.Participant],
+    onOpenProfile: @escaping (String) -> Void
+  ) {
+    self.people = people
+    self.onOpenProfile = onOpenProfile
+    let publicKeys = Set(people.map(\.publicKey))
+    _profiles = Query(
+      FetchDescriptor<RUserProfile>(predicate: #Predicate { publicKeys.contains($0.publicKey) }))
+  }
+
+  var body: some View {
+    let profilesByKey = Dictionary(
+      profiles.map { ($0.publicKey, $0) }, uniquingKeysWith: { first, _ in first })
+    List(people) { person in
+      let profile = profilesByKey[person.publicKey]
+      let name = displayName(of: person, profile: profile)
+      let date = EventDateFormatting.publicationLabel(for: person.date, now: .now)
+      Button {
+        onOpenProfile(person.publicKey)
+      } label: {
+        EventPersonRow(
+          publicKey: person.publicKey,
+          avatarURL: profile?.avatarUrl,
+          name: name,
+          detail: date,
+          mark: person.reaction.map(PostAttribution.Mark.init(reaction:))
+        )
+      }
+      .buttonStyle(.plain)
+      .accessibilityLabel(accessibilityLabel(for: person, name: name))
+    }
+    .listStyle(.plain)
+    .task(id: people.map(\.publicKey)) {
+      ProfileMetadataHydrator.shared.requestMissingProfiles(
+        publicKeys: people.map(\.publicKey),
+        nostrData: nostrData,
+        allowsExternalRelayReads: !keyManager.requiresAuthenticationForExternalRelayReads
+      )
+    }
+  }
+
+  private func displayName(
+    of person: EventEngagementReader.Participant, profile: RUserProfile?
+  ) -> String {
+    if let name = profile?.name, name.isValidName() {
+      return name
+    }
+    return (bech32_pubkey(person.publicKey) ?? person.publicKey).accordionString(index: 8)
+  }
+
+  private func accessibilityLabel(
+    for person: EventEngagementReader.Participant, name: String
+  ) -> String {
+    let action: String
+    switch person.reaction.map(PostAttribution.Mark.init(reaction:)) {
+    case nil: action = "reposted"
+    case .symbol(PostAttribution.likeSymbol): action = "liked"
+    case .symbol: action = "disliked"
+    case .emoji(let emoji): action = "reacted with \(emoji)"
+    }
+    return "\(name), \(action), \(EventDateFormatting.fullDateFormatter.string(from: person.date))"
+  }
+}
+
 private struct ZapSendersSheet: View {
   let senders: [ZapSenderSummary]
   let onOpenProfile: (String) -> Void
@@ -4557,33 +4922,13 @@ private struct ZapSendersSheet: View {
           guard !sender.isAnonymous else { return }
           onOpenProfile(sender.publicKey)
         } label: {
-          HStack(spacing: 12) {
-            AvatarView(
-              publicKey: sender.isAnonymous ? "" : sender.publicKey,
-              url: sender.profile?.avatarURL,
-              size: 40,
-              animatesFallbackEyes: false
-            )
-
-            VStack(alignment: .leading, spacing: 2) {
-              Text(sender.displayName)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.primary)
-                .lineLimit(1)
-
-              Text(detailText(for: sender))
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            }
-
-            Spacer(minLength: 8)
-
-            if !sender.isAnonymous {
-              Image(systemName: "chevron.right")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.tertiary)
-            }
-          }
+          EventPersonRow(
+            publicKey: sender.isAnonymous ? "" : sender.publicKey,
+            avatarURL: sender.profile?.avatarURL,
+            name: sender.displayName,
+            detail: detailText(for: sender),
+            opensProfile: !sender.isAnonymous
+          )
         }
         .buttonStyle(.plain)
         .disabled(sender.isAnonymous)
@@ -8041,16 +8386,30 @@ private struct PostBodyText: View {
   let event: EventViewModel
   let content: AttributedString?
   let names: [String: String]
-  @Binding var pages: PostTextPages
-  @State private var isContentExpanded = false
+  let initialPages: PostTextPages
+  let expansion: ExpandedPosts
+
+  private var isContentExpanded: Binding<Bool> {
+    Binding(
+      get: { expansion.isExpanded(event.id) },
+      set: { expansion.setExpanded($0, for: event.id) }
+    )
+  }
+
+  private var pages: Binding<PostTextPages> {
+    Binding(
+      get: { expansion.pages(for: event.id) ?? initialPages },
+      set: { expansion.setPages($0, for: event.id) }
+    )
+  }
 
   var body: some View {
     Group {
       if let content {
         let resolved = NostrInlineText.resolvingProfileMentions(in: content, displayNamesByPublicKey: names)
-        ExpandableEventText(content: resolved, isExpanded: $isContentExpanded)
+        ExpandableEventText(content: resolved, isExpanded: isContentExpanded)
       } else {
-        PagedPostText(event: event, names: names, state: $pages)
+        PagedPostText(event: event, names: names, state: pages)
           .id(event.id)
       }
     }
@@ -8126,6 +8485,31 @@ struct ProfileBioText: View {
           publicKeys: missing, nostrData: nostrData,
           allowsExternalRelayReads: !keyManager.requiresAuthenticationForExternalRelayReads)
       }
+  }
+}
+
+/// The posts opened with Read More on one screen. Rows are recycled as they
+/// scroll away and lose their own state, so the screen keeps this instead and
+/// a post comes back as the person left it.
+@MainActor
+@Observable
+final class ExpandedPosts {
+  private var eventIDs: Set<String> = []
+  /// The pages loaded so far of each open long post.
+  private var pagesByEventID: [String: PostTextPages] = [:]
+
+  nonisolated init() {}
+
+  func isExpanded(_ id: String) -> Bool { eventIDs.contains(id) }
+
+  func setExpanded(_ isExpanded: Bool, for id: String) {
+    if isExpanded { eventIDs.insert(id) } else { eventIDs.remove(id) }
+  }
+
+  func pages(for id: String) -> PostTextPages? { pagesByEventID[id] }
+
+  func setPages(_ pages: PostTextPages, for id: String) {
+    pagesByEventID[id] = pages.isExpanded ? pages : nil
   }
 }
 

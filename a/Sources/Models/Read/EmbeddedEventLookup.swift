@@ -304,6 +304,8 @@ enum EmbeddedEventLookup {
   struct QueryResult {
     let events: [Event]
     let sourceOutcomes: [SourceOutcome]
+    /// A page can fill on one relay even when its events overlap other answers.
+    var largestSourceCount = 0
   }
 
   nonisolated static func filterJSON(_ filter: [String: Any]) -> String? {
@@ -433,8 +435,10 @@ enum EmbeddedEventLookup {
       for _ in 0..<concurrency { startNext() }
 
       var eventsByID: [String: Event] = [:]
+      var largestSourceCount = 0
       var sourceOutcomes: [SourceOutcome] = []
       while let result = await group.next() {
+        largestSourceCount = max(largestSourceCount, result.events.count)
         sourceOutcomes.append(result.outcome)
         for event in result.events where accepting(event) { eventsByID[event.id] = event }
         if stopsAtFirstEvent, !eventsByID.isEmpty {
@@ -443,7 +447,10 @@ enum EmbeddedEventLookup {
         }
         startNext()
       }
-      return QueryResult(events: Array(eventsByID.values), sourceOutcomes: sourceOutcomes)
+      return QueryResult(
+        events: Array(eventsByID.values), sourceOutcomes: sourceOutcomes,
+        largestSourceCount: largestSourceCount
+      )
     }
   }
 }
